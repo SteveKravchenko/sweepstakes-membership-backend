@@ -1,0 +1,83 @@
+import { desc, eq, sql } from 'drizzle-orm';
+import { Hono, type MiddlewareHandler } from 'hono';
+import type { AppDeps } from '../app';
+import { members, memberships, tiers } from '../db/schema';
+import { LIVE_MEMBERSHIP_STATUSES } from '../db/schema';
+import { findSessionMember } from '../domain/auth';
+import { readSessionCookie, type AppEnv } from '../http';
+import { ApiError } from '../lib/errors';
+
+/** Requires a valid session cookie and sets `memberId` (REQ-AUTH-2). */
+export function requireMember({ db, clock }: AppDeps): MiddlewareHandler<AppEnv> {
+  return async (c, next) => {
+    const session = await findSessionMember(db, readSessionCookie(c), clock.now());
+    if (!session) throw new ApiError(401, 'UNAUTHORIZED', 'Please log in.');
+    c.set('memberId', session.memberId);
+    await next();
+    c.header('Cache-Control', 'no-store');
+  };
+}
+
+const isLive = sql<boolean>`${memberships.status} in (${sql.raw(
+  LIVE_MEMBERSHIP_STATUSES.map((s) => `'${s}'`).join(', '),
+)})`;
+
+/** Member endpoints. Only the minimum profile data is returned (no DOB, phone, address). */
+export function meRoutes(deps: AppDeps): Hono<AppEnv> {
+  const { db } = deps;
+  const routes = new Hono<AppEnv>();
+  routes.use('/me', requireMember(deps));
+  routes.use('/me/*', requireMember(deps));
+
+  routes.get('/me', async (c) => {
+    const memberId = c.get('memberId');
+    const [member] = await db
+      .select({
+        firstName: members.firstName,
+        lastName: members.lastName,
+        email: members.email,
+        emailVerifiedAt: members.emailVerifiedAt,
+        createdAt: members.createdAt,
+      })
+      .from(members)
+      .where(eq(members.id, memberId))
+      .limit(1);
+    if (!member) throw new ApiError(401, 'UNAUTHORIZED', 'Please log in.');
+
+    // The live membership if there is one, otherwise the most recent.
+    const [membership] = await db
+      .select({
+        tierCode: memberships.tierCode,
+        tierName: tiers.name,
+        billingPeriod: memberships.billingPeriod,
+        status: memberships.status,
+        cancelAtPeriodEnd: memberships.cancelAtPeriodEnd,
+        currentPeriodEndAt: memberships.currentPeriodEndAt,
+        startedAt: memberships.startedAt,
+      })
+      .from(memberships)
+      .innerJoin(tiers, eq(tiers.code, memberships.tierCode))
+      .where(eq(memberships.memberId, memberId))
+      .orderBy(desc(isLive), desc(memberships.startedAt))
+      .limit(1);
+
+    return c.json({
+      member: {
+        firstName: member.firstName,
+        lastName: member.lastName,
+        email: member.email,
+        emailVerified: member.emailVerifiedAt !== null,
+        memberSince: member.createdAt.toISOString(),
+      },
+      membership: membership
+        ? {
+            ...membership,
+            currentPeriodEndAt: membership.currentPeriodEndAt?.toISOString() ?? null,
+            startedAt: membership.startedAt.toISOString(),
+          }
+        : null,
+    });
+  });
+
+  return routes;
+}

@@ -1,0 +1,469 @@
+/**
+ * Domain-level payment gateway (M1.6). The checkout and billing code depend on the
+ * `PaymentGateway` interface; `AuthorizeNetGateway` maps it to the JSON API. Every request
+ * body is built in XSD element order (docs/08-authorize-net-reference.md).
+ */
+import { centsToDecimal } from '../../lib/money';
+import {
+  AuthorizeNetClient,
+  GatewayUnknownOutcomeError,
+  isObject,
+  listOf,
+  str,
+  type AnetClientOptions,
+  type AnetResponse,
+} from './client';
+
+/** Seconds Authorize.Net treats the same card + amount + invoice as a duplicate (max, 08 §3). */
+export const DUPLICATE_WINDOW_SECONDS = 28_800;
+
+/** Card problems the member can fix by using another card (08 §2.4 reason codes). */
+const CARD_PROBLEM_REASONS = new Set([
+  '2',
+  '3',
+  '4',
+  '6',
+  '7',
+  '8',
+  '17',
+  '27',
+  '28',
+  '44',
+  '45',
+  '65',
+]);
+
+export interface BillTo {
+  firstName: string;
+  lastName: string;
+  address: string;
+  city: string;
+  state: string;
+  zip: string;
+  phoneNumber?: string;
+}
+
+export interface CardSummary {
+  /** Masked, e.g. XXXX1111. */
+  accountNumber: string | null;
+  accountType: string | null;
+}
+
+export interface ProfileIds {
+  customerProfileId: string;
+  paymentProfileId: string;
+}
+
+export interface ChargeInput {
+  /** ≤ 20 chars; echoed in webhooks as merchantReferenceId. */
+  refId: string;
+  /** ≤ 20 chars; how we find the charge again after an unknown outcome. */
+  invoiceNumber: string;
+  description: string;
+  amountCents: number;
+  opaqueData: { dataDescriptor: string; dataValue: string };
+  /** ≤ 20 alphanumeric chars (merchantCustomerId). */
+  customerId: string;
+  email: string;
+  billTo: BillTo;
+  customerIp?: string;
+}
+
+export type ChargeOutcome =
+  | ({
+      kind: 'approved';
+      transId: string;
+      authCode: string | null;
+      profile: ProfileIds | null;
+    } & CardSummary)
+  | ({ kind: 'held_for_review'; transId: string; profile: ProfileIds | null } & CardSummary)
+  /** Not charged. `cardProblem`: the member should try another card. */
+  | { kind: 'declined'; transId: string | null; reasonCode: string; cardProblem: boolean }
+  /**
+   * We can't tell if money moved. Never charge again; look it up (08 §13). Reasons:
+   * `duplicate` = reason 11, an identical charge exists (its transId, if any, is the original);
+   * `processor_timeout` = reasons 120–122, the processor timed out and the system void failed;
+   * `missing_trans_id` / `no_transaction_response` = an "Ok" we can't read.
+   */
+  | {
+      kind: 'unknown';
+      transId: string | null;
+      reason: 'duplicate' | 'processor_timeout' | 'missing_trans_id' | 'no_transaction_response';
+    }
+  /** Not charged (request rejected: expired nonce E00114, bad credentials, test mode…). */
+  | { kind: 'error'; code: string };
+
+export interface SubscriptionInput {
+  refId: string;
+  /** ≤ 50 chars. */
+  name: string;
+  invoiceNumber: string;
+  amountCents: number;
+  intervalMonths: 1 | 12;
+  /** YYYY-MM-DD, in the future (checked in Mountain Time, 08 §5). */
+  startDate: string;
+  profile: ProfileIds;
+}
+
+export type SubscriptionOutcome =
+  { kind: 'created'; subscriptionId: string } | { kind: 'error'; code: string };
+
+/**
+ * What a transaction status means for "did money move?". Only a short DENY-list counts as
+ * not charged; any status we don't recognise is `unclear` and must never be read as
+ * "not charged" (review 2026-10-08).
+ */
+export type TransactionOutcome = 'charged' | 'held' | 'not_charged' | 'unclear';
+
+const NOT_CHARGED_STATUSES = new Set(['declined', 'voided', 'expired', 'failedReview']);
+const HELD_STATUSES = new Set(['FDSPendingReview', 'FDSAuthorizedPendingReview']);
+const CHARGED_STATUSES = new Set([
+  'authorizedPendingCapture',
+  'capturedPendingSettlement',
+  'pendingSettlement',
+  'pendingFinalSettlement',
+  'updatingSettlement',
+  'settledSuccessfully',
+  'approvedReview',
+]);
+
+export function classifyStatus(status: string): TransactionOutcome {
+  if (NOT_CHARGED_STATUSES.has(status)) return 'not_charged';
+  if (HELD_STATUSES.has(status)) return 'held';
+  if (CHARGED_STATUSES.has(status)) return 'charged';
+  return 'unclear';
+}
+
+export interface FoundTransaction {
+  transId: string;
+  status: string;
+  outcome: TransactionOutcome;
+}
+
+export interface TransactionDetails extends CardSummary {
+  transId: string;
+  status: string;
+  outcome: TransactionOutcome;
+  invoiceNumber: string | null;
+  profile: ProfileIds | null;
+}
+
+export interface PaymentGateway {
+  chargeWithNewProfile(input: ChargeInput): Promise<ChargeOutcome>;
+  getTransactionDetails(transId: string): Promise<TransactionDetails | null>;
+  createProfileFromTransaction(transId: string): Promise<ProfileIds | null>;
+  createSubscription(input: SubscriptionInput): Promise<SubscriptionOutcome>;
+  /**
+   * The ARB subscription ids linked to a customer profile (08 §8), so a retry can find a
+   * subscription whose create answer was lost. Throws GatewayUnknownOutcomeError if the call
+   * fails: a failed lookup is never "none".
+   */
+  findProfileSubscriptions(customerProfileId: string): Promise<string[]>;
+  cancelSubscription(subscriptionId: string): Promise<{ ok: boolean; code: string | null }>;
+  getSubscriptionStatus(subscriptionId: string): Promise<string | null>;
+  /**
+   * Every transaction with this invoice number submitted since `since`: unsettled AND settled
+   * (a charge can settle minutes after it is made if the daily cut-off passes; 08 §9, §13).
+   * Throws GatewayUnknownOutcomeError if ANY list call fails: a failed lookup is never
+   * "nothing found".
+   */
+  findTransactionsByInvoice(
+    invoiceNumber: string,
+    since: Date,
+    now: Date,
+  ): Promise<FoundTransaction[]>;
+}
+
+// ---------------------------------------------------------------------------
+// Request bodies (exported for order snapshot tests). Keys in XSD order.
+// ---------------------------------------------------------------------------
+
+export function chargeRequest(input: ChargeInput): Record<string, unknown> {
+  const b = input.billTo;
+  return {
+    refId: input.refId,
+    transactionRequest: {
+      transactionType: 'authCaptureTransaction',
+      amount: centsToDecimal(input.amountCents),
+      payment: {
+        opaqueData: {
+          dataDescriptor: input.opaqueData.dataDescriptor,
+          dataValue: input.opaqueData.dataValue,
+        },
+      },
+      profile: { createProfile: true },
+      order: { invoiceNumber: input.invoiceNumber, description: input.description.slice(0, 255) },
+      customer: { type: 'individual', id: input.customerId, email: input.email },
+      billTo: {
+        firstName: b.firstName.slice(0, 50),
+        lastName: b.lastName.slice(0, 50),
+        address: b.address.slice(0, 60),
+        city: b.city.slice(0, 40),
+        state: b.state,
+        zip: b.zip,
+        country: 'US',
+        ...(b.phoneNumber ? { phoneNumber: b.phoneNumber.slice(0, 25) } : {}),
+      },
+      ...(input.customerIp && /^\d{1,3}(\.\d{1,3}){3}$/.test(input.customerIp)
+        ? { customerIP: input.customerIp }
+        : {}),
+      transactionSettings: {
+        setting: [
+          { settingName: 'duplicateWindow', settingValue: String(DUPLICATE_WINDOW_SECONDS) },
+        ],
+      },
+    },
+  };
+}
+
+export function subscriptionRequest(input: SubscriptionInput): Record<string, unknown> {
+  return {
+    refId: input.refId,
+    subscription: {
+      name: input.name.slice(0, 50),
+      paymentSchedule: {
+        interval: { length: String(input.intervalMonths), unit: 'months' },
+        startDate: input.startDate,
+        // "9999" = ongoing, no end date (08 §5).
+        totalOccurrences: '9999',
+      },
+      amount: centsToDecimal(input.amountCents),
+      order: { invoiceNumber: input.invoiceNumber },
+      profile: {
+        customerProfileId: input.profile.customerProfileId,
+        customerPaymentProfileId: input.profile.paymentProfileId,
+      },
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Response mapping
+// ---------------------------------------------------------------------------
+
+function nullable(value: unknown): string | null {
+  const s = str(value);
+  return s === '' ? null : s;
+}
+
+function readProfile(body: Record<string, unknown>): ProfileIds | null {
+  const profile = body.profileResponse;
+  if (!isObject(profile)) return null;
+  const customerProfileId = str(profile.customerProfileId);
+  const paymentProfileId = str(listOf(profile.customerPaymentProfileIdList, 'numericString')[0]);
+  return customerProfileId && paymentProfileId ? { customerProfileId, paymentProfileId } : null;
+}
+
+/** Reasons 120–122: timed out at the processor and the system void failed (money may be held). */
+const PROCESSOR_TIMEOUT_REASONS = new Set(['120', '121', '122']);
+
+/** Maps a createTransaction response. Never says "not charged" unless the API said so. */
+export function mapChargeResponse(response: AnetResponse): ChargeOutcome {
+  const tr = response.body.transactionResponse;
+  if (!isObject(tr) || str(tr.responseCode) === '') {
+    // An "Error" with no transaction = the request was rejected (bad nonce, credentials,
+    // schema): nothing was charged. An "Ok" with no transaction makes no sense: unknown.
+    return response.resultCode === 'Error'
+      ? { kind: 'error', code: response.messages[0]?.code ?? 'unknown' }
+      : { kind: 'unknown', transId: null, reason: 'no_transaction_response' };
+  }
+  const transId = nullable(tr.transId);
+  const reasonCode =
+    str(listOf(tr.errors, 'error').map((e) => (isObject(e) ? e.errorCode : undefined))[0]) ||
+    str(listOf(tr.messages, 'message').map((m) => (isObject(m) ? m.code : undefined))[0]);
+  const card: CardSummary = {
+    accountNumber: nullable(tr.accountNumber),
+    accountType: nullable(tr.accountType),
+  };
+
+  // Test mode "approves" with transaction id 0 and stores nothing (08 §11): not a charge.
+  if (transId === '0') return { kind: 'error', code: 'TEST_MODE' };
+
+  switch (str(tr.responseCode)) {
+    case '1':
+      if (!transId) return { kind: 'unknown', transId: null, reason: 'missing_trans_id' };
+      return {
+        kind: 'approved',
+        transId,
+        authCode: nullable(tr.authCode),
+        profile: readProfile(response.body),
+        ...card,
+      };
+    case '4':
+      if (!transId) return { kind: 'unknown', transId: null, reason: 'missing_trans_id' };
+      return { kind: 'held_for_review', transId, profile: readProfile(response.body), ...card };
+    case '2':
+      return { kind: 'declined', transId, reasonCode, cardProblem: true };
+    default:
+      if (reasonCode === '11') return { kind: 'unknown', transId, reason: 'duplicate' };
+      if (PROCESSOR_TIMEOUT_REASONS.has(reasonCode)) {
+        return { kind: 'unknown', transId, reason: 'processor_timeout' };
+      }
+      return {
+        kind: 'declined',
+        transId,
+        reasonCode,
+        cardProblem: CARD_PROBLEM_REASONS.has(reasonCode),
+      };
+  }
+}
+
+/** Lookups must not mistake a failed call for "no records" (review 2026-10-08, finding 1). */
+function expectOk(response: AnetResponse, method: string): AnetResponse {
+  if (response.resultCode !== 'Ok') {
+    throw new GatewayUnknownOutcomeError(
+      method,
+      `lookup failed (${response.messages[0]?.code ?? 'no code'})`,
+    );
+  }
+  return response;
+}
+
+// ---------------------------------------------------------------------------
+// Implementation
+// ---------------------------------------------------------------------------
+
+export class AuthorizeNetGateway implements PaymentGateway {
+  readonly #client: AuthorizeNetClient;
+
+  constructor(options: AnetClientOptions | AuthorizeNetClient) {
+    this.#client =
+      options instanceof AuthorizeNetClient ? options : new AuthorizeNetClient(options);
+  }
+
+  async chargeWithNewProfile(input: ChargeInput): Promise<ChargeOutcome> {
+    return mapChargeResponse(await this.#client.call('createTransaction', chargeRequest(input)));
+  }
+
+  async getTransactionDetails(transId: string): Promise<TransactionDetails | null> {
+    const res = await this.#client.call('getTransactionDetails', { transId });
+    const t = res.body.transaction;
+    if (res.resultCode !== 'Ok' || !isObject(t)) return null;
+    const profile = isObject(t.profile) ? t.profile : {};
+    const card = isObject(t.payment) && isObject(t.payment.creditCard) ? t.payment.creditCard : {};
+    const order = isObject(t.order) ? t.order : {};
+    const customerProfileId = str(profile.customerProfileId);
+    const paymentProfileId = str(profile.customerPaymentProfileId);
+    const status = str(t.transactionStatus);
+    return {
+      transId: str(t.transId),
+      status,
+      outcome: classifyStatus(status),
+      invoiceNumber: nullable(order.invoiceNumber),
+      profile:
+        customerProfileId && paymentProfileId ? { customerProfileId, paymentProfileId } : null,
+      accountNumber: nullable(card.cardNumber),
+      accountType: nullable(card.cardType),
+    };
+  }
+
+  /** Fallback when the charge worked but the profile wasn't created (08 §2.6). */
+  async createProfileFromTransaction(transId: string): Promise<ProfileIds | null> {
+    const res = await this.#client.call('createCustomerProfileFromTransaction', { transId });
+    if (res.resultCode !== 'Ok') return null;
+    const customerProfileId = str(res.body.customerProfileId);
+    const paymentProfileId = str(listOf(res.body.customerPaymentProfileIdList, 'numericString')[0]);
+    return customerProfileId && paymentProfileId ? { customerProfileId, paymentProfileId } : null;
+  }
+
+  async createSubscription(input: SubscriptionInput): Promise<SubscriptionOutcome> {
+    const res = await this.#client.call('ARBCreateSubscription', subscriptionRequest(input));
+    const subscriptionId = str(res.body.subscriptionId);
+    if (res.resultCode === 'Ok' && subscriptionId) return { kind: 'created', subscriptionId };
+    // "Ok" without an id makes no sense: it may have been created (like R7 for charges).
+    if (res.resultCode === 'Ok') {
+      throw new GatewayUnknownOutcomeError('ARBCreateSubscription', 'Ok without subscriptionId');
+    }
+    return { kind: 'error', code: res.messages[0]?.code ?? 'unknown' };
+  }
+
+  async findProfileSubscriptions(customerProfileId: string): Promise<string[]> {
+    const res = expectOk(
+      await this.#client.call('getCustomerProfile', { customerProfileId }),
+      'getCustomerProfile',
+    );
+    return listOf(res.body.subscriptionIds, 'subscriptionId').map(str).filter(Boolean);
+  }
+
+  async cancelSubscription(subscriptionId: string): Promise<{ ok: boolean; code: string | null }> {
+    const res = await this.#client.call('ARBCancelSubscription', { subscriptionId });
+    return { ok: res.resultCode === 'Ok', code: res.messages[0]?.code ?? null };
+  }
+
+  async getSubscriptionStatus(subscriptionId: string): Promise<string | null> {
+    const res = await this.#client.call('ARBGetSubscriptionStatus', { subscriptionId });
+    return res.resultCode === 'Ok' ? nullable(res.body.status) : null;
+  }
+
+  async findTransactionsByInvoice(
+    invoiceNumber: string,
+    since: Date,
+    now: Date,
+  ): Promise<FoundTransaction[]> {
+    if (now.getTime() - since.getTime() > MAX_LOOKUP_AGE_MS) {
+      // The settled-batch search can't reach that far back (31-day API limit).
+      throw new GatewayUnknownOutcomeError('findTransactionsByInvoice', 'too old to search');
+    }
+    const found: FoundTransaction[] = [];
+
+    for (let page = 1; ; page += 1) {
+      const unsettled = expectOk(
+        await this.#client.call('getUnsettledTransactionList', {
+          status: 'any',
+          sorting: { orderBy: 'submitTimeUTC', orderDescending: 'true' },
+          paging: { limit: String(PAGE_SIZE), offset: String(page) },
+        }),
+        'getUnsettledTransactionList',
+      );
+      const transactions = listOf(unsettled.body.transactions, 'transaction');
+      found.push(...matchInvoice(transactions, invoiceNumber));
+      if (transactions.length < PAGE_SIZE) break;
+    }
+
+    // Settled batches from a day before `since`.
+    const batches = expectOk(
+      await this.#client.call('getSettledBatchList', {
+        includeStatistics: 'false',
+        firstSettlementDate: utcStamp(new Date(since.getTime() - DAY_MS)),
+        lastSettlementDate: utcStamp(now),
+      }),
+      'getSettledBatchList',
+    );
+    for (const batch of listOf(batches.body.batchList, 'batch').filter(isObject)) {
+      for (let page = 1; ; page += 1) {
+        const list = expectOk(
+          await this.#client.call('getTransactionList', {
+            batchId: str(batch.batchId),
+            sorting: { orderBy: 'submitTimeUTC', orderDescending: 'true' },
+            paging: { limit: String(PAGE_SIZE), offset: String(page) },
+          }),
+          'getTransactionList',
+        );
+        const transactions = listOf(list.body.transactions, 'transaction');
+        found.push(...matchInvoice(transactions, invoiceNumber));
+        if (transactions.length < PAGE_SIZE) break;
+      }
+    }
+    return found;
+  }
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const PAGE_SIZE = 1000;
+/** Settled batches can be searched 31 days back; keep a margin for the one-day lead. */
+export const MAX_LOOKUP_AGE_MS = 25 * DAY_MS;
+
+/** `2027-04-01T05:00:00Z`: the trailing Z makes the API read it as UTC (08 §9). */
+function utcStamp(date: Date): string {
+  return `${date.toISOString().slice(0, 19)}Z`;
+}
+
+function matchInvoice(transactions: unknown, invoiceNumber: string): FoundTransaction[] {
+  return listOf(transactions, 'transaction')
+    .filter(isObject)
+    .filter((t) => str(t.invoiceNumber) === invoiceNumber)
+    .map((t) => {
+      const status = str(t.transactionStatus);
+      return { transId: str(t.transId), status, outcome: classifyStatus(status) };
+    });
+}

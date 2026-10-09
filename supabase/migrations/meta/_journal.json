@@ -1,0 +1,48 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1791513180250,
+      "tag": "20261009023300_init_schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1791513220920,
+      "tag": "20261009023340_security_and_triggers",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1791513223525,
+      "tag": "20261009023343_reference_data",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1791514488653,
+      "tag": "20261009025448_checkout_attempt_lease",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1791515492696,
+      "tag": "20261009031132_checkout_attempt_payload",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1791516732019,
+      "tag": "20261009033212_checkout_attempt_lease_token",
+      "breakpoints": true
+    }
+  ]
+}

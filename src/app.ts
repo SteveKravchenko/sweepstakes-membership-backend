@@ -1,0 +1,73 @@
+import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { cors } from 'hono/cors';
+import { HTTPException } from 'hono/http-exception';
+import type { AppConfig } from './config/env';
+import type { Db } from './db/client';
+import { CLIENT_HEADER, csrfGuard } from './http';
+import type { PaymentGateway } from './integrations/authorizenet/gateway';
+import type { Mailer } from './integrations/mail';
+import { ApiError } from './lib/errors';
+import { log } from './lib/log';
+import type { Clock } from './lib/time';
+import { authRoutes } from './routes/auth';
+import { checkoutRoutes } from './routes/checkout';
+import { devRoutes, devToolsEnabled } from './routes/dev';
+import { meRoutes } from './routes/me';
+import { publicRoutes } from './routes/public';
+
+/** Everything the routes depend on, injected so tests can use PGlite and a fake clock. */
+export interface AppDeps {
+  db: Db;
+  clock: Clock;
+  config: AppConfig;
+  mailer: Mailer;
+  gateway: PaymentGateway;
+}
+
+/** Builds the API app (04-architecture.md §3, §5). Versioned routes live under /v1. */
+export function createApp(deps: AppDeps): Hono {
+  const app = new Hono();
+
+  // Exact origin allow-list with credentials (REQ-AUTH-3). Unknown origins get no CORS headers.
+  app.use(
+    '/v1/*',
+    cors({
+      origin: (origin) => (deps.config.ALLOWED_ORIGINS.includes(origin) ? origin : null),
+      credentials: true,
+      allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
+      allowHeaders: ['Content-Type', 'Idempotency-Key', CLIENT_HEADER],
+      maxAge: 600,
+    }),
+  );
+  app.use('/v1/*', bodyLimit({ maxSize: 32 * 1024 }));
+  app.use('/v1/*', csrfGuard(deps.config.ALLOWED_ORIGINS));
+
+  app.get('/health', (c) => c.json({ status: 'ok' }));
+  app.route('/v1', publicRoutes(deps));
+  app.route('/v1', authRoutes(deps));
+  app.route('/v1', meRoutes(deps));
+  app.route('/v1', checkoutRoutes(deps));
+  if (devToolsEnabled(deps.config)) app.route('/', devRoutes());
+
+  app.notFound((c) => c.json(new ApiError(404, 'NOT_FOUND', 'Not found').toBody(), 404));
+
+  app.onError((err, c) => {
+    if (err instanceof ApiError) {
+      return c.json(err.toBody(), err.status);
+    }
+    // Hono's own errors (e.g. body too large): keep the status, use our error shape.
+    if (err instanceof HTTPException && err.status < 500) {
+      return c.json(
+        new ApiError(err.status, 'VALIDATION', 'Invalid request.').toBody(),
+        err.status,
+      );
+    }
+    // The message can carry PII (a Postgres unique violation names the email): the logger
+    // masks it, and the client only ever gets a generic message (REQ-SEC-5).
+    log.error('Unhandled error', { error: err, method: c.req.method, path: c.req.path });
+    return c.json(new ApiError(500, 'INTERNAL', 'Something went wrong').toBody(), 500);
+  });
+
+  return app;
+}
