@@ -1,0 +1,30 @@
+# Runs the same checks as `pnpm check` on every pull request and on develop/main.
+# Needs no secrets: tests use PGlite, a fake payment gateway and throwaway keys (10-test-strategy).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - name: Enable pnpm (version from package.json)
+        run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - name: Typecheck, lint, format, tests
+        run: pnpm check
