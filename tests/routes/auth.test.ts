@@ -1,9 +1,11 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { LOGIN_CODE_MAX_ATTEMPTS } from '../../src/domain/auth';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createSession, PASSWORD_LINK_MAX_ATTEMPTS } from '../../src/domain/auth';
 import { createTestApp, postJson, TEST_ORIGIN, type TestApp } from '../helpers/app';
 import { insertMember } from '../helpers/factories';
 
+// D40: email + password login. Synthetic members and passwords only.
 const BASE_TIME = '2026-10-08T17:00:00Z';
+const PASSWORD = 'correct horse battery';
 let t: TestApp;
 let ipCounter = 0;
 
@@ -32,74 +34,118 @@ function sessionCookieFrom(res: Response): string {
 const me = (cookie?: string) =>
   t.app.request('/v1/me', cookie ? { headers: { Cookie: `__Host-vfg_session=${cookie}` } } : {});
 
-async function loginCodeFor(email: string, ip = freshIp()): Promise<string> {
-  const res = await postJson(t.app, '/v1/auth/login', { email }, ip);
+const withCookie = (cookie: string) => ({ Cookie: `__Host-vfg_session=${cookie}` });
+
+/** Asks for a reset link and returns the token from the emailed URL. */
+async function resetTokenFor(email: string, ip = freshIp()): Promise<string> {
+  const res = await postJson(t.app, '/v1/auth/password/forgot', { email }, ip);
   expect(res.status).toBe(202);
-  const message = t.mailer.lastLoginCode();
+  const message = t.mailer.lastPasswordLink();
   expect(message?.to).toBe(email);
-  return message!.code;
+  return new URLSearchParams(new URL(message!.url).hash.slice(1)).get('token')!;
 }
 
-const wrongCode = (code: string) => String((Number(code) + 1) % 1_000_000).padStart(6, '0');
+const reset = (token: string, password = PASSWORD, ip = freshIp()) =>
+  postJson(t.app, '/v1/auth/password/reset', { token, password }, ip);
 
-describe('POST /v1/auth/login (REQ-AUTH-1, D32)', () => {
+const login = (email: string, password = PASSWORD, ip = freshIp()) =>
+  postJson(t.app, '/v1/auth/login', { email, password }, ip);
+
+/** A member who has set a password, plus the session that setting it created. */
+async function memberWithPassword(seed: { email?: string; firstName?: string } = {}) {
+  const member = await insertMember(t.db, t.config, seed);
+  const res = await reset(await resetTokenFor(member.email));
+  expect(res.status).toBe(200);
+  return { ...member, cookie: sessionCookieFrom(res) };
+}
+
+describe('POST /v1/auth/password/forgot (D40)', () => {
   it('answers 202 for an unknown email and sends nothing (no account enumeration)', async () => {
-    const before = t.mailer.loginCodes.length;
-    const res = await postJson(t.app, '/v1/auth/login', { email: 'nobody@example.com' }, freshIp());
+    const before = t.mailer.passwordLinks.length;
+    const res = await postJson(
+      t.app,
+      '/v1/auth/password/forgot',
+      { email: 'nobody@example.com' },
+      freshIp(),
+    );
 
     expect(res.status).toBe(202);
     expect(await res.json()).toEqual({ ok: true });
-    expect(t.mailer.loginCodes.length).toBe(before);
+    expect(t.mailer.passwordLinks.length).toBe(before);
   });
 
-  it('emails a 6-digit code to a member', async () => {
+  it('emails a one-hour reset link to the website page', async () => {
     const { email } = await insertMember(t.db, t.config, { firstName: 'Avery' });
-    const code = await loginCodeFor(email);
+    await resetTokenFor(email);
 
-    expect(code).toMatch(/^\d{6}$/);
-    expect(t.mailer.lastLoginCode()).toMatchObject({ firstName: 'Avery', expiresInMinutes: 10 });
+    const message = t.mailer.lastPasswordLink()!;
+    expect(message).toMatchObject({ firstName: 'Avery', kind: 'reset', expiresIn: '60 minutes' });
+    // The token is in the #fragment, which browsers never send to servers or analytics.
+    expect(message.url).toMatch(
+      new RegExp(`^${TEST_ORIGIN}/reset-password#token=[0-9a-f-]{36}\\.[A-Za-z0-9_-]{43}$`),
+    );
   });
 
-  it('stores only a hash of the code', async () => {
-    const { id, email } = await insertMember(t.db, t.config);
-    const code = await loginCodeFor(email);
+  it('still answers 202 when the email fails (a 500 would show who is a member)', async () => {
+    const { email } = await insertMember(t.db, t.config);
+    const send = t.mailer.sendPasswordLink.bind(t.mailer);
+    t.mailer.sendPasswordLink = () => Promise.reject(new Error('mail provider down'));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const res = await postJson(t.app, '/v1/auth/password/forgot', { email }, freshIp());
+      expect(res.status).toBe(202);
+      expect(errors).toHaveBeenCalled();
+    } finally {
+      t.mailer.sendPasswordLink = send;
+      errors.mockRestore();
+    }
+  });
 
-    const { rows } = await t.pg.query<{ token_hash: string }>(
-      `select token_hash from app.auth_tokens where member_id = $1`,
+  it('stores only a keyed hash of the link secret', async () => {
+    const { id, email } = await insertMember(t.db, t.config);
+    const token = await resetTokenFor(email);
+    const secret = token.split('.')[1]!;
+
+    const { rows } = await t.pg.query<{ token_hash: string; purpose: string }>(
+      `select token_hash, purpose from app.auth_tokens where member_id = $1`,
       [id],
     );
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.token_hash).not.toContain(code);
+    expect(rows[0]!.purpose).toBe('password_reset');
+    expect(rows[0]!.token_hash).not.toContain(secret);
   });
 
   it('rate-limits repeated requests for the same email (REQ-SEC-8)', async () => {
     const { email } = await insertMember(t.db, t.config);
     const ip = freshIp();
     for (let i = 0; i < 5; i += 1) {
-      expect((await postJson(t.app, '/v1/auth/login', { email }, ip)).status).toBe(202);
+      expect((await postJson(t.app, '/v1/auth/password/forgot', { email }, ip)).status).toBe(202);
     }
-    const res = await postJson(t.app, '/v1/auth/login', { email }, ip);
-
+    const res = await postJson(t.app, '/v1/auth/password/forgot', { email }, ip);
     expect(res.status).toBe(429);
     expect(await res.json()).toMatchObject({ error: { code: 'RATE_LIMITED' } });
 
     t.clock.advance(15 * 60 * 1000 + 1000);
-    expect((await postJson(t.app, '/v1/auth/login', { email }, ip)).status).toBe(202);
+    expect((await postJson(t.app, '/v1/auth/password/forgot', { email }, ip)).status).toBe(202);
   });
 
   it('rejects an invalid email with a field error', async () => {
-    const res = await postJson(t.app, '/v1/auth/login', { email: 'not-an-email' }, freshIp());
+    const res = await postJson(
+      t.app,
+      '/v1/auth/password/forgot',
+      { email: 'not-an-email' },
+      freshIp(),
+    );
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ error: { code: 'VALIDATION', field: 'email' } });
   });
 });
 
-describe('POST /v1/auth/verify + session cookie (REQ-AUTH-2)', () => {
-  it('logs in with the right code, sets a hardened cookie, and verifies the email (D24)', async () => {
+describe('POST /v1/auth/password/reset (D40)', () => {
+  it('sets the password, logs in with a hardened cookie, and verifies the email (D24)', async () => {
     const { email } = await insertMember(t.db, t.config, { firstName: 'Avery', lastName: 'Lane' });
-    const code = await loginCodeFor(email);
+    const res = await reset(await resetTokenFor(email));
 
-    const res = await postJson(t.app, '/v1/auth/verify', { email, code }, freshIp());
     expect(res.status).toBe(200);
     const setCookie = res.headers.get('set-cookie') ?? '';
     expect(setCookie).toMatch(/^__Host-vfg_session=/);
@@ -114,103 +160,197 @@ describe('POST /v1/auth/verify + session cookie (REQ-AUTH-2)', () => {
     expect(profile.headers.get('Cache-Control')).toBe('no-store');
     expect(await profile.json()).toMatchObject({
       member: { firstName: 'Avery', lastName: 'Lane', email, emailVerified: true },
-      membership: null,
     });
+    expect((await login(email)).status).toBe(200);
   });
 
-  it('matches the email case-insensitively (T17)', async () => {
-    const { email } = await insertMember(t.db, t.config, { email: 'case.check@example.com' });
-    const code = await loginCodeFor(email);
-    const res = await postJson(
-      t.app,
-      '/v1/auth/verify',
-      { email: '  Case.Check@Example.com ', code },
-      freshIp(),
+  it('stores a scrypt hash, never the password', async () => {
+    const { id } = await memberWithPassword();
+    const { rows } = await t.pg.query<{ password_hash: string }>(
+      `select password_hash from app.members where id = $1`,
+      [id],
     );
-    expect(res.status).toBe(200);
+    expect(rows[0]!.password_hash).toMatch(/^scrypt\$\d+\$8\$1\$/);
+    expect(rows[0]!.password_hash).not.toContain(PASSWORD);
   });
 
-  it('rejects a wrong code', async () => {
+  it('works only once', async () => {
     const { email } = await insertMember(t.db, t.config);
-    const code = await loginCodeFor(email);
-    const res = await postJson(
-      t.app,
-      '/v1/auth/verify',
-      { email, code: wrongCode(code) },
-      freshIp(),
-    );
+    const token = await resetTokenFor(email);
+    expect((await reset(token)).status).toBe(200);
+    const again = await reset(token, 'another long password');
+    expect(again.status).toBe(400);
+    expect(await again.json()).toMatchObject({ error: { code: 'INVALID_LINK', field: 'token' } });
+  });
 
+  it('rejects a password under 10 characters without using up the link', async () => {
+    const { email } = await insertMember(t.db, t.config);
+    const token = await resetTokenFor(email);
+    const short = await reset(token, 'short');
+    expect(short.status).toBe(400);
+    expect(await short.json()).toMatchObject({ error: { code: 'VALIDATION', field: 'password' } });
+    expect((await reset(token)).status).toBe(200);
+  });
+
+  it('rejects an expired reset link (60 minutes)', async () => {
+    const { email } = await insertMember(t.db, t.config);
+    const token = await resetTokenFor(email);
+    t.clock.advance(60 * 60 * 1000 + 1000);
+    expect((await reset(token)).status).toBe(400);
+  });
+
+  it(`kills the link after ${PASSWORD_LINK_MAX_ATTEMPTS} wrong secrets`, async () => {
+    const { email } = await insertMember(t.db, t.config);
+    const token = await resetTokenFor(email);
+    const [id] = token.split('.');
+    const forged = `${id}.${'A'.repeat(43)}`;
+    const ip = freshIp();
+    for (let i = 0; i < PASSWORD_LINK_MAX_ATTEMPTS; i += 1) {
+      expect((await reset(forged, PASSWORD, ip)).status).toBe(400);
+    }
+    expect((await reset(token, PASSWORD, ip)).status).toBe(400);
+  });
+
+  it('a new link replaces the earlier one', async () => {
+    const { email } = await insertMember(t.db, t.config);
+    const first = await resetTokenFor(email);
+    const second = await resetTokenFor(email);
+    expect((await reset(first)).status).toBe(400);
+    expect((await reset(second)).status).toBe(200);
+  });
+
+  it('logs out every other session', async () => {
+    const { email, cookie } = await memberWithPassword();
+    const res = await reset(await resetTokenFor(email), 'a brand new password');
+    expect(res.status).toBe(200);
+    expect((await me(cookie)).status).toBe(401);
+    expect((await me(sessionCookieFrom(res))).status).toBe(200);
+  });
+
+  it.each([
+    '',
+    'not-a-token',
+    `${'0'.repeat(36)}.short`,
+    `${'-'.repeat(36)}.${'A'.repeat(43)}`,
+    `${'0'.repeat(36)}.${'A'.repeat(43)}`,
+  ])('rejects a malformed token with 400, never 500 %#', async (token) => {
+    const res = await reset(token);
     expect(res.status).toBe(400);
-    expect(await res.json()).toMatchObject({ error: { code: 'INVALID_CODE', field: 'code' } });
     expect(res.headers.get('set-cookie')).toBeNull();
   });
 
-  it(`kills the code after ${LOGIN_CODE_MAX_ATTEMPTS} wrong tries`, async () => {
+  it('two requests with the same link at once: only one sets the password', async () => {
     const { email } = await insertMember(t.db, t.config);
-    const code = await loginCodeFor(email);
-    const ip = freshIp();
-    for (let i = 0; i < LOGIN_CODE_MAX_ATTEMPTS; i += 1) {
-      const res = await postJson(t.app, '/v1/auth/verify', { email, code: wrongCode(code) }, ip);
-      expect(res.status).toBe(400);
+    const token = await resetTokenFor(email);
+    const results = await Promise.all([
+      reset(token, 'first long password'),
+      reset(token, 'second long password'),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 400]);
+    const winner = results[0].status === 200 ? 'first long password' : 'second long password';
+    expect((await login(email, winner)).status).toBe(200);
+  });
+});
+
+describe('POST /v1/auth/login (D40, REQ-AUTH-1)', () => {
+  it('logs in with the right password', async () => {
+    const { email } = await memberWithPassword();
+    const res = await login(email);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect((await me(sessionCookieFrom(res))).status).toBe(200);
+  });
+
+  it('matches the email case-insensitively (T17)', async () => {
+    await memberWithPassword({ email: 'case.check@example.com' });
+    expect((await login('  Case.Check@Example.com ')).status).toBe(200);
+  });
+
+  it('gives the same answer for a wrong password, an unknown email and no password yet', async () => {
+    const { email } = await memberWithPassword();
+    const noPassword = await insertMember(t.db, t.config);
+    const answers = [
+      await login(email, 'wrong password here'),
+      await login('nobody@example.com'),
+      await login(noPassword.email),
+    ];
+    for (const res of answers) {
+      expect(res.status).toBe(401);
+      expect(res.headers.get('set-cookie')).toBeNull();
     }
-    const res = await postJson(t.app, '/v1/auth/verify', { email, code }, ip);
-    expect(res.status).toBe(400);
+    const bodies = await Promise.all(answers.map((res) => res.json()));
+    expect(bodies[0]).toMatchObject({ error: { code: 'INVALID_CREDENTIALS' } });
+    expect(bodies[1]).toEqual(bodies[0]);
+    expect(bodies[2]).toEqual(bodies[0]);
   });
 
-  it('rejects an expired code (10 minutes)', async () => {
-    const { email } = await insertMember(t.db, t.config);
-    const code = await loginCodeFor(email);
-    t.clock.advance(10 * 60 * 1000 + 1000);
-
-    const res = await postJson(t.app, '/v1/auth/verify', { email, code }, freshIp());
-    expect(res.status).toBe(400);
-  });
-
-  it('accepts a code only once', async () => {
-    const { email } = await insertMember(t.db, t.config);
-    const code = await loginCodeFor(email);
+  it('rate-limits login attempts for the same email (REQ-SEC-8)', async () => {
+    const { email } = await memberWithPassword();
     const ip = freshIp();
-
-    expect((await postJson(t.app, '/v1/auth/verify', { email, code }, ip)).status).toBe(200);
-    expect((await postJson(t.app, '/v1/auth/verify', { email, code }, ip)).status).toBe(400);
-  });
-
-  it('replaces an earlier code with a new one', async () => {
-    const { email } = await insertMember(t.db, t.config);
-    const first = await loginCodeFor(email);
-    const second = await loginCodeFor(email);
-    const ip = freshIp();
-
-    if (first !== second) {
-      expect((await postJson(t.app, '/v1/auth/verify', { email, code: first }, ip)).status).toBe(
-        400,
-      );
+    for (let i = 0; i < 10; i += 1) {
+      expect((await login(email, 'wrong password here', ip)).status).toBe(401);
     }
-    expect((await postJson(t.app, '/v1/auth/verify', { email, code: second }, ip)).status).toBe(
-      200,
-    );
+    const res = await login(email, PASSWORD, ip);
+    expect(res.status).toBe(429);
   });
 
-  it('gives an unknown email the same error as a wrong code', async () => {
-    const res = await postJson(
-      t.app,
-      '/v1/auth/verify',
-      { email: 'nobody@example.com', code: '123456' },
-      freshIp(),
-    );
+  it('needs a password in the request', async () => {
+    const res = await postJson(t.app, '/v1/auth/login', { email: 'x@example.com' }, freshIp());
     expect(res.status).toBe(400);
-    expect(await res.json()).toMatchObject({ error: { code: 'INVALID_CODE' } });
+    expect(await res.json()).toMatchObject({ error: { code: 'VALIDATION', field: 'password' } });
+  });
+});
+
+describe('POST /v1/me/password (account page, D40)', () => {
+  const change = (cookie: string, currentPassword: string, newPassword: string) =>
+    postJson(t.app, '/v1/me/password', { currentPassword, newPassword }, withCookie(cookie));
+
+  it('changes the password, keeps this session and logs out the others', async () => {
+    const { email, cookie } = await memberWithPassword();
+    const other = sessionCookieFrom(await login(email));
+
+    const res = await change(cookie, PASSWORD, 'my new long password');
+    expect(res.status).toBe(204);
+    expect((await me(cookie)).status).toBe(200);
+    expect((await me(other)).status).toBe(401);
+    expect((await login(email)).status).toBe(401);
+    expect((await login(email, 'my new long password')).status).toBe(200);
+  });
+
+  it('makes any open set/reset link useless', async () => {
+    const { email, cookie } = await memberWithPassword();
+    const leaked = await resetTokenFor(email);
+    expect((await change(cookie, PASSWORD, 'my new long password')).status).toBe(204);
+    expect((await reset(leaked, 'attacker password!!')).status).toBe(400);
+  });
+
+  it('rejects a wrong current password', async () => {
+    const { cookie } = await memberWithPassword();
+    const res = await change(cookie, 'not my password', 'my new long password');
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({
+      error: { code: 'INVALID_CREDENTIALS', field: 'currentPassword' },
+    });
+  });
+
+  it('asks a member without a password to use their link first', async () => {
+    const { id } = await insertMember(t.db, t.config);
+    const session = await createSession(t.db, id, undefined, t.clock.now());
+    const res = await change(session.token, 'anything at all', 'my new long password');
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: { code: 'PASSWORD_NOT_SET' } });
+  });
+
+  it('needs a session', async () => {
+    const res = await postJson(t.app, '/v1/me/password', {
+      currentPassword: 'x',
+      newPassword: 'my new long password',
+    });
+    expect(res.status).toBe(401);
   });
 });
 
 describe('GET /v1/me and logout', () => {
-  async function loggedIn(): Promise<{ cookie: string; memberId: string }> {
-    const { id, email } = await insertMember(t.db, t.config);
-    const code = await loginCodeFor(email);
-    const res = await postJson(t.app, '/v1/auth/verify', { email, code }, freshIp());
-    return { cookie: sessionCookieFrom(res), memberId: id };
-  }
-
   it('needs a session', async () => {
     const res = await me();
     expect(res.status).toBe(401);
@@ -219,20 +359,16 @@ describe('GET /v1/me and logout', () => {
   });
 
   it('expires sessions after 30 days', async () => {
-    const { cookie } = await loggedIn();
+    const { cookie } = await memberWithPassword();
     t.clock.advance(30 * 24 * 60 * 60 * 1000 + 1000);
     expect((await me(cookie)).status).toBe(401);
   });
 
   it('revokes the session on logout', async () => {
-    const { cookie } = await loggedIn();
+    const { cookie } = await memberWithPassword();
     const res = await t.app.request('/v1/auth/logout', {
       method: 'POST',
-      headers: {
-        Origin: TEST_ORIGIN,
-        'X-VFG-Client': 'framer',
-        Cookie: `__Host-vfg_session=${cookie}`,
-      },
+      headers: { Origin: TEST_ORIGIN, 'X-VFG-Client': 'framer', ...withCookie(cookie) },
     });
 
     expect(res.status).toBe(204);
@@ -241,7 +377,7 @@ describe('GET /v1/me and logout', () => {
   });
 
   it('shows the live membership, not an older ended one', async () => {
-    const { cookie, memberId } = await loggedIn();
+    const { cookie, id: memberId } = await memberWithPassword();
     await t.pg.query(
       `insert into app.memberships (member_id, tier_code, billing_period, status, price_cents, started_at)
        values ($1, 'explorer', 'monthly', 'canceled', 1000, '2026-01-01'),
@@ -261,13 +397,13 @@ describe('GET /v1/me and logout', () => {
 });
 
 describe('CSRF and request hygiene (REQ-AUTH-3)', () => {
-  const email = { email: 'csrf.check@example.com' };
+  const body = { email: 'csrf.check@example.com', password: PASSWORD };
 
   it('blocks a state-changing request without the client header', async () => {
     const res = await t.app.request('/v1/auth/login', {
       method: 'POST',
       headers: { Origin: TEST_ORIGIN, 'Content-Type': 'application/json' },
-      body: JSON.stringify(email),
+      body: JSON.stringify(body),
     });
     expect(res.status).toBe(403);
     expect(await res.json()).toMatchObject({ error: { code: 'FORBIDDEN' } });
@@ -275,13 +411,13 @@ describe('CSRF and request hygiene (REQ-AUTH-3)', () => {
 
   it('blocks a foreign or missing Origin', async () => {
     expect(
-      (await postJson(t.app, '/v1/auth/login', email, { Origin: 'https://evil.example.com' }))
+      (await postJson(t.app, '/v1/auth/login', body, { Origin: 'https://evil.example.com' }))
         .status,
     ).toBe(403);
     const noOrigin = await t.app.request('/v1/auth/login', {
       method: 'POST',
       headers: { 'X-VFG-Client': 'framer', 'Content-Type': 'application/json' },
-      body: JSON.stringify(email),
+      body: JSON.stringify(body),
     });
     expect(noOrigin.status).toBe(403);
   });

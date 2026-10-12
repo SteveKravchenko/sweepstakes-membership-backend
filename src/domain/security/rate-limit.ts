@@ -14,10 +14,16 @@ export interface RateLimitRule {
 }
 
 export const RATE_LIMITS = {
-  loginPerEmail: { limit: 5, windowSeconds: 15 * 60 },
-  loginPerIp: { limit: 20, windowSeconds: 15 * 60 },
-  verifyPerEmail: { limit: 10, windowSeconds: 15 * 60 },
-  verifyPerIp: { limit: 30, windowSeconds: 15 * 60 },
+  /** Password login attempts (D40). */
+  loginPerEmail: { limit: 10, windowSeconds: 15 * 60 },
+  loginPerIp: { limit: 30, windowSeconds: 15 * 60 },
+  /** "Forgot password" emails. */
+  passwordEmailPerEmail: { limit: 5, windowSeconds: 15 * 60 },
+  passwordEmailPerIp: { limit: 20, windowSeconds: 15 * 60 },
+  /** Setting a password from a link. */
+  passwordResetPerIp: { limit: 30, windowSeconds: 15 * 60 },
+  /** Logged-in password change. */
+  passwordChangePerMember: { limit: 10, windowSeconds: 15 * 60 },
   checkoutPerIp: { limit: 20, windowSeconds: 60 * 60 },
 } as const satisfies Record<string, RateLimitRule>;
 

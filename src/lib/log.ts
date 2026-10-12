@@ -74,10 +74,16 @@ export function redact(value: unknown, depth = 0): unknown {
   if (depth > 6) return '[DEPTH]';
   if (typeof value === 'string') return maskText(value);
   if (value instanceof Error) {
-    const code = (value as { code?: unknown }).code;
+    // Query errors (e.g. Drizzle's DrizzleQueryError) put every SQL parameter in the message:
+    // names, addresses, password hashes. Keep only the database's own error (D40 review).
+    const isQueryError = 'query' in value || 'params' in value || /\bparams:/.test(value.message);
+    const source = isQueryError && value.cause instanceof Error ? value.cause : value;
+    const code = (source as { code?: unknown }).code ?? (value as { code?: unknown }).code;
+    const message =
+      isQueryError && source === value ? 'Database query failed' : maskText(source.message);
     return {
       name: value.name,
-      message: maskText(value.message),
+      message,
       ...(typeof code === 'string' || typeof code === 'number' ? { code } : {}),
     };
   }

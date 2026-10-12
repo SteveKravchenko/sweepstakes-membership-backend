@@ -63,6 +63,29 @@ describe('PII-masking logger (REQ-SEC-5)', () => {
     });
   });
 
+  it('D40 review: a query error keeps only the database error, never the SQL parameters', () => {
+    const cause = Object.assign(new Error('violates check constraint "members_zip_format"'), {
+      code: '23514',
+    });
+    const queryError = Object.assign(
+      new Error(
+        'Failed query: update "app"."members" set "password_hash" = $1 where "id" = $2\nparams: scrypt$131072$8$1$c2FsdA$aGFzaA,Jane Doe,1 Test St',
+      ),
+      { query: 'update …', params: ['scrypt$131072$8$1$c2FsdA$aGFzaA'], cause },
+    );
+    queryError.name = 'DrizzleQueryError';
+
+    expect(redact(queryError)).toEqual({
+      name: 'DrizzleQueryError',
+      message: 'violates check constraint "members_zip_format"',
+      code: '23514',
+    });
+    const noCause = Object.assign(new Error('Failed query: select 1\nparams: Jane Doe'), {
+      query: 'select 1',
+    });
+    expect(JSON.stringify(redact(noCause))).not.toMatch(/Jane|params/);
+  });
+
   it('writes JSON lines with no PII left in them', () => {
     const { logger, lines } = capture();
     logger.child({ requestId: 'r_1' }).info('Checkout for jane.doe@example.com', {

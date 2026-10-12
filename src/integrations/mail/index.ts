@@ -6,26 +6,55 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { log } from '../../lib/log';
 
-export interface LoginCodeMessage {
+/**
+ * A link to set the first password (after checkout) or to reset a forgotten one (D40).
+ * The URL holds a secret token: never log it.
+ */
+export interface PasswordLinkMessage {
   to: string;
   firstName: string;
-  code: string;
-  expiresInMinutes: number;
+  kind: 'set' | 'reset';
+  url: string;
+  /** Plain words, e.g. "7 days" or "60 minutes". */
+  expiresIn: string;
 }
 
 export interface Mailer {
-  sendLoginCode(message: LoginCodeMessage): Promise<void>;
+  sendPasswordLink(message: PasswordLinkMessage): Promise<void>;
 }
 
-/** Development stand-in: records that an email would be sent. Never logs the code. */
+const template = (message: PasswordLinkMessage) => `password_${message.kind}`;
+
+/** Stand-in until Postmark (M3): records that an email would be sent. Never logs the link. */
 export class LogMailer implements Mailer {
-  sendLoginCode(message: LoginCodeMessage): Promise<void> {
+  sendPasswordLink(message: PasswordLinkMessage): Promise<void> {
     log.info('Email not sent (no mail provider yet)', {
-      template: 'login_code',
+      template: template(message),
       to: message.to,
     });
     return Promise.resolve();
   }
+}
+
+/** Plain-text body; the M3 templates (Kirill's HTML designs) replace it. */
+function passwordLinkText(message: PasswordLinkMessage): { subject: string; body: string } {
+  const set = message.kind === 'set';
+  return {
+    subject: set ? 'Set your Voyage for Good password' : 'Reset your Voyage for Good password',
+    body: [
+      `Hi ${message.firstName},`,
+      '',
+      set
+        ? 'Welcome to Voyage for Good! Choose a password for your account here:'
+        : 'Someone asked to reset the password for your account. To choose a new one, open:',
+      message.url,
+      '',
+      `This link works once and expires in ${message.expiresIn}.`,
+      set
+        ? "If you didn't buy a membership, please tell us at support@voyageforgood.org."
+        : "If you didn't ask for this, you can ignore this email.",
+    ].join('\n'),
+  };
 }
 
 /**
@@ -36,33 +65,30 @@ export class LogMailer implements Mailer {
 export class DevFileMailer implements Mailer {
   constructor(private readonly dir: string) {}
 
-  async sendLoginCode(message: LoginCodeMessage): Promise<void> {
+  async sendPasswordLink(message: PasswordLinkMessage): Promise<void> {
     await mkdir(this.dir, { recursive: true });
-    const file = `${new Date().toISOString().replace(/[:.]/g, '-')}-login-code.txt`;
-    const body = [
-      `To: ${message.to}`,
-      'Subject: Your Voyage for Good login code',
-      '',
-      `Hi ${message.firstName},`,
-      '',
-      `Your login code is ${message.code}. It expires in ${message.expiresInMinutes} minutes.`,
-      '',
-    ].join('\n');
-    await writeFile(join(this.dir, file), body, 'utf8');
-    log.info('Dev email written', { template: 'login_code', file });
+    const name = template(message).replace('_', '-');
+    const file = `${new Date().toISOString().replace(/[:.]/g, '-')}-${name}.txt`;
+    const { subject, body } = passwordLinkText(message);
+    await writeFile(
+      join(this.dir, file),
+      [`To: ${message.to}`, `Subject: ${subject}`, '', body, ''].join('\n'),
+      'utf8',
+    );
+    log.info('Dev email written', { template: template(message), file });
   }
 }
 
 /** Test double that keeps messages in memory. */
 export class MemoryMailer implements Mailer {
-  readonly loginCodes: LoginCodeMessage[] = [];
+  readonly passwordLinks: PasswordLinkMessage[] = [];
 
-  sendLoginCode(message: LoginCodeMessage): Promise<void> {
-    this.loginCodes.push(message);
+  sendPasswordLink(message: PasswordLinkMessage): Promise<void> {
+    this.passwordLinks.push(message);
     return Promise.resolve();
   }
 
-  lastLoginCode(): LoginCodeMessage | undefined {
-    return this.loginCodes.at(-1);
+  lastPasswordLink(): PasswordLinkMessage | undefined {
+    return this.passwordLinks.at(-1);
   }
 }

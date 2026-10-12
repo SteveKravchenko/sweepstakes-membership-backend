@@ -43,6 +43,13 @@
       "when": 1791516732019,
       "tag": "20261009033212_checkout_attempt_lease_token",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1791788794842,
+      "tag": "20261012070634_password_login",
+      "breakpoints": true
     }
   ]
 }

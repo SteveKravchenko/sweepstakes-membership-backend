@@ -71,4 +71,17 @@ describe('loadConfig', () => {
       /ANET_ENV must be production/,
     );
   });
+
+  it('D40: needs an https SITE_URL (not localhost) in staging and production', () => {
+    expect(() => loadConfig({ ...valid(), APP_ENV: 'staging' })).toThrow(/SITE_URL is required/);
+    expect(() =>
+      loadConfig({ ...valid(), APP_ENV: 'staging', SITE_URL: 'http://localhost:3000' }),
+    ).toThrow(/SITE_URL/);
+    expect(
+      loadConfig({ ...valid(), APP_ENV: 'staging', SITE_URL: 'https://voyageforgood.org' })
+        .SITE_URL,
+    ).toBe('https://voyageforgood.org');
+    // Locally it is optional (links fall back to the first ALLOWED_ORIGINS entry).
+    expect(loadConfig(valid()).SITE_URL).toBeUndefined();
+  });
 });

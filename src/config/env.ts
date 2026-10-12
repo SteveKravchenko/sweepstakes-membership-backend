@@ -60,6 +60,8 @@ const envSchema = z
           .filter(Boolean),
       )
       .pipe(z.array(origin).min(1)),
+    /** Website origin for links in emails (the /reset-password page). Default: first ALLOWED_ORIGINS. */
+    SITE_URL: origin.optional(),
     ENROLLMENT_FORCE_OPEN: z.stringbool().default(false),
     CRON_SECRET: z.string().min(32).optional(),
     POSTMARK_SERVER_TOKEN: z.string().min(1).optional(),
@@ -82,6 +84,22 @@ const envSchema = z
         path: ['DATABASE_URL'],
         message: 'pglite:// is for local development only',
       });
+    }
+    if (env.APP_ENV === 'staging' || env.APP_ENV === 'production') {
+      // Emailed password links must point at the real website, never localhost (D40 review).
+      const site = env.SITE_URL ? new URL(env.SITE_URL) : null;
+      if (
+        !site ||
+        site.protocol !== 'https:' ||
+        ['localhost', '127.0.0.1'].includes(site.hostname)
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['SITE_URL'],
+          message:
+            'is required in staging and production (the https website, e.g. https://voyageforgood.org)',
+        });
+      }
     }
     if (env.APP_ENV === 'production' && env.ANET_ENV !== 'production') {
       ctx.addIssue({

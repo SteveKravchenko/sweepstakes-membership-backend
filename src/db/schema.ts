@@ -100,7 +100,13 @@ export const DISQUALIFY_CODES = [
   'fraud_or_tampering',
   'other',
 ] as const;
-export const AUTH_TOKEN_PURPOSES = ['login_code', 'email_verification'] as const;
+/** `login_code` is kept for old rows only; login is by password since D40. */
+export const AUTH_TOKEN_PURPOSES = [
+  'login_code',
+  'email_verification',
+  'password_set',
+  'password_reset',
+] as const;
 
 // ---------------------------------------------------------------------------
 // Column helpers
@@ -215,6 +221,9 @@ export const members = app
       email: text('email').notNull(),
       emailNormalized: text('email_normalized').notNull().unique(),
       emailVerifiedAt: tstz('email_verified_at'),
+      /** scrypt hash (`scrypt$N$r$p$salt$hash`, D40). Null until the member sets a password. */
+      passwordHash: text('password_hash'),
+      passwordUpdatedAt: tstz('password_updated_at'),
       firstName: text('first_name').notNull(),
       lastName: text('last_name').notNull(),
       /** AES-256-GCM, encrypted by the app (REQ-SEC-1). */
@@ -612,7 +621,7 @@ export const entryAdjustments = app
   .enableRLS();
 
 // ---------------------------------------------------------------------------
-// Login and sessions (D32)
+// Login and sessions (D32, D40)
 // ---------------------------------------------------------------------------
 
 export const authTokens = app

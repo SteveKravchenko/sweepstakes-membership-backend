@@ -1,11 +1,20 @@
 import { desc, eq, sql } from 'drizzle-orm';
 import { Hono, type MiddlewareHandler } from 'hono';
+import { z } from 'zod';
 import type { AppDeps } from '../app';
 import { members, memberships, tiers } from '../db/schema';
 import { LIVE_MEMBERSHIP_STATUSES } from '../db/schema';
-import { findSessionMember } from '../domain/auth';
-import { readSessionCookie, type AppEnv } from '../http';
+import { changePassword, findSessionMember, passwordField } from '../domain/auth';
+import { enforce, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit';
+import { readJson, readSessionCookie, type AppEnv } from '../http';
 import { ApiError } from '../lib/errors';
+import { PASSWORD_MAX_LENGTH } from '../lib/password';
+import { authDepsFrom } from './auth';
+
+const passwordChangeBody = z.object({
+  currentPassword: z.string().min(1, 'is required').max(PASSWORD_MAX_LENGTH),
+  newPassword: passwordField,
+});
 
 /** Requires a valid session cookie and sets `memberId` (REQ-AUTH-2). */
 export function requireMember({ db, clock }: AppDeps): MiddlewareHandler<AppEnv> {
@@ -77,6 +86,28 @@ export function meRoutes(deps: AppDeps): Hono<AppEnv> {
           }
         : null,
     });
+  });
+
+  // Account page: change password (D40). Other devices are logged out; this one stays in.
+  routes.post('/me/password', async (c) => {
+    const memberId = c.get('memberId');
+    const { currentPassword, newPassword } = await readJson(c, passwordChangeBody);
+    const now = deps.clock.now();
+    await enforce(
+      db,
+      rateLimitKey(deps.config.LOOKUP_HMAC_KEY, 'pw-change', memberId),
+      RATE_LIMITS.passwordChangePerMember,
+      now,
+    );
+    await changePassword(
+      authDepsFrom(deps),
+      memberId,
+      currentPassword,
+      newPassword,
+      readSessionCookie(c),
+      now,
+    );
+    return c.body(null, 204);
   });
 
   return routes;

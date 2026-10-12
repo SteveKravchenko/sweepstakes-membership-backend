@@ -10,7 +10,7 @@ const appWith = (env: Record<string, string>) =>
   createApp({
     db: {} as Db,
     clock: new FakeClock('2026-10-08T17:00:00Z'),
-    config: testConfig(env),
+    config: testConfig({ SITE_URL: 'https://voyageforgood.org', ...env }),
     mailer: new MemoryMailer(),
     gateway: new FakeGateway(),
   });
@@ -26,9 +26,25 @@ describe('sandbox checkout kit (M1.9)', () => {
     expect(html).toContain('/\\s/g');
     // The page never posts card data to our API: only the nonce.
     expect(html).toContain('payment: { opaqueData: response.opaqueData }');
-    // The login section uses the real endpoints.
+    // The login section uses the real endpoints (D40) and reads the token from the #fragment.
     expect(html).toContain("'/v1/auth/login'");
-    expect(html).toContain("'/v1/auth/verify'");
+    expect(html).toContain("'/v1/auth/password/reset'");
+    expect(html).toContain("'/v1/auth/password/forgot'");
+    expect(html).toContain("'/v1/me/password'");
+    expect(html).toContain('location.hash');
+    expect(html).toContain('<meta name="referrer" content="no-referrer">');
+  });
+
+  it('sends an emailed /reset-password link to the kit (the #token stays in the browser)', async () => {
+    const res = await appWith({ APP_ENV: 'development' }).request('/reset-password');
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('/dev/checkout-kit');
+    expect(res.headers.get('referrer-policy')).toBe('no-referrer');
+  });
+
+  it('has no /reset-password stand-in outside development', async () => {
+    const res = await appWith({ APP_ENV: 'staging' }).request('/reset-password');
+    expect(res.status).toBe(404);
   });
 
   it.each([

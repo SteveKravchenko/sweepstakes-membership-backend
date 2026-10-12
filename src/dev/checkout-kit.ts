@@ -11,6 +11,7 @@ export function checkoutKitHtml(): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
 <title>Sandbox Checkout Kit</title>
 <style>
   :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
@@ -62,17 +63,28 @@ Billing ZIP <b>46282</b> = decline. Never enter real card or personal data.</p>
 <h2>Result</h2>
 <pre id="out">Loading config…</pre>
 
-<h2>Member login (passwordless)</h2>
-<p>In development the code is written to a file in <code>.data/dev-mail/</code> (newest file).</p>
-<fieldset><legend>Login</legend>
+<h2 id="password">Member login (email and password)</h2>
+<p>After a purchase, a &ldquo;set your password&rdquo; email is written to <code>.data/dev-mail/</code> (newest file).
+Open the link in it: it brings you back here with the token filled in. &ldquo;Forgot password&rdquo; works the same way.</p>
+<fieldset><legend>1. Set or reset the password (from the emailed link)</legend>
+  <label>Token from the link <input id="resetToken" autocomplete="off"></label>
+  <label>New password (10+ characters) <input id="newPassword" type="password" autocomplete="new-password"></label>
+  <p><button type="button" id="savePassword">Save password (logs you in)</button></p>
+</fieldset>
+<fieldset><legend>2. Log in</legend>
   <label>Email <input id="loginEmail" type="email"></label>
-  <label>6-digit code <input id="loginCode" inputmode="numeric" maxlength="6"></label>
+  <label>Password <input id="loginPassword" type="password" autocomplete="current-password"></label>
   <p>
-    <button type="button" id="sendCode">1. Send code</button>
-    <button type="button" id="verify">2. Verify code</button>
-    <button type="button" id="me">3. GET /v1/me</button>
-    <button type="button" id="logout">4. Log out</button>
+    <button type="button" id="login">Log in</button>
+    <button type="button" id="me">GET /v1/me</button>
+    <button type="button" id="logout">Log out</button>
+    <button type="button" id="forgot">Forgot password</button>
   </p>
+</fieldset>
+<fieldset><legend>3. Change password (while logged in)</legend>
+  <label>Current password <input id="currentPassword" type="password" autocomplete="current-password"></label>
+  <label>New password <input id="changedPassword" type="password" autocomplete="new-password"></label>
+  <p><button type="button" id="changePassword">Change password</button></p>
 </fieldset>
 <pre id="loginOut">Use the email of a member you created above.</pre>
 
@@ -135,10 +147,21 @@ Billing ZIP <b>46282</b> = decline. Never enter real card or personal data.</p>
     let json = null; try { json = JSON.parse(text); } catch (_) {}
     $('loginOut').textContent = JSON.stringify({ request: method + ' ' + path, httpStatus: res.status, body: json }, null, 2);
   };
-  $('sendCode').onclick = () => call('POST', '/v1/auth/login', { email: $('loginEmail').value });
-  $('verify').onclick = () => call('POST', '/v1/auth/verify', { email: $('loginEmail').value, code: $('loginCode').value });
+  $('savePassword').onclick = () => call('POST', '/v1/auth/password/reset', { token: $('resetToken').value.trim(), password: $('newPassword').value });
+  $('login').onclick = () => call('POST', '/v1/auth/login', { email: $('loginEmail').value, password: $('loginPassword').value });
+  $('forgot').onclick = () => call('POST', '/v1/auth/password/forgot', { email: $('loginEmail').value });
   $('me').onclick = () => call('GET', '/v1/me');
   $('logout').onclick = () => call('POST', '/v1/auth/logout');
+  $('changePassword').onclick = () => call('POST', '/v1/me/password', { currentPassword: $('currentPassword').value, newPassword: $('changedPassword').value });
+  // Opened from an emailed link: /reset-password redirects here and the browser keeps the
+  // #token=… fragment. Read it, then clear it from the address bar (as the real page must).
+  const linkToken = new URLSearchParams(location.hash.slice(1)).get('token');
+  if (linkToken) {
+    $('resetToken').value = linkToken;
+    history.replaceState(null, '', location.pathname);
+    $('password').scrollIntoView();
+    $('loginOut').textContent = 'Token filled in from the email link. Choose a password and click "Save password".';
+  }
 </script>
 </body>
 </html>`;

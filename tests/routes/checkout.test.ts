@@ -69,6 +69,17 @@ type Body = ReturnType<typeof checkoutBody>;
 const checkout = (body: Body, key: string, ip = newIp()) =>
   postJson(t.app, '/v1/checkout', body, { 'Idempotency-Key': key, 'x-real-ip': ip });
 
+/** A checkout made while logged in (the session cookie of an earlier response). */
+const checkoutAs = (body: Body, key: string, cookie: string) =>
+  postJson(t.app, '/v1/checkout', body, {
+    'Idempotency-Key': key,
+    'x-real-ip': newIp(),
+    Cookie: `__Host-vfg_session=${cookie}`,
+  });
+
+const sessionCookie = (res: Response) =>
+  /__Host-vfg_session=([^;]+)/.exec(res.headers.get('set-cookie') ?? '')![1]!;
+
 async function rows<T>(sql: string, params: unknown[] = []): Promise<T[]> {
   return (await t.pg.query<T>(sql, params)).rows;
 }
@@ -172,6 +183,19 @@ describe('checkout for all 6 plans (M1: REQ-CHK-4)', () => {
       member: { email: body.member.email, emailVerified: false },
       membership: { tierCode: 'patron', status: 'active' },
     });
+  });
+
+  it('D40: emails one 7-day "set your password" link, not again on a repeated request', async () => {
+    const body = checkoutBody();
+    const key = newKey();
+    const linksFor = () => t.mailer.passwordLinks.filter((m) => m.to === body.member.email);
+
+    expect((await checkout(body, key)).status).toBe(201);
+    expect(linksFor()).toHaveLength(1);
+    expect(linksFor()[0]).toMatchObject({ kind: 'set', expiresIn: '7 days', firstName: 'Avery' });
+
+    expect((await checkout(body, key)).status).toBe(201);
+    expect(linksFor()).toHaveLength(1);
   });
 });
 
@@ -331,17 +355,19 @@ describe('never charge twice (REQ-CHK-5, T26)', () => {
     expect(t.gateway.charges).toHaveLength(1);
   });
 
-  it('lets a returning member (ended membership) join again on the same account', async () => {
+  it('lets a returning member (ended membership) join again on the same account, logged in', async () => {
     const body = checkoutBody();
-    await checkout(body, newKey());
+    const cookie = sessionCookie(await checkout(body, newKey()));
     await t.pg.query(
       `update app.memberships set status = 'canceled', ended_at = now() where member_id =
          (select id from app.members where email_normalized = $1)`,
       [body.member.email.toLowerCase()],
     );
 
-    const res = await checkout({ ...body, tier: 'explorer' }, newKey());
+    const res = await checkoutAs({ ...body, tier: 'explorer' }, newKey(), cookie);
     expect(res.status).toBe(201);
+    // Already logged in: no new session is handed out.
+    expect(res.headers.get('set-cookie')).toBeNull();
     const members = await rows(`select id from app.members where email_normalized = $1`, [
       body.member.email.toLowerCase(),
     ]);
@@ -349,6 +375,40 @@ describe('never charge twice (REQ-CHK-5, T26)', () => {
     expect(
       (await membershipsFor(body.member.email.toLowerCase())).map((m) => m.status).sort(),
     ).toEqual(['active', 'canceled']);
+  });
+
+  it('D40 review: a returning email that is not logged in as that account is refused before any charge', async () => {
+    const body = checkoutBody();
+    const owner = sessionCookie(await checkout(body, newKey()));
+    const stranger = sessionCookie(await checkout(checkoutBody(), newKey()));
+    await t.pg.query(
+      `update app.memberships set status = 'canceled', ended_at = now() where member_id =
+         (select id from app.members where email_normalized = $1)`,
+      [body.member.email.toLowerCase()],
+    );
+    const charges = t.gateway.charges.length;
+
+    for (const res of [
+      await checkout({ ...body, member: { ...body.member, firstName: 'Mallory' } }, newKey()),
+      await checkoutAs(body, newKey(), stranger),
+    ]) {
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ error: { code: 'LOGIN_REQUIRED' } });
+      expect(res.headers.get('set-cookie')).toBeNull();
+    }
+    expect(t.gateway.charges).toHaveLength(charges);
+    const [member] = await rows<{ first_name: string }>(
+      `select first_name from app.members where email_normalized = $1`,
+      [body.member.email.toLowerCase()],
+    );
+    expect(member!.first_name).toBe('Avery');
+    expect((await checkoutAs(body, newKey(), owner)).status).toBe(201);
+  });
+
+  it('D40 review: a brand-new account gets a short (1-day) session until the email is proven', async () => {
+    const res = await checkout(checkoutBody(), newKey());
+    const expires = /Expires=([^;]+)/i.exec(res.headers.get('set-cookie') ?? '')![1]!;
+    expect(Date.parse(expires) - Date.parse(BASE_TIME)).toBeLessThanOrEqual(24 * 60 * 60 * 1000);
   });
 });
 
@@ -830,6 +890,8 @@ describe('held for review (T33, REQ-CHK-10, D27)', () => {
       membership!.id,
     ]);
     expect(emails).toHaveLength(0);
+    // No "set your password" email either until the payment is approved (D27, D40 review).
+    expect(t.mailer.passwordLinks.filter((m) => m.to === body.member.email)).toHaveLength(0);
   });
 });
 

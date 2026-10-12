@@ -122,6 +122,8 @@ export interface CheckoutMeta {
   idempotencyKey: string;
   ip: string;
   userAgent: string | undefined;
+  /** The logged-in member making this request, if any (a returning email must be logged in). */
+  sessionMemberId: string | null;
 }
 
 const FAILURES: Partial<Record<ErrorCode, [ContentfulStatusCode, string]>> = {
@@ -136,6 +138,10 @@ const FAILURES: Partial<Record<ErrorCode, [ContentfulStatusCode, string]>> = {
   ],
   CHECKOUT_IN_PROGRESS: [409, 'Your checkout is still being processed. Please wait a moment.'],
   ALREADY_MEMBER: [409, 'This email already has a membership. Please log in instead.'],
+  LOGIN_REQUIRED: [
+    409,
+    'You already have an account with this email. Please log in first, then join again.',
+  ],
 };
 
 function failure(code: ErrorCode): ApiError {
@@ -330,6 +336,15 @@ async function createAttempt(
       )
       .limit(1);
     if (live) throw failure('ALREADY_MEMBER');
+
+    // A returning email (ended membership) may only buy again while logged in as that account,
+    // or a stranger could take it over: get a session and overwrite its details (D40 review).
+    const [account] = await tx
+      .select({ id: members.id })
+      .from(members)
+      .where(eq(members.emailNormalized, email))
+      .limit(1);
+    if (account && account.id !== meta.sessionMemberId) throw failure('LOGIN_REQUIRED');
 
     const [open] = await tx
       .select({ id: checkoutAttempts.id })

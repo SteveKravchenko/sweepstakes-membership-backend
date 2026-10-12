@@ -3,9 +3,11 @@ import { z } from 'zod';
 import type { AppDeps } from '../app';
 import {
   createSession,
-  requestLoginCode,
+  loginWithPassword,
+  passwordField,
+  requestPasswordReset,
+  resetPassword,
   revokeSession,
-  verifyLoginCode,
   type AuthDeps,
 } from '../domain/auth';
 import { contactFields, normalizeEmail } from '../domain/members/contact';
@@ -18,14 +20,35 @@ import {
   setSessionCookie,
   type AppEnv,
 } from '../http';
+import { DEFAULT_PASSWORD_COST, PASSWORD_MAX_LENGTH, TEST_PASSWORD_COST } from '../lib/password';
 
-const loginBody = z.object({ email: contactFields.email });
-const verifyBody = z.object({ email: contactFields.email, code: z.string().trim().max(10) });
+/** Login settings from the app config (D40). Tests hash with a fast cost. */
+export function authDepsFrom({ db, mailer, config }: AppDeps): AuthDeps {
+  return {
+    db,
+    mailer,
+    sessionSecret: config.SESSION_SECRET,
+    siteUrl: config.SITE_URL ?? config.ALLOWED_ORIGINS[0]!,
+    passwordCost: config.APP_ENV === 'test' ? TEST_PASSWORD_COST : DEFAULT_PASSWORD_COST,
+  };
+}
 
-/** Passwordless login (D32): POST /auth/login → email code → POST /auth/verify → cookie. */
-export function authRoutes({ db, clock, config, mailer }: AppDeps): Hono<AppEnv> {
+const loginBody = z.object({
+  email: contactFields.email,
+  password: z.string().min(1, 'is required').max(PASSWORD_MAX_LENGTH),
+});
+const forgotBody = z.object({ email: contactFields.email });
+const resetBody = z.object({ token: z.string().trim().min(1).max(200), password: passwordField });
+
+/**
+ * Email + password login (D40):
+ * POST /auth/login → cookie · POST /auth/password/forgot → reset link by email ·
+ * POST /auth/password/reset (token from the link + new password) → cookie · POST /auth/logout.
+ */
+export function authRoutes(deps: AppDeps): Hono<AppEnv> {
+  const { db, clock, config } = deps;
   const routes = new Hono<AppEnv>();
-  const auth: AuthDeps = { db, mailer, sessionSecret: config.SESSION_SECRET };
+  const auth = authDepsFrom(deps);
   const key = (scope: string, value: string) => rateLimitKey(config.LOOKUP_HMAC_KEY, scope, value);
 
   routes.use('/auth/*', async (c, next) => {
@@ -33,22 +56,37 @@ export function authRoutes({ db, clock, config, mailer }: AppDeps): Hono<AppEnv>
     c.header('Cache-Control', 'no-store');
   });
 
-  // Always 202 for a valid request: the response never says whether the email is a member.
   routes.post('/auth/login', async (c) => {
-    const { email } = await readJson(c, loginBody);
+    const { email, password } = await readJson(c, loginBody);
     const now = clock.now();
     await enforce(db, key('login-ip', clientIp(c)), RATE_LIMITS.loginPerIp, now);
     await enforce(db, key('login-email', normalizeEmail(email)), RATE_LIMITS.loginPerEmail, now);
-    await requestLoginCode(auth, email, now);
+    const { memberId } = await loginWithPassword(auth, email, password);
+    const session = await createSession(db, memberId, c.req.header('User-Agent'), now);
+    setSessionCookie(c, session.token, session.expiresAt);
+    return c.json({ ok: true });
+  });
+
+  // Always 202 for a valid request: the response never says whether the email is a member.
+  routes.post('/auth/password/forgot', async (c) => {
+    const { email } = await readJson(c, forgotBody);
+    const now = clock.now();
+    await enforce(db, key('pw-email-ip', clientIp(c)), RATE_LIMITS.passwordEmailPerIp, now);
+    await enforce(
+      db,
+      key('pw-email', normalizeEmail(email)),
+      RATE_LIMITS.passwordEmailPerEmail,
+      now,
+    );
+    await requestPasswordReset(auth, email, now);
     return c.json({ ok: true }, 202);
   });
 
-  routes.post('/auth/verify', async (c) => {
-    const { email, code } = await readJson(c, verifyBody);
+  routes.post('/auth/password/reset', async (c) => {
+    const { token, password } = await readJson(c, resetBody);
     const now = clock.now();
-    await enforce(db, key('verify-ip', clientIp(c)), RATE_LIMITS.verifyPerIp, now);
-    await enforce(db, key('verify-email', normalizeEmail(email)), RATE_LIMITS.verifyPerEmail, now);
-    const { memberId } = await verifyLoginCode(auth, email, code, now);
+    await enforce(db, key('pw-reset-ip', clientIp(c)), RATE_LIMITS.passwordResetPerIp, now);
+    const { memberId } = await resetPassword(auth, token, password, now);
     const session = await createSession(db, memberId, c.req.header('User-Agent'), now);
     setSessionCookie(c, session.token, session.expiresAt);
     return c.json({ ok: true });
