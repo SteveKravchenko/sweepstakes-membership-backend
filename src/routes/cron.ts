@@ -1,14 +1,19 @@
 /**
  * Scheduled jobs (D28, D46). Vercel Cron calls them with `Authorization: Bearer <CRON_SECRET>`
- * (vercel.json). The billing route exists only with BILLING_RUN_ENABLED=true AND CRON_SECRET set:
- * off by default, so the M1 staging demo can never charge renewals. Locally a person can run one with
- * curl and the same header; it charges the Authorize.Net sandbox, so only with the user's OK.
+ * (vercel.json); without CRON_SECRET no cron route exists.
+ * - billing: only with BILLING_RUN_ENABLED=true as well (off by default, so the M1 staging demo
+ *   can never charge renewals). Locally a person can run it with curl and the same header; it
+ *   charges the Authorize.Net sandbox, so only with the user's OK.
+ * - entries: works the entry-ledger queue (hourly) and, at night, first re-arms everyone for the
+ *   changes that come with time alone (M2.2). They charge nothing.
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import type { AppDeps } from '../create-app.js';
 import { loadBillingPolicy, runBilling } from '../domain/billing/renewals.js';
+import { processEntryJobs, rearmAllEntries, type LedgerDeps } from '../domain/entries/ledger.js';
 import { ApiError } from '../lib/errors.js';
+import { log } from '../lib/log.js';
 
 /** Constant-time comparison of the whole header (hashes make the lengths equal). */
 function authorized(header: string | undefined, secret: string): boolean {
@@ -19,24 +24,53 @@ function authorized(header: string | undefined, secret: string): boolean {
   return timingSafeEqual(given, expected);
 }
 
+/** 404 when the route is off, 401 for a wrong header. */
+function guard(c: Context, secret: string | undefined, enabled = true): void {
+  if (!enabled || !secret) throw new ApiError(404, 'NOT_FOUND', 'Not found');
+  if (!authorized(c.req.header('authorization'), secret)) {
+    throw new ApiError(401, 'UNAUTHORIZED', 'Not authorized');
+  }
+}
+
+export function ledgerDepsFrom({ db, clock, config }: AppDeps): LedgerDeps {
+  return { db, clock, lookupKey: config.LOOKUP_HMAC_KEY };
+}
+
 export function cronRoutes(deps: AppDeps): Hono {
   const app = new Hono();
 
   app.get('/cron/billing', async (c) => {
-    const secret = deps.config.CRON_SECRET;
-    if (!deps.config.BILLING_RUN_ENABLED || !secret) {
-      throw new ApiError(404, 'NOT_FOUND', 'Not found');
-    }
-    if (!authorized(c.req.header('authorization'), secret)) {
-      throw new ApiError(401, 'UNAUTHORIZED', 'Not authorized');
-    }
+    guard(c, deps.config.CRON_SECRET, deps.config.BILLING_RUN_ENABLED);
     const summary = await runBilling({
       db: deps.db,
       clock: deps.clock,
       gateway: deps.gateway,
       policy: await loadBillingPolicy(deps.db, deps.clock.now()),
     });
-    return c.json({ ok: true, summary });
+    // The charges and declines just recorded re-armed their members' entry jobs. The billing
+    // run is already committed: an entries problem must not turn it into an error.
+    const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 20_000 }).catch(
+      (error: unknown) => {
+        log.error('Entry processing after the billing run failed', { error });
+        return null;
+      },
+    );
+    return c.json({ ok: true, summary, entries });
+  });
+
+  // Hourly: whatever is due (failed retries, anything a request left behind, the nightly backlog).
+  app.get('/cron/entries', async (c) => {
+    guard(c, deps.config.CRON_SECRET);
+    const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 50_000 });
+    return c.json({ ok: true, entries });
+  });
+
+  // Nightly: annual months on the 1st, the end and the close change results with time alone.
+  app.get('/cron/entries-nightly', async (c) => {
+    guard(c, deps.config.CRON_SECRET);
+    const rearmed = await rearmAllEntries(deps.db);
+    const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 50_000 });
+    return c.json({ ok: true, rearmed, entries });
   });
 
   return app;

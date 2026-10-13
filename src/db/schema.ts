@@ -112,6 +112,14 @@ export const WAITLIST_EVENT_TYPES = ['subscribe', 'unsubscribe', 'resubscribe'] 
 export const WAITLIST_SOURCES = ['website', 'csv_import', 'emailtool_webhook', 'admin'] as const;
 /** `forfeited` was dropped with the "paid months" rules (03 v2.1, D43): a total can simply be 0. */
 export const ENTRY_RUN_STATUSES = ['provisional', 'final', 'ineligible'] as const;
+/** Early Bird (VIP) state of a run (03 §3 step 6). */
+export const VIP_STATES = ['none', 'pending', 'kept', 'lost'] as const;
+export const VIP_LOST_REASONS = [
+  'unsubscribed',
+  'not_on_list',
+  'membership_ended',
+  'not_verified',
+] as const;
 export const ENTRY_LINE_SOURCES = [
   'monthly',
   'early_bird',
@@ -295,6 +303,11 @@ export const members = app
       check(
         'members_disqualified_consistent',
         sql`(${t.eligibilityStatus} = 'disqualified') = (${t.disqualifiedCode} is not null)`,
+      ),
+      // The entry ledger needs the time of a disqualification (D50).
+      check(
+        'members_disqualified_at',
+        sql`(${t.eligibilityStatus} = 'disqualified') = (${t.disqualifiedAt} is not null)`,
       ),
     ],
   )
@@ -806,6 +819,11 @@ export const entryRuns = app
       rulesVersion: text('rules_version').notNull(),
       status: text('status', { enum: ENTRY_RUN_STATUSES }).notNull(),
       total: integer('total').notNull(),
+      /** Part of "did the result change" (D45), so kept as columns. */
+      vipState: text('vip_state', { enum: VIP_STATES }).notNull().default('none'),
+      vipLostReason: text('vip_lost_reason', { enum: VIP_LOST_REASONS }),
+      /** For the dashboard (M3): upcoming and removed entries, VIP details, E and the close. */
+      summary: jsonb('summary').notNull().default({}),
       computedAt: tstz('computed_at').notNull(),
       createdAt: createdAt(),
     },
@@ -813,6 +831,11 @@ export const entryRuns = app
       index('entry_runs_member_latest').on(t.sweepstakesId, t.memberId, t.computedAt),
       check('entry_runs_status', oneOf(t.status, ENTRY_RUN_STATUSES)),
       check('entry_runs_total_non_negative', sql`${t.total} >= 0`),
+      check('entry_runs_vip_state', oneOf(t.vipState, VIP_STATES)),
+      check(
+        'entry_runs_vip_lost_reason',
+        sql`(${t.vipState} = 'lost') = (${t.vipLostReason} is not null)`,
+      ),
     ],
   )
   .enableRLS();

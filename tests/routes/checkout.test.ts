@@ -161,6 +161,17 @@ describe('checkout for all 6 plans (M1: REQ-CHK-4)', () => {
       // No ARB (D46): the profile is stored and our scheduler charges it from the next date.
       expect(t.gateway.profileCharges).toHaveLength(0);
       const [membership] = await membershipsFor(body.member.email.toLowerCase());
+
+      // M2.2: the purchase leaves a provisional entry run right away (and its job is done).
+      const [run] = await rows<{ status: string; jobs_open: number }>(
+        `select r.status,
+                (select count(*)::int from app.outbox o
+                 where o.dedupe_key = 'entries:' || r.member_id and o.done_at is null) as jobs_open
+         from app.entry_runs r join app.memberships ms on ms.member_id = r.member_id
+         where ms.id = $1`,
+        [membership!.id],
+      );
+      expect(run).toEqual({ status: 'provisional', jobs_open: 0 });
       expect(membership?.status).toBe('active');
       expect(membership?.anet_subscription_id).toBeNull();
       const [billing] = await rows(
@@ -1001,5 +1012,33 @@ describe('request validation', () => {
     expect(res.status).toBe(422);
     expect(await res.json()).toMatchObject({ error: { field: 'tier' } });
     expect(t.gateway.charges).toHaveLength(0);
+  });
+});
+
+describe('entry ledger after checkout (M2.2)', () => {
+  it('a failing entry recompute never fails the purchase; the job waits for a retry', async () => {
+    const own = await createTestApp({ now: BASE_TIME });
+    try {
+      // A malformed rule setting makes every recompute fail (strict settings, never a default).
+      await own.pg.query(
+        `insert into app.rule_settings (sweepstakes_id, key, value)
+         select id, 'not_a_real_setting', 'true'::jsonb from app.sweepstakes`,
+      );
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      const body = checkoutBody();
+      const res = await postJson(own.app, '/v1/checkout', body, {
+        'Idempotency-Key': newKey(),
+        'x-real-ip': newIp(),
+      });
+      expect(res.status).toBe(201);
+      const jobs = (
+        await own.pg.query<{ attempts: number; done: boolean }>(
+          `select attempts, done_at is not null as done from app.outbox where type = 'entries.recompute'`,
+        )
+      ).rows;
+      expect(jobs).toEqual([{ attempts: 1, done: false }]);
+    } finally {
+      await own.pg.close();
+    }
   });
 });

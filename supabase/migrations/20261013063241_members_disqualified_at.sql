@@ -1,0 +1,1 @@
+ALTER TABLE "app"."members" ADD CONSTRAINT "members_disqualified_at" CHECK (("app"."members"."eligibility_status" = 'disqualified') = ("app"."members"."disqualified_at" is not null));

@@ -258,16 +258,25 @@ describe('constraints', () => {
     ).rejects.toThrow(/members_zip_format/);
   });
 
-  it('needs a disqualification code exactly when a member is disqualified (REQ-ELIG-7)', async () => {
+  it('needs a disqualification code and time exactly when a member is disqualified (REQ-ELIG-7, D50)', async () => {
     const memberId = await insertMember('dq.check@example.com');
 
     await expect(
       t.pg.query(`update app.members set eligibility_status = 'disqualified' where id = $1`, [
         memberId,
       ]),
-    ).rejects.toThrow(/members_disqualified_consistent/);
+    ).rejects.toThrow(/members_disqualified_(consistent|at)/);
+    // The entry ledger needs the time (members_disqualified_at).
+    await expect(
+      t.pg.query(
+        `update app.members set eligibility_status = 'disqualified', disqualified_code = 'automated_entry'
+         where id = $1`,
+        [memberId],
+      ),
+    ).rejects.toThrow(/members_disqualified_at/);
     await t.pg.query(
-      `update app.members set eligibility_status = 'disqualified', disqualified_code = 'automated_entry'
+      `update app.members set eligibility_status = 'disqualified', disqualified_code = 'automated_entry',
+         disqualified_at = now()
        where id = $1`,
       [memberId],
     );

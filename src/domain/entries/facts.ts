@@ -4,7 +4,7 @@
  * checkout and the renewal scheduler write. Waitlist facts and corrections come with the
  * ledger (M2.2).
  */
-import { eq, inArray } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
 import { memberships, payments } from '../../db/schema.js';
 import type { EntryCharge, EntryChargeback, EntryMembership, EntryRefund } from './engine.js';
@@ -18,12 +18,19 @@ export interface BillingFacts {
 
 const LIVE = new Set(['active', 'past_due', 'pending_review']);
 
+/**
+ * Memberships and their payments in ONE statement, so both come from the same snapshot: a
+ * renewal writes the payment and moves the membership in one transaction, and a recompute must
+ * never see only half of it (review of D50).
+ */
 export async function loadBillingFacts(db: Db, memberId: string): Promise<BillingFacts> {
-  const ms = await db.select().from(memberships).where(eq(memberships.memberId, memberId));
-  const ids = ms.map((m) => m.id);
-  const rows = ids.length
-    ? await db.select().from(payments).where(inArray(payments.membershipId, ids))
-    : [];
+  const joined = await db
+    .select({ membership: memberships, payment: payments })
+    .from(memberships)
+    .leftJoin(payments, eq(payments.membershipId, memberships.id))
+    .where(eq(memberships.memberId, memberId));
+  const ms = [...new Map(joined.map((r) => [r.membership.id, r.membership])).values()];
+  const rows = joined.flatMap((r) => (r.payment ? [r.payment] : []));
 
   return {
     memberships: ms.map((m) => {
