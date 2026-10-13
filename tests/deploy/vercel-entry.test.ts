@@ -6,9 +6,10 @@
  * - Vercel runs the compiled files as Node ESM ("type": "module"), so every relative import in
  *   src/ needs its .js extension.
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { DevFileMailer, LogMailer, StagingMailbox } from '../../src/integrations/mail';
 import type { Db } from '../../src/db/client';
@@ -56,6 +57,63 @@ describe('Vercel entry (Hono zero-config)', () => {
     }
     expect(problems).toEqual([]);
   });
+});
+
+describe('Vercel type check (deploy log)', () => {
+  // Vercel type-checks through a TypeScript language service that does not follow pnpm's
+  // symlinks. @types/node's own dependency undici-types must therefore be at the top of
+  // node_modules (publicHoistPattern in pnpm-workspace.yaml), or Response/Request lose their
+  // members and the deploy log fills with errors.
+  it('undici-types is hoisted, and it is the copy @types/node uses', () => {
+    const hoisted = join(ROOT, 'node_modules/undici-types');
+    expect(existsSync(join(hoisted, 'package.json'))).toBe(true);
+    const typesNode = realpathSync(join(ROOT, 'node_modules/@types/node'));
+    expect(realpathSync(hoisted)).toBe(realpathSync(join(typesNode, '../../undici-types')));
+  });
+
+  it('src/index.ts and everything it imports type-check without following symlinks', () => {
+    const configFile = join(ROOT, 'tsconfig.json');
+    const config = ts.readConfigFile(configFile, (f) => ts.sys.readFile(f));
+    const parsed = ts.parseJsonConfigFileContent(
+      config.config,
+      ts.sys,
+      ROOT,
+      undefined,
+      configFile,
+    );
+    const entry = join(ROOT, 'src/index.ts');
+    const service = ts.createLanguageService(
+      {
+        getScriptFileNames: () => [entry],
+        getScriptVersion: () => '1',
+        getScriptSnapshot: (f) =>
+          existsSync(f) ? ts.ScriptSnapshot.fromString(readFileSync(f, 'utf8')) : undefined,
+        fileExists: (f) => ts.sys.fileExists(f),
+        readFile: (f) => ts.sys.readFile(f),
+        readDirectory: (...args) => ts.sys.readDirectory(...args),
+        getDirectories: (d) => ts.sys.getDirectories(d),
+        directoryExists: (d) => ts.sys.directoryExists(d),
+        useCaseSensitiveFileNames: () => ts.sys.useCaseSensitiveFileNames,
+        getCurrentDirectory: () => ROOT,
+        getCompilationSettings: () => parsed.options,
+        getDefaultLibFileName: (o) => ts.getDefaultLibFilePath(o),
+        // No realpath: like Vercel's build.
+      },
+      ts.createDocumentRegistry(),
+    );
+    const problems = service
+      .getProgram()!
+      .getSourceFiles()
+      .filter((f) => !f.fileName.includes('/node_modules/'))
+      .flatMap((f) =>
+        service.getSemanticDiagnostics(f.fileName).map((d) => {
+          const { line, character } = f.getLineAndCharacterOfPosition(d.start ?? 0);
+          const text = ts.flattenDiagnosticMessageText(d.messageText, ' ');
+          return `${relative(ROOT, f.fileName)}(${line + 1},${character + 1}): ${text}`;
+        }),
+      );
+    expect(problems).toEqual([]);
+  }, 60_000);
 });
 
 describe('password emails per environment (runtime.ts)', () => {
