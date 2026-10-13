@@ -47,6 +47,13 @@ describe('sandbox checkout kit (M1.9), local development', () => {
     expect(html).toContain('Accept.dispatchData');
     expect(html).toContain('BECOME A MEMBER');
     expect(html).toContain('/\\s/g');
+    // Both card fields strip spaces: no template escape turned the \s into a plain "s".
+    expect(html.split('.replace(/\\s/g').length - 1).toBe(2);
+    expect(html).not.toContain('.replace(/s/g');
+    // M2.7: account actions, the waitlist and the test tools.
+    expect(html).toContain("'/v1/me/payment-method'");
+    expect(html).toContain("'/dev/tools/make-due'");
+    expect(html).toContain("'/v1/waitlist'");
     // The page never posts card data to our API: only the nonce.
     expect(html).toContain('payment: { opaqueData: response.opaqueData }');
     // The login section uses the real endpoints (D40) and reads the token from the #fragment.
@@ -81,6 +88,12 @@ describe('sandbox checkout kit (M1.9), local development', () => {
     const app = appWith({ APP_ENV, ANET_ENV, ...extra });
     expect((await app.request('/dev/checkout-kit')).status).toBe(404);
     expect((await app.request('/reset-password')).status).toBe(404);
+    // The M2.7 test tools (one of them charges sandbox renewals) don't exist either.
+    expect((await app.request('/dev/tools/inspect?email=a@example.com')).status).toBe(404);
+    expect((await postJson(app, '/dev/tools/run-billing', {})).status).toBe(404);
+    expect((await postJson(app, '/dev/tools/make-due', { email: 'a@example.com' })).status).toBe(
+      404,
+    );
   });
 
   it('staging can never run with production Authorize.Net (the config refuses it)', () => {

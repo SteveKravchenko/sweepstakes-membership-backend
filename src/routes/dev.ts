@@ -1,13 +1,20 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono, type MiddlewareHandler } from 'hono';
+import { z } from 'zod';
 import type { AppConfig } from '../config/env.js';
 import type { AppDeps } from '../create-app.js';
 import { checkoutKitHtml } from '../dev/checkout-kit.js';
 import { mailboxHtml } from '../dev/mailbox.js';
+import { inspectMember, makeRenewalDueToday, previewEntries } from '../dev/tools.js';
+import { reconcile } from '../domain/billing/reconcile.js';
+import { runBilling, loadBillingPolicy } from '../domain/billing/renewals.js';
+import { processEntryJobs } from '../domain/entries/ledger.js';
 import { hit, overLimit, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit.js';
-import { clientIp } from '../http/index.js';
+import { clientIp, csrfGuard, readJson } from '../http/index.js';
 import { StagingMailbox } from '../integrations/mail/index.js';
 import { ApiError } from '../lib/errors.js';
+import { ctToInstant, isValidDate } from '../lib/time.js';
+import { eventDepsFrom, ledgerDepsFrom } from './deps.js';
 
 export type TestPagesMode = 'development' | 'staging';
 
@@ -80,6 +87,60 @@ export function devRoutes(deps: AppDeps, mode: TestPagesMode): Hono {
   }
 
   routes.get('/dev/checkout-kit', (c) => c.html(checkoutKitHtml(mode)));
+
+  // Test tools (M2.7). The browser sends the staging login with every request, so the actions
+  // also need the site's Origin and the client header (no cross-site form can trigger them).
+  routes.use('/dev/tools/*', csrfGuard(deps.config.ALLOWED_ORIGINS, /(?!)/));
+  const emailQuery = (value: string | undefined): string => {
+    if (!value || value.length > 254)
+      throw new ApiError(400, 'VALIDATION', 'email is required', 'email');
+    return value;
+  };
+
+  routes.get('/dev/tools/inspect', async (c) =>
+    c.json(await inspectMember(deps, emailQuery(c.req.query('email')))),
+  );
+
+  routes.get('/dev/tools/entries-preview', async (c) => {
+    const asOf = c.req.query('asOf') ?? '';
+    if (!isValidDate(asOf))
+      throw new ApiError(400, 'VALIDATION', 'asOf must be YYYY-MM-DD', 'asOf');
+    // Noon Central Time on that day.
+    const at = ctToInstant(asOf, '12:00:00');
+    return c.json(await previewEntries(ledgerDepsFrom(deps), emailQuery(c.req.query('email')), at));
+  });
+
+  const emailBody = z.object({ email: z.string().min(3).max(254) });
+  routes.post('/dev/tools/make-due', async (c) => {
+    const { email } = await readJson(c, emailBody);
+    return c.json(await makeRenewalDueToday(deps, email));
+  });
+
+  // The same runs as the cron routes, without handing out CRON_SECRET. The billing run charges
+  // the sandbox, so it exists only with BILLING_RUN_ENABLED (as the cron).
+  routes.post('/dev/tools/run-billing', async (c) => {
+    if (!deps.config.BILLING_RUN_ENABLED) {
+      throw new ApiError(
+        409,
+        'MEMBERSHIP_STATE',
+        'Renewal charges are switched off here (BILLING_RUN_ENABLED).',
+      );
+    }
+    const summary = await runBilling({
+      db: deps.db,
+      clock: deps.clock,
+      gateway: deps.gateway,
+      policy: await loadBillingPolicy(deps.db, deps.clock.now()),
+    });
+    const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 20_000 });
+    return c.json({ summary, entries });
+  });
+
+  routes.post('/dev/tools/run-reconcile', async (c) => {
+    const report = await reconcile(eventDepsFrom(deps));
+    const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 15_000 });
+    return c.json({ report, entries });
+  });
 
   if (mode === 'staging') {
     const mailbox = new StagingMailbox(deps.db, deps.clock);
