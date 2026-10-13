@@ -1,0 +1,356 @@
+/**
+ * Member and admin actions on a membership's billing (D46, A11, A12): renewal off and on,
+ * a plan change at the next billing date, fixing a failed payment, refunds, the billing-error
+ * mark and chargebacks. The account page (M3), the admin page (M4) and the webhooks (M2.3)
+ * call these; none of them charges outside the renewal rules in renewals.ts.
+ */
+import { and, eq, inArray, isNull } from 'drizzle-orm';
+import type { Db } from '../../db/client';
+import { findTier } from '../../db/queries/catalog';
+import { BILLING_PERIODS, membershipChanges, memberships, outbox, payments } from '../../db/schema';
+import { ApiError } from '../../lib/errors';
+import { log } from '../../lib/log';
+import type { Clock } from '../../lib/time';
+import { chargeTry, type BillingDeps, type TryResult } from './renewals';
+import type { Plan } from './schedule';
+
+interface Deps {
+  db: Db;
+  clock: Clock;
+}
+
+type Membership = typeof memberships.$inferSelect;
+type Payment = typeof payments.$inferSelect;
+
+const CHARGE_KINDS = ['initial', 'recurring', 'recovery'] as const;
+
+function stateError(message: string): ApiError {
+  return new ApiError(409, 'MEMBERSHIP_STATE', message);
+}
+
+async function load(db: Db, membershipId: string): Promise<Membership> {
+  const [m] = await db.select().from(memberships).where(eq(memberships.id, membershipId));
+  if (!m) throw new ApiError(404, 'NOT_FOUND', 'Membership not found');
+  return m;
+}
+
+/** Renewal off (REQ-SUB-2): access until the paid time ends, never charged again. */
+export async function turnRenewalOff(
+  deps: Deps,
+  membershipId: string,
+  actor = 'member',
+): Promise<void> {
+  const now = deps.clock.now();
+  const m = await load(deps.db, membershipId);
+  if (m.status !== 'active' && m.status !== 'past_due')
+    throw stateError('This membership is not renewing.');
+  if (m.billingOwner !== 'backend') {
+    // A legacy ARB membership must be handed over first, or ARB would keep charging (D46).
+    throw stateError('Please contact support to cancel this membership.');
+  }
+  if (m.cancelAtPeriodEnd) return;
+  await deps.db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(memberships)
+      .set({
+        cancelAtPeriodEnd: true,
+        cancelRequestedAt: now,
+        pendingTierCode: null,
+        pendingBillingPeriod: null,
+        pendingChangeRequestedAt: null,
+      })
+      .where(and(eq(memberships.id, m.id), eq(memberships.cancelAtPeriodEnd, false)))
+      .returning({ id: memberships.id });
+    if (!row) return;
+    await tx.insert(membershipChanges).values({
+      membershipId: m.id,
+      type: 'cancel',
+      fromValue: { cancelAtPeriodEnd: false },
+      toValue: {
+        cancelAtPeriodEnd: true,
+        accessUntil: m.currentPeriodEndAt?.toISOString() ?? null,
+      },
+      effectiveAt: now,
+      actor,
+    });
+    await tx
+      .insert(outbox)
+      .values({
+        type: 'email.cancellation',
+        payload: { membershipId: m.id },
+        dedupeKey: `email.cancellation:${m.id}:${now.toISOString()}`,
+      })
+      .onConflictDoNothing();
+  });
+}
+
+/** Renewal back on, any time before the paid time runs out. */
+export async function turnRenewalOn(
+  deps: Deps,
+  membershipId: string,
+  actor = 'member',
+): Promise<void> {
+  const now = deps.clock.now();
+  const m = await load(deps.db, membershipId);
+  if (!m.cancelAtPeriodEnd) return;
+  // Past due: still within the fix window, so renewal can go back on (the fix pays the month).
+  const stillPaid = Boolean(m.currentPeriodEndAt && m.currentPeriodEndAt > now);
+  if (!(m.status === 'past_due' || (m.status === 'active' && stillPaid))) {
+    throw stateError('This membership has ended. Please join again.');
+  }
+  await deps.db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(memberships)
+      .set({ cancelAtPeriodEnd: false, cancelRequestedAt: null })
+      .where(
+        and(
+          eq(memberships.id, m.id),
+          eq(memberships.cancelAtPeriodEnd, true),
+          inArray(memberships.status, ['active', 'past_due']),
+        ),
+      )
+      .returning({ id: memberships.id });
+    if (!row) return;
+    await tx.insert(membershipChanges).values({
+      membershipId: m.id,
+      type: 'resume',
+      fromValue: { cancelAtPeriodEnd: true },
+      toValue: { cancelAtPeriodEnd: false },
+      effectiveAt: now,
+      actor,
+    });
+  });
+}
+
+/**
+ * A plan change takes effect on the next billing date (A11): the next charge is at the new
+ * plan's price and earns at the new level. Annual members' next billing date is their yearly
+ * renewal. It can be undone until then. Not while past due: a fix repeats the failed charge.
+ */
+export async function requestPlanChange(
+  deps: Deps & { downgradesAllowed?: boolean },
+  membershipId: string,
+  plan: Plan,
+): Promise<{ effectiveOn: string }> {
+  const now = deps.clock.now();
+  const m = await load(deps.db, membershipId);
+  if (m.status !== 'active') throw stateError('Please fix your payment before changing your plan.');
+  if (m.cancelAtPeriodEnd) throw stateError('Turn renewal back on to change your plan.');
+  if (m.billingOwner !== 'backend' || !m.nextBillingDate) {
+    throw stateError('Please contact support to change this plan.');
+  }
+  if (!(BILLING_PERIODS as readonly string[]).includes(plan.billingPeriod)) {
+    throw new ApiError(422, 'VALIDATION', 'billingPeriod is not valid', 'billingPeriod');
+  }
+  const [from, to] = await Promise.all([
+    findTier(deps.db, m.tierCode),
+    findTier(deps.db, plan.tierCode),
+  ]);
+  if (!to?.active) throw new ApiError(422, 'VALIDATION', 'tier is not a valid tier', 'tier');
+  if (plan.tierCode === m.tierCode && plan.billingPeriod === m.billingPeriod) {
+    throw stateError('This is already your plan.');
+  }
+  if (deps.downgradesAllowed === false && from && to.entriesPerMonth < from.entriesPerMonth) {
+    throw stateError('Moving to a lower plan is not available.');
+  }
+  await deps.db
+    .update(memberships)
+    .set({
+      pendingTierCode: plan.tierCode,
+      pendingBillingPeriod: plan.billingPeriod,
+      pendingChangeRequestedAt: now,
+    })
+    .where(and(eq(memberships.id, m.id), eq(memberships.status, 'active')));
+  return { effectiveOn: m.nextBillingDate };
+}
+
+/** Undo a waiting plan change before the billing date. */
+export async function cancelPlanChange(deps: Deps, membershipId: string): Promise<void> {
+  const m = await load(deps.db, membershipId);
+  // While past due the waiting change is on hold with the failed charge (03 §2).
+  if (m.status !== 'active' || m.billingOwner !== 'backend') {
+    throw stateError('Please fix your payment before changing your plan.');
+  }
+  await deps.db
+    .update(memberships)
+    .set({ pendingTierCode: null, pendingBillingPeriod: null, pendingChangeRequestedAt: null })
+    .where(and(eq(memberships.id, membershipId), eq(memberships.status, 'active')));
+}
+
+/**
+ * The member updated the card while past due: charge the missed period now (03 §2 "Fix
+ * payment"), at the failed charge's plan and price. Never while an earlier try is unresolved.
+ */
+export async function fixPastDue(deps: BillingDeps, membershipId: string): Promise<TryResult> {
+  const result = await chargeTry(deps, membershipId, 'fix');
+  if (result.kind === 'skipped') {
+    // A charge for this month may be in flight or already done: never suggest paying again.
+    if (['open_or_done', 'try_exists', 'lease_lost'].includes(result.reason)) {
+      throw new ApiError(
+        409,
+        'PAYMENT_UNCONFIRMED',
+        'Your last payment is still being processed. Please wait a few minutes.',
+      );
+    }
+    throw stateError('There is no payment to fix on this membership.');
+  }
+  return result;
+}
+
+async function chargeByTransId(db: Db, transId: string): Promise<Payment> {
+  const [charge] = await db
+    .select()
+    .from(payments)
+    .where(and(eq(payments.anetTransactionId, transId), inArray(payments.kind, CHARGE_KINDS)));
+  if (!charge) throw new ApiError(404, 'NOT_FOUND', 'Charge not found');
+  return charge;
+}
+
+/**
+ * A refund made in Authorize.Net (REQ-SUB-8). The entry engine removes that charge's entries
+ * unless the admin marks it as a billing error (A12). Idempotent per refund transaction id.
+ * A refund alone doesn't end the membership (Q22 default).
+ */
+export async function recordRefund(
+  deps: Deps,
+  input: { chargeTransId: string; refundTransId: string; amountCents: number; at: Date },
+): Promise<string> {
+  const charge = await chargeByTransId(deps.db, input.chargeTransId);
+  const [row] = await deps.db
+    .insert(payments)
+    .values({
+      membershipId: charge.membershipId,
+      anetTransactionId: input.refundTransId,
+      kind: 'refund',
+      status: 'captured',
+      amountCents: input.amountCents,
+      refersToPaymentId: charge.id,
+      submittedAt: input.at,
+    })
+    .onConflictDoNothing({ target: payments.anetTransactionId })
+    .returning({ id: payments.id });
+  if (row) return row.id;
+  const [existing] = await deps.db
+    .select({ id: payments.id })
+    .from(payments)
+    .where(eq(payments.anetTransactionId, input.refundTransId));
+  return existing!.id;
+}
+
+/** The admin's mark: the refund was our billing mistake, so the entries come back (A12). */
+export async function markRefundBillingError(
+  deps: Deps,
+  refundPaymentId: string,
+  input: { by: string; reason: string },
+): Promise<void> {
+  if (!input.reason.trim()) throw new ApiError(422, 'VALIDATION', 'reason is required', 'reason');
+  const [row] = await deps.db
+    .update(payments)
+    .set({
+      billingErrorAt: deps.clock.now(),
+      billingErrorBy: input.by,
+      billingErrorReason: input.reason,
+    })
+    .where(
+      and(
+        eq(payments.id, refundPaymentId),
+        eq(payments.kind, 'refund'),
+        isNull(payments.billingErrorAt),
+      ),
+    )
+    .returning({ id: payments.id });
+  if (!row) throw new ApiError(404, 'NOT_FOUND', 'Refund not found or already marked');
+}
+
+/**
+ * A chargeback (REQ-SUB-9, A12): the charge's entries go and the membership ends at once, so
+ * nothing charges it again. Idempotent per charge. Recorded from a webhook or by the admin.
+ */
+export async function recordChargeback(
+  deps: Deps,
+  input: { chargeTransId: string; at: Date; actor: string },
+): Promise<string> {
+  const charge = await chargeByTransId(deps.db, input.chargeTransId);
+  return deps.db.transaction(async (tx) => {
+    // One chargeback per charge, even for two webhooks at once.
+    await tx
+      .select({ id: payments.id })
+      .from(payments)
+      .where(eq(payments.id, charge.id))
+      .for('update');
+    const [existing] = await tx
+      .select({ id: payments.id })
+      .from(payments)
+      .where(and(eq(payments.kind, 'chargeback'), eq(payments.refersToPaymentId, charge.id)));
+    if (existing) return existing.id;
+
+    const [cb] = await tx
+      .insert(payments)
+      .values({
+        membershipId: charge.membershipId,
+        kind: 'chargeback',
+        status: 'captured',
+        amountCents: charge.amountCents,
+        refersToPaymentId: charge.id,
+        submittedAt: input.at,
+      })
+      .returning({ id: payments.id });
+
+    const [ended] = await tx
+      .update(memberships)
+      .set({
+        status: 'terminated',
+        pastDueDate: null,
+        nextBillingDate: null,
+        endedAt: input.at,
+        endKnownAt: input.at,
+        endReason: 'chargeback',
+      })
+      .where(
+        and(
+          eq(memberships.id, charge.membershipId),
+          inArray(memberships.status, ['active', 'past_due', 'pending_review']),
+        ),
+      )
+      .returning({ id: memberships.id });
+    if (ended) {
+      await tx.insert(membershipChanges).values({
+        membershipId: charge.membershipId,
+        type: 'status',
+        toValue: { status: 'terminated', endReason: 'chargeback' },
+        effectiveAt: input.at,
+        actor: input.actor,
+        reason: 'chargeback (A12)',
+      });
+    }
+    log.warn('Chargeback recorded', { membershipId: charge.membershipId, ended: Boolean(ended) });
+    const [owner] = await tx
+      .select({ billingOwner: memberships.billingOwner })
+      .from(memberships)
+      .where(eq(memberships.id, charge.membershipId));
+    if (owner && owner.billingOwner !== 'backend') {
+      // A legacy ARB subscription keeps charging on its own: it must be cancelled (D46).
+      log.error('ALERT: chargeback on a membership still billed by ARB; cancel the subscription', {
+        membershipId: charge.membershipId,
+        billingOwner: owner.billingOwner,
+      });
+    }
+    return cb!.id;
+  });
+}
+
+/** A chargeback reversed in our favour: the charge counts again; the membership stays ended. */
+export async function reverseChargeback(deps: Deps, chargebackPaymentId: string): Promise<void> {
+  const [row] = await deps.db
+    .update(payments)
+    .set({ reversedAt: deps.clock.now() })
+    .where(
+      and(
+        eq(payments.id, chargebackPaymentId),
+        eq(payments.kind, 'chargeback'),
+        isNull(payments.reversedAt),
+      ),
+    )
+    .returning({ id: payments.id });
+  if (!row) throw new ApiError(404, 'NOT_FOUND', 'Chargeback not found or already reversed');
+}

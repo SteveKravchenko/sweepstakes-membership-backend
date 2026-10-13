@@ -20,6 +20,7 @@
     "db:generate": "drizzle-kit generate",
     "db:query": "tsx --env-file-if-exists=.env.local scripts/db-query.ts",
     "anet:check": "tsx --env-file-if-exists=.env.local scripts/anet-check.ts",
+    "billing:transition": "tsx --env-file-if-exists=.env.local scripts/billing-transition.ts",
     "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test"
   },
   "dependencies": {

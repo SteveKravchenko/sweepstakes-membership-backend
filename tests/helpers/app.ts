@@ -44,9 +44,9 @@ export interface TestApp extends TestDb {
 }
 
 export async function createTestApp(
-  options: { now?: string; env?: Record<string, string> } = {},
+  options: { now?: string; env?: Record<string, string>; testDb?: TestDb } = {},
 ): Promise<TestApp> {
-  const testDb = await createTestDb();
+  const testDb = options.testDb ?? (await createTestDb());
   const clock = new FakeClock(options.now ?? '2026-10-08T17:00:00Z');
   const config = testConfig(options.env);
   const mailer = new MemoryMailer();

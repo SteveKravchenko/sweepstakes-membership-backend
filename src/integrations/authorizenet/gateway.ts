@@ -93,20 +93,16 @@ export type ChargeOutcome =
   /** Not charged (request rejected: expired nonce E00114, bad credentials, test mode…). */
   | { kind: 'error'; code: string };
 
-export interface SubscriptionInput {
+export interface ProfileChargeInput {
+  /** ≤ 20 chars; echoed in webhooks as merchantReferenceId. */
   refId: string;
-  /** ≤ 50 chars. */
-  name: string;
+  /** ≤ 20 chars; how we find the charge again after an unknown outcome. */
   invoiceNumber: string;
+  description: string;
   amountCents: number;
-  intervalMonths: 1 | 12;
-  /** YYYY-MM-DD, in the future (checked in Mountain Time, 08 §5). */
-  startDate: string;
+  /** The customer profile saved at checkout (D46: renewals charge it, no ARB). */
   profile: ProfileIds;
 }
-
-export type SubscriptionOutcome =
-  { kind: 'created'; subscriptionId: string } | { kind: 'error'; code: string };
 
 /**
  * What a transaction status means for "did money move?". Only a short DENY-list counts as
@@ -152,10 +148,14 @@ export interface PaymentGateway {
   chargeWithNewProfile(input: ChargeInput): Promise<ChargeOutcome>;
   getTransactionDetails(transId: string): Promise<TransactionDetails | null>;
   createProfileFromTransaction(transId: string): Promise<ProfileIds | null>;
-  createSubscription(input: SubscriptionInput): Promise<SubscriptionOutcome>;
   /**
-   * The ARB subscription ids linked to a customer profile (08 §8), so a retry can find a
-   * subscription whose create answer was lost. Throws GatewayUnknownOutcomeError if the call
+   * Charges a stored customer profile (renewals, D46). Same outcomes and the same "never say
+   * not charged unless the API said so" rule as the checkout charge.
+   */
+  chargeProfile(input: ProfileChargeInput): Promise<ChargeOutcome>;
+  /**
+   * The ARB subscription ids linked to a customer profile (08 §8). Used only to hand legacy ARB
+   * memberships over to our scheduler (D46). Throws GatewayUnknownOutcomeError if the call
    * fails: a failed lookup is never "none".
    */
   findProfileSubscriptions(customerProfileId: string): Promise<string[]>;
@@ -216,22 +216,27 @@ export function chargeRequest(input: ChargeInput): Record<string, unknown> {
   };
 }
 
-export function subscriptionRequest(input: SubscriptionInput): Record<string, unknown> {
+/**
+ * A renewal charge on the stored profile (D46): `profile` instead of `payment`, no billTo or
+ * customer (the profile holds them). Stored-credential flags (`processingOptions`,
+ * `subsequentAuthInformation`) are not sent: Authorize.Net is said to add them for profile
+ * charges itself (unconfirmed, 08 §6b; check with PaymentCloud before production, P6).
+ */
+export function profileChargeRequest(input: ProfileChargeInput): Record<string, unknown> {
   return {
     refId: input.refId,
-    subscription: {
-      name: input.name.slice(0, 50),
-      paymentSchedule: {
-        interval: { length: String(input.intervalMonths), unit: 'months' },
-        startDate: input.startDate,
-        // "9999" = ongoing, no end date (08 §5).
-        totalOccurrences: '9999',
-      },
+    transactionRequest: {
+      transactionType: 'authCaptureTransaction',
       amount: centsToDecimal(input.amountCents),
-      order: { invoiceNumber: input.invoiceNumber },
       profile: {
         customerProfileId: input.profile.customerProfileId,
-        customerPaymentProfileId: input.profile.paymentProfileId,
+        paymentProfile: { paymentProfileId: input.profile.paymentProfileId },
+      },
+      order: { invoiceNumber: input.invoiceNumber, description: input.description.slice(0, 255) },
+      transactionSettings: {
+        setting: [
+          { settingName: 'duplicateWindow', settingValue: String(DUPLICATE_WINDOW_SECONDS) },
+        ],
       },
     },
   };
@@ -267,7 +272,9 @@ export function mapChargeResponse(response: AnetResponse): ChargeOutcome {
       ? { kind: 'error', code: response.messages[0]?.code ?? 'unknown' }
       : { kind: 'unknown', transId: null, reason: 'no_transaction_response' };
   }
-  const transId = nullable(tr.transId);
+  const rawTransId = nullable(tr.transId);
+  // "0" is not a transaction (08 §11): never store it (the column is unique) or adopt it.
+  const transId = rawTransId === '0' ? null : rawTransId;
   const reasonCode =
     str(listOf(tr.errors, 'error').map((e) => (isObject(e) ? e.errorCode : undefined))[0]) ||
     str(listOf(tr.messages, 'message').map((m) => (isObject(m) ? m.code : undefined))[0]);
@@ -276,11 +283,12 @@ export function mapChargeResponse(response: AnetResponse): ChargeOutcome {
     accountType: nullable(tr.accountType),
   };
 
-  // Test mode "approves" with transaction id 0 and stores nothing (08 §11): not a charge.
-  if (transId === '0') return { kind: 'error', code: 'TEST_MODE' };
-
   switch (str(tr.responseCode)) {
     case '1':
+      // Test mode "approves" with transaction id 0 and stores nothing (08 §11): not a charge.
+      // Only an APPROVAL with id 0 means that; a duplicate (11) or a processor timeout
+      // (120–122) carrying id 0 stays unknown below (review D47).
+      if (rawTransId === '0') return { kind: 'error', code: 'TEST_MODE' };
       if (!transId) return { kind: 'unknown', transId: null, reason: 'missing_trans_id' };
       return {
         kind: 'approved',
@@ -366,15 +374,10 @@ export class AuthorizeNetGateway implements PaymentGateway {
     return customerProfileId && paymentProfileId ? { customerProfileId, paymentProfileId } : null;
   }
 
-  async createSubscription(input: SubscriptionInput): Promise<SubscriptionOutcome> {
-    const res = await this.#client.call('ARBCreateSubscription', subscriptionRequest(input));
-    const subscriptionId = str(res.body.subscriptionId);
-    if (res.resultCode === 'Ok' && subscriptionId) return { kind: 'created', subscriptionId };
-    // "Ok" without an id makes no sense: it may have been created (like R7 for charges).
-    if (res.resultCode === 'Ok') {
-      throw new GatewayUnknownOutcomeError('ARBCreateSubscription', 'Ok without subscriptionId');
-    }
-    return { kind: 'error', code: res.messages[0]?.code ?? 'unknown' };
+  async chargeProfile(input: ProfileChargeInput): Promise<ChargeOutcome> {
+    return mapChargeResponse(
+      await this.#client.call('createTransaction', profileChargeRequest(input)),
+    );
   }
 
   async findProfileSubscriptions(customerProfileId: string): Promise<string[]> {

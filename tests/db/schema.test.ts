@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { DEFAULT_ENTRY_SETTINGS, parseEntrySettings } from '../../src/domain/entries/settings';
 import { createTestDb, type TestDb } from '../helpers/db';
 
 let t: TestDb;
@@ -29,10 +30,11 @@ async function insertMember(email: string): Promise<string> {
 }
 
 async function insertMembership(memberId: string, status: string): Promise<void> {
+  // A past-due membership always carries the failed due date (D46).
   await t.pg.query(
-    `insert into app.memberships (member_id, tier_code, billing_period, status, price_cents, started_at)
-     values ($1, 'explorer', 'monthly', $2, 1000, now())`,
-    [memberId, status],
+    `insert into app.memberships (member_id, tier_code, billing_period, status, price_cents, started_at, past_due_date)
+     values ($1, 'explorer', 'monthly', $2, 1000, now(), $3)`,
+    [memberId, status, status === 'past_due' ? '2027-05-01' : null],
   );
 }
 
@@ -60,8 +62,11 @@ describe('migrations (M1.2)', () => {
       'outbox',
       'payments',
       'rate_limits',
+      'renewal_attempts',
       'rule_settings',
       'sessions',
+      'subscriber_list_emails',
+      'subscriber_list_uploads',
       'sweepstakes',
       'tiers',
       'waitlist_events',
@@ -171,30 +176,56 @@ describe('reference data matches the Official Rules', () => {
     expect(r).toEqual({ t15_in: true, t16_in: false, t28_utc_in: true });
   });
 
-  it('has every rule setting from 03 §4 with its default', async () => {
+  it('has every rule setting from 03 §4 (version 2.1) with its default', async () => {
     const settings = await rows<{ key: string; value: unknown }>(
       `select key, value from app.rule_settings order by key`,
     );
     expect(Object.fromEntries(settings.map((s) => [s.key, s.value]))).toEqual({
       annual_bonus_scope: 'once_per_person_per_sweepstakes',
-      annual_tier_upgrade_extra_bonus: false,
+      annual_month_accrual: 'first_of_month_if_active',
+      annual_plan_change: 'at_renewal',
+      billing_error_mark_restores: true,
+      bonus_on_annual_renewal: false,
       bonus_on_switch_to_annual: true,
-      cancel_policy: 'paid_through_deadline_keeps',
+      cap_at_plan_max: true,
+      chargeback_ends_membership: true,
       downgrades_allowed: true,
       eb_email_match: 'trim_lowercase',
+      eb_lost_if_membership_ends: true,
       eb_pre_window_signups_qualify: false,
+      eb_rejoin_restores: false,
       eb_requires_continuous_email: true,
       eb_requires_verified_email: true,
       eb_resubscribe_restores: false,
       eb_sources: ['website'],
-      export_include_forfeited: false,
-      forfeit_ended_membership_months: true,
-      lapse_policy: 'current_on_deadline',
-      month_tier_rule: 'tier_at_last_active_day',
+      eb_subscriber_list_check: 'july_1_upload',
+      eb_verify_by: 'close',
+      export_include_zero_entries: false,
+      failed_payment_cure_days: 7,
+      failed_payment_retry_days: [3],
+      fix_after_end_counts: true,
+      month_credit_rule: 'charge_start_month',
+      month_tier_rule: 'highest_credited_tier',
       partial_month_min_days: 1,
-      refund_after_deadline_policy: 'forfeit_if_refunded_before_export',
+      partial_refund_counts: true,
+      post_export_policy: 'freeze',
+      refund_ends_membership: false,
+      refund_removes_payment_entries: true,
+      retention_model: 'paid_months',
       upgrade_effective: 'next_cycle',
     });
+  });
+
+  it('parses into exactly the entry engine defaults (M2.1)', async () => {
+    const settings = await rows<{ key: string; value: unknown }>(
+      `select key, value from app.rule_settings`,
+    );
+    expect(parseEntrySettings(settings)).toEqual(DEFAULT_ENTRY_SETTINGS);
+  });
+
+  it('links every rule setting to its question or assumption', async () => {
+    const missing = await rows(`select key from app.rule_settings where question is null`);
+    expect(missing).toEqual([]);
   });
 });
 
@@ -240,6 +271,181 @@ describe('constraints', () => {
       [memberId],
     );
   });
+
+  describe('payments (03 v2.1 §2, D44)', () => {
+    async function membershipId(email: string): Promise<string> {
+      const memberId = await insertMember(email);
+      const [m] = await rows<{ id: string }>(
+        `insert into app.memberships (member_id, tier_code, billing_period, status, price_cents, started_at)
+         values ($1, 'explorer', 'monthly', 'canceled', 1000, now()) returning id`,
+        [memberId],
+      );
+      return m!.id;
+    }
+
+    function insertPayment(fields: Record<string, unknown>): Promise<unknown> {
+      const columns = Object.keys(fields);
+      return t.pg.query(
+        `insert into app.payments (${columns.join(', ')})
+         values (${columns.map((_, i) => `$${i + 1}`).join(', ')})`,
+        Object.values(fields),
+      );
+    }
+
+    it('needs the plan and the period on every charge', async () => {
+      const membership = await membershipId('charge.plan@example.com');
+      const charge = {
+        membership_id: membership,
+        anet_transaction_id: 'T-plan-1',
+        kind: 'recurring',
+        status: 'captured',
+        amount_cents: 1000,
+        period_start_at: '2027-05-01T05:00:00Z',
+        period_end_at: '2027-06-01T05:00:00Z',
+        submitted_at: '2027-05-01T09:00:00Z',
+        approved_at: '2027-05-01T09:00:00Z',
+        due_date: '2027-05-01',
+      };
+
+      await expect(insertPayment(charge)).rejects.toThrow(/payments_charge_plan/);
+      await insertPayment({ ...charge, tier_code: 'explorer', billing_period: 'monthly' });
+    });
+
+    it('ties approval, voiding and the due date to the status and kind (D45)', async () => {
+      const membership = await membershipId('status.times@example.com');
+      const charge = {
+        membership_id: membership,
+        kind: 'recurring',
+        status: 'captured',
+        amount_cents: 1000,
+        tier_code: 'explorer',
+        billing_period: 'monthly',
+        period_start_at: '2027-05-01T05:00:00Z',
+        period_end_at: '2027-06-01T05:00:00Z',
+        submitted_at: '2027-05-01T09:00:00Z',
+        approved_at: '2027-05-01T09:00:00Z',
+        due_date: '2027-05-01',
+      };
+
+      await expect(
+        insertPayment({ ...charge, anet_transaction_id: 'T-st-1', approved_at: null }),
+      ).rejects.toThrow(/payments_approved_matches_status/);
+      await expect(
+        insertPayment({ ...charge, anet_transaction_id: 'T-st-2', status: 'voided' }),
+      ).rejects.toThrow(/payments_voided_matches_status/);
+      await expect(
+        insertPayment({ ...charge, anet_transaction_id: 'T-st-3', due_date: null }),
+      ).rejects.toThrow(/payments_due_date_on_renewals/);
+      await expect(
+        insertPayment({
+          membership_id: membership,
+          anet_transaction_id: 'T-st-4',
+          kind: 'refund',
+          status: 'settled',
+          amount_cents: 1000,
+          submitted_at: '2027-05-10T15:00:00Z',
+          approved_at: '2027-05-10T15:00:00Z',
+        }),
+      ).rejects.toThrow(/payments_reversal_fields_only/);
+
+      await insertPayment({ ...charge, anet_transaction_id: 'T-st-5' });
+      await insertPayment({
+        ...charge,
+        anet_transaction_id: 'T-st-6',
+        status: 'voided',
+        voided_at: '2027-05-02T15:00:00Z',
+      });
+      await insertPayment({
+        ...charge,
+        anet_transaction_id: 'T-st-7',
+        status: 'held_for_review',
+        approved_at: null,
+      });
+    });
+
+    it('allows the billing-error mark only on refunds, with who and why (A12)', async () => {
+      const membership = await membershipId('billing.error@example.com');
+      const refund = {
+        membership_id: membership,
+        anet_transaction_id: 'T-refund-1',
+        kind: 'refund',
+        status: 'settled',
+        amount_cents: 1000,
+        submitted_at: '2027-05-10T15:00:00Z',
+        billing_error_at: '2027-05-11T15:00:00Z',
+      };
+
+      await expect(insertPayment(refund)).rejects.toThrow(/payments_billing_error_refund_only/);
+      // A missing reason must not slip through as NULL (review fix, D45).
+      await expect(insertPayment({ ...refund, billing_error_by: 'admin:test' })).rejects.toThrow(
+        /payments_billing_error_refund_only/,
+      );
+      await insertPayment({
+        ...refund,
+        billing_error_by: 'admin:test',
+        billing_error_reason: 'Charged twice by mistake',
+      });
+      await expect(
+        insertPayment({
+          ...refund,
+          anet_transaction_id: 'T-refund-2',
+          kind: 'chargeback',
+          billing_error_by: 'admin:test',
+          billing_error_reason: 'Not allowed on a chargeback',
+        }),
+      ).rejects.toThrow(/payments_billing_error_refund_only/);
+    });
+
+    it('allows a reversal only on chargebacks', async () => {
+      const membership = await membershipId('reversal@example.com');
+      await expect(
+        insertPayment({
+          membership_id: membership,
+          anet_transaction_id: 'T-refund-3',
+          kind: 'refund',
+          status: 'settled',
+          amount_cents: 1000,
+          submitted_at: '2027-05-10T15:00:00Z',
+          reversed_at: '2027-06-10T15:00:00Z',
+        }),
+      ).rejects.toThrow(/payments_reversed_chargeback_only/);
+    });
+  });
+
+  it('needs the end time, when it became known and why, together (D45)', async () => {
+    const memberId = await insertMember('end.facts@example.com');
+
+    await expect(
+      t.pg.query(
+        `insert into app.memberships (member_id, tier_code, billing_period, status, price_cents, started_at, ended_at)
+         values ($1, 'explorer', 'monthly', 'expired', 1000, now(), now())`,
+        [memberId],
+      ),
+    ).rejects.toThrow(/memberships_end_complete/);
+    await expect(
+      t.pg.query(
+        `insert into app.memberships (member_id, tier_code, billing_period, status, price_cents, started_at, ended_at, end_known_at, end_reason)
+         values ($1, 'explorer', 'monthly', 'expired', 1000, now(), now(), now(), 'bored')`,
+        [memberId],
+      ),
+    ).rejects.toThrow(/memberships_end_reason/);
+    await t.pg.query(
+      `insert into app.memberships (member_id, tier_code, billing_period, status, price_cents, started_at, ended_at, end_known_at, end_reason, cancel_requested_at)
+       values ($1, 'explorer', 'monthly', 'expired', 1000, now(), now(), now(), 'renewal_off', now())`,
+      [memberId],
+    );
+  });
+
+  it('no longer allows the "forfeited" run status (D43)', async () => {
+    const memberId = await insertMember('no.forfeit@example.com');
+    await expect(
+      t.pg.query(
+        `insert into app.entry_runs (sweepstakes_id, member_id, inputs_hash, settings, rules_version, status, total, computed_at)
+         select id, $1, 'h', '{}', 'v', 'forfeited', 0, now() from app.sweepstakes where code = 'q2-2027'`,
+        [memberId],
+      ),
+    ).rejects.toThrow(/entry_runs_status/);
+  });
 });
 
 describe('triggers', () => {
@@ -277,6 +483,29 @@ describe('triggers', () => {
 
     await expect(
       t.pg.query(`update app.entry_adjustments set amount = 999 where id = $1`, [adj!.id]),
+    ).rejects.toThrow(/append-only/);
+  });
+
+  it('keeps the July 1 subscriber-list upload append-only (D39)', async () => {
+    const [upload] = await rows<{ id: string }>(
+      `insert into app.subscriber_list_uploads (sweepstakes_id, file_sha256, row_count, uploaded_at, uploaded_by)
+       select id, repeat('a', 64), 1, '2027-07-01T15:00:00Z', 'admin:test' from app.sweepstakes where code = 'q2-2027'
+       returning id`,
+    );
+    await t.pg.query(
+      `insert into app.subscriber_list_emails (upload_id, email_hmac) values ($1, 'hmac-1')`,
+      [upload!.id],
+    );
+
+    await expect(
+      t.pg.query(`update app.subscriber_list_uploads set row_count = 2 where id = $1`, [
+        upload!.id,
+      ]),
+    ).rejects.toThrow(/append-only/);
+    await expect(
+      t.pg.query(`update app.subscriber_list_emails set email_hmac = 'x' where upload_id = $1`, [
+        upload!.id,
+      ]),
     ).rejects.toThrow(/append-only/);
   });
 });
