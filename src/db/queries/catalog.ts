@@ -1,6 +1,6 @@
 import { asc, desc, eq, sql } from 'drizzle-orm';
-import type { Db } from '../client';
-import { sweepstakes, tiers } from '../schema';
+import type { Db } from '../client.js';
+import { sweepstakes, tiers } from '../schema.js';
 
 export type SweepstakesRow = typeof sweepstakes.$inferSelect;
 export type TierRecord = typeof tiers.$inferSelect;

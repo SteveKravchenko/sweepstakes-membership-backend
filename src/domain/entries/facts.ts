@@ -5,9 +5,9 @@
  * ledger (M2.2).
  */
 import { eq, inArray } from 'drizzle-orm';
-import type { Db } from '../../db/client';
-import { memberships, payments } from '../../db/schema';
-import type { EntryCharge, EntryChargeback, EntryMembership, EntryRefund } from './engine';
+import type { Db } from '../../db/client.js';
+import { memberships, payments } from '../../db/schema.js';
+import type { EntryCharge, EntryChargeback, EntryMembership, EntryRefund } from './engine.js';
 
 export interface BillingFacts {
   memberships: EntryMembership[];

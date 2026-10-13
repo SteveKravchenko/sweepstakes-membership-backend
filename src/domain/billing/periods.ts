@@ -2,8 +2,8 @@
  * Paid service periods. Periods are half-open and contiguous: each one ends at 00:00 CT on the
  * next billing date, where the next one starts (03 §2 "Membership active on day d").
  */
-import type { BILLING_PERIODS } from '../../db/schema';
-import { addMonthsClamped, ctDate, ctToInstant } from '../../lib/time';
+import type { BILLING_PERIODS } from '../../db/schema.js';
+import { addMonthsClamped, ctDate, ctToInstant } from '../../lib/time.js';
 
 export type BillingPeriod = (typeof BILLING_PERIODS)[number];
 

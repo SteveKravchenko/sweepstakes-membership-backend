@@ -2,8 +2,8 @@
  * Plan data for the membership page and the checkout Plan Summary (REQ-PLAN-4). Built from the
  * tiers table, so the copy never drifts from the prices the backend charges.
  */
-import { formatUsd } from '../../lib/money';
-import { ctMonth, ctMonthInterval } from '../../lib/time';
+import { formatUsd } from '../../lib/money.js';
+import { ctMonth, ctMonthInterval } from '../../lib/time.js';
 
 export const EARLY_BIRD_MULTIPLIER = 2;
 

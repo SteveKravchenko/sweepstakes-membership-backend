@@ -1,9 +1,9 @@
 /** The POST /v1/checkout request (REQ-CHK-1/2, 04 §6). */
 import { z } from 'zod';
-import { BILLING_PERIODS } from '../../db/schema';
-import { lookupHmac } from '../../lib/crypto';
-import { contactFields } from '../members/contact';
-import { isKnownConsentVersion } from './consents';
+import { BILLING_PERIODS } from '../../db/schema.js';
+import { lookupHmac } from '../../lib/crypto.js';
+import { contactFields } from '../members/contact.js';
+import { isKnownConsentVersion } from './consents.js';
 
 const ticked = z.literal(true, { error: 'must be checked' });
 

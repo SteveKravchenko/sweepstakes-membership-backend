@@ -12,12 +12,12 @@
  * cancels subscriptions. Both are run by a human (scripts/billing-transition.ts).
  */
 import { and, eq, inArray } from 'drizzle-orm';
-import type { Db } from '../../db/client';
-import { members, membershipChanges, memberships } from '../../db/schema';
-import { GatewayUnknownOutcomeError } from '../../integrations/authorizenet/client';
-import type { PaymentGateway } from '../../integrations/authorizenet/gateway';
-import type { Clock } from '../../lib/time';
-import { billingDay } from './schedule';
+import type { Db } from '../../db/client.js';
+import { members, membershipChanges, memberships } from '../../db/schema.js';
+import { GatewayUnknownOutcomeError } from '../../integrations/authorizenet/client.js';
+import type { PaymentGateway } from '../../integrations/authorizenet/gateway.js';
+import type { Clock } from '../../lib/time.js';
+import { billingDay } from './schedule.js';
 
 interface Deps {
   db: Db;

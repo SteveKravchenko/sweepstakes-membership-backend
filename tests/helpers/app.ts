@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Hono } from 'hono';
-import { createApp } from '../../src/app';
+import { createApp } from '../../src/create-app';
 import { loadConfig, type AppConfig } from '../../src/config/env';
 import { CLIENT_HEADER, CLIENT_HEADER_VALUE } from '../../src/http';
 import { MemoryMailer } from '../../src/integrations/mail';
@@ -22,7 +22,7 @@ export function testConfig(overrides: Record<string, string> = {}): AppConfig {
   const key = () => randomBytes(32).toString('base64');
   return loadConfig({
     APP_ENV: 'test',
-    DATABASE_URL: 'postgres://unused-in-tests',
+    DATABASE_URL: 'postgres://localhost/unused-in-tests',
     FIELD_ENCRYPTION_KEYS: `1:${key()}`,
     LOOKUP_HMAC_KEY: key(),
     SESSION_SECRET: key(),

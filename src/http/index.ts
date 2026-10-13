@@ -2,7 +2,7 @@
 import type { Context, MiddlewareHandler } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import type { z } from 'zod';
-import { ApiError } from '../lib/errors';
+import { ApiError } from '../lib/errors.js';
 
 /** Typed context variables set by middleware. */
 export type AppEnv = { Variables: { memberId: string } };

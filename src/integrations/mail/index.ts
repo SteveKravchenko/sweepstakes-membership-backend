@@ -4,7 +4,11 @@
  */
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { log } from '../../lib/log';
+import { desc, gte, lt } from 'drizzle-orm';
+import type { Db } from '../../db/client.js';
+import { stagingMailbox } from '../../db/schema.js';
+import { log } from '../../lib/log.js';
+import type { Clock } from '../../lib/time.js';
 
 /**
  * A link to set the first password (after checkout) or to reset a forgotten one (D40).
@@ -76,6 +80,64 @@ export class DevFileMailer implements Mailer {
       'utf8',
     );
     log.info('Dev email written', { template: template(message), file });
+  }
+}
+
+/** Captured staging emails are kept this long, then deleted (they hold one-time links). */
+export const STAGING_MAIL_KEEP_MS = 24 * 60 * 60 * 1000;
+
+export interface CapturedMail {
+  id: string;
+  toEmail: string;
+  template: string;
+  subject: string;
+  body: string;
+  createdAt: Date;
+}
+
+/**
+ * Staging "mail catcher" (M1 staging demo): stores each email in `app.staging_mailbox` so the
+ * tester reads it on the password-protected /dev/mailbox page. Nothing is sent. Used only when
+ * APP_ENV=staging with the staging test pages on (runtime.ts). Never logs the link.
+ */
+export class StagingMailbox implements Mailer {
+  constructor(
+    private readonly db: Db,
+    private readonly clock: Clock,
+  ) {}
+
+  /** Deletes emails older than a day: their links may still work, so they mustn't linger. */
+  private async prune(now: Date): Promise<void> {
+    await this.db
+      .delete(stagingMailbox)
+      .where(lt(stagingMailbox.createdAt, new Date(now.getTime() - STAGING_MAIL_KEEP_MS)));
+  }
+
+  async sendPasswordLink(message: PasswordLinkMessage): Promise<void> {
+    const now = this.clock.now();
+    const { subject, body } = passwordLinkText(message);
+    await this.prune(now);
+    await this.db.insert(stagingMailbox).values({
+      toEmail: message.to,
+      template: template(message),
+      subject,
+      body,
+      createdAt: now,
+    });
+    log.info('Staging email captured (not sent)', { template: template(message), to: message.to });
+  }
+
+  /** Newest first, only from the last day (older ones are deleted first). */
+  async recent(limit = 25): Promise<CapturedMail[]> {
+    const now = this.clock.now();
+    await this.prune(now);
+    const since = new Date(now.getTime() - STAGING_MAIL_KEEP_MS);
+    return this.db
+      .select()
+      .from(stagingMailbox)
+      .where(gte(stagingMailbox.createdAt, since))
+      .orderBy(desc(stagingMailbox.createdAt))
+      .limit(limit);
   }
 }
 

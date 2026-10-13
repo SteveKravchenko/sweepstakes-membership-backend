@@ -13,20 +13,20 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { and, eq, gt, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import type { Db } from '../../db/client';
-import { authTokens, members, sessions } from '../../db/schema';
-import type { Mailer } from '../../integrations/mail';
-import { hexEqual, randomToken, sha256Hex } from '../../lib/crypto';
-import { ApiError } from '../../lib/errors';
-import { log } from '../../lib/log';
+import type { Db } from '../../db/client.js';
+import { authTokens, members, sessions } from '../../db/schema.js';
+import type { Mailer } from '../../integrations/mail/index.js';
+import { hexEqual, randomToken, sha256Hex } from '../../lib/crypto.js';
+import { ApiError } from '../../lib/errors.js';
+import { log } from '../../lib/log.js';
 import {
   hashPassword,
   PASSWORD_MAX_LENGTH,
   PASSWORD_MIN_LENGTH,
   verifyPassword,
   type PasswordCost,
-} from '../../lib/password';
-import { normalizeEmail } from '../members/contact';
+} from '../../lib/password.js';
+import { normalizeEmail } from '../members/contact.js';
 
 export const SESSION_TTL_DAYS = 30;
 /**

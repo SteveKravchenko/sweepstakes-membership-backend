@@ -3,7 +3,7 @@
  * `PaymentGateway` interface; `AuthorizeNetGateway` maps it to the JSON API. Every request
  * body is built in XSD element order (docs/08-authorize-net-reference.md).
  */
-import { centsToDecimal } from '../../lib/money';
+import { centsToDecimal } from '../../lib/money.js';
 import {
   AuthorizeNetClient,
   GatewayUnknownOutcomeError,
@@ -12,7 +12,7 @@ import {
   str,
   type AnetClientOptions,
   type AnetResponse,
-} from './client';
+} from './client.js';
 
 /** Seconds Authorize.Net treats the same card + amount + invoice as a duplicate (max, 08 §3). */
 export const DUPLICATE_WINDOW_SECONDS = 28_800;

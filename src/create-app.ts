@@ -2,20 +2,20 @@ import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { HTTPException } from 'hono/http-exception';
-import type { AppConfig } from './config/env';
-import type { Db } from './db/client';
-import { CLIENT_HEADER, csrfGuard } from './http';
-import type { PaymentGateway } from './integrations/authorizenet/gateway';
-import type { Mailer } from './integrations/mail';
-import { ApiError } from './lib/errors';
-import { log } from './lib/log';
-import type { Clock } from './lib/time';
-import { authRoutes } from './routes/auth';
-import { checkoutRoutes } from './routes/checkout';
-import { cronRoutes } from './routes/cron';
-import { devRoutes, devToolsEnabled } from './routes/dev';
-import { meRoutes } from './routes/me';
-import { publicRoutes } from './routes/public';
+import type { AppConfig } from './config/env.js';
+import type { Db } from './db/client.js';
+import { CLIENT_HEADER, csrfGuard } from './http/index.js';
+import type { PaymentGateway } from './integrations/authorizenet/gateway.js';
+import type { Mailer } from './integrations/mail/index.js';
+import { ApiError } from './lib/errors.js';
+import { log } from './lib/log.js';
+import type { Clock } from './lib/time.js';
+import { authRoutes } from './routes/auth.js';
+import { checkoutRoutes } from './routes/checkout.js';
+import { cronRoutes } from './routes/cron.js';
+import { devRoutes, testPagesMode } from './routes/dev.js';
+import { meRoutes } from './routes/me.js';
+import { publicRoutes } from './routes/public.js';
 
 /** Everything the routes depend on, injected so tests can use PGlite and a fake clock. */
 export interface AppDeps {
@@ -50,7 +50,8 @@ export function createApp(deps: AppDeps): Hono {
   app.route('/v1', meRoutes(deps));
   app.route('/v1', checkoutRoutes(deps));
   app.route('/v1', cronRoutes(deps));
-  if (devToolsEnabled(deps.config)) app.route('/', devRoutes());
+  const testPages = testPagesMode(deps.config);
+  if (testPages) app.route('/', devRoutes(deps, testPages));
 
   app.notFound((c) => c.json(new ApiError(404, 'NOT_FOUND', 'Not found').toBody(), 404));
 

@@ -1,15 +1,15 @@
 import { desc, eq, sql } from 'drizzle-orm';
 import { Hono, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
-import type { AppDeps } from '../app';
-import { members, memberships, tiers } from '../db/schema';
-import { LIVE_MEMBERSHIP_STATUSES } from '../db/schema';
-import { changePassword, findSessionMember, passwordField } from '../domain/auth';
-import { enforce, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit';
-import { readJson, readSessionCookie, type AppEnv } from '../http';
-import { ApiError } from '../lib/errors';
-import { PASSWORD_MAX_LENGTH } from '../lib/password';
-import { authDepsFrom } from './auth';
+import type { AppDeps } from '../create-app.js';
+import { members, memberships, tiers } from '../db/schema.js';
+import { LIVE_MEMBERSHIP_STATUSES } from '../db/schema.js';
+import { changePassword, findSessionMember, passwordField } from '../domain/auth/index.js';
+import { enforce, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit.js';
+import { readJson, readSessionCookie, type AppEnv } from '../http/index.js';
+import { ApiError } from '../lib/errors.js';
+import { PASSWORD_MAX_LENGTH } from '../lib/password.js';
+import { authDepsFrom } from './auth.js';
 
 const passwordChangeBody = z.object({
   currentPassword: z.string().min(1, 'is required').max(PASSWORD_MAX_LENGTH),

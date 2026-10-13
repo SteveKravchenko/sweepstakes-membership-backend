@@ -3,9 +3,9 @@
  * Keys never contain raw PII: callers pass an HMAC of the email or IP (see `rateLimitKey`).
  */
 import { sql } from 'drizzle-orm';
-import type { Db } from '../../db/client';
-import { lookupHmac } from '../../lib/crypto';
-import { ApiError } from '../../lib/errors';
+import type { Db } from '../../db/client.js';
+import { lookupHmac } from '../../lib/crypto.js';
+import { ApiError } from '../../lib/errors.js';
 
 export interface RateLimitRule {
   /** Max requests per window. */
@@ -25,6 +25,8 @@ export const RATE_LIMITS = {
   /** Logged-in password change. */
   passwordChangePerMember: { limit: 10, windowSeconds: 15 * 60 },
   checkoutPerIp: { limit: 20, windowSeconds: 60 * 60 },
+  /** Wrong passwords for the staging test pages (counted only on failure). */
+  stagingLoginFailuresPerIp: { limit: 10, windowSeconds: 15 * 60 },
 } as const satisfies Record<string, RateLimitRule>;
 
 /** `scope:<hmac>`; the same value always maps to the same key, without storing it. */
@@ -48,6 +50,22 @@ export async function hit(db: Db, key: string, rule: RateLimitRule, now: Date): 
     returning count`);
   const count = Number(rowsOf<{ count: number | string }>(result)[0]?.count ?? Infinity);
   return count <= rule.limit;
+}
+
+/** True if `key` has used up its current window. Reads only; doesn't count a hit. */
+export async function overLimit(
+  db: Db,
+  key: string,
+  rule: RateLimitRule,
+  now: Date,
+): Promise<boolean> {
+  const at = now.toISOString();
+  const result = await db.execute(sql`
+    select count from app.rate_limits
+    where key = ${key}
+      and window_start_at > ${at}::timestamptz - make_interval(secs => ${rule.windowSeconds})`);
+  const count = Number(rowsOf<{ count: number | string }>(result)[0]?.count ?? 0);
+  return count >= rule.limit;
 }
 
 export async function enforce(db: Db, key: string, rule: RateLimitRule, now: Date): Promise<void> {

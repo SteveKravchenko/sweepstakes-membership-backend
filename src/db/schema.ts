@@ -1007,3 +1007,27 @@ export const adminAuditLog = app
     (t) => [index('admin_audit_log_target').on(t.targetType, t.targetId)],
   )
   .enableRLS();
+
+/**
+ * Staging mail capture (M1 staging demo): the password emails a tester would get, shown on the
+ * protected /dev/mailbox page instead of being sent. Written ONLY when APP_ENV=staging with the
+ * staging test pages on (runtime.ts); never in production. Rows hold one-time links, so they are
+ * kept for a day at most and the table is never exposed (RLS on, no grants). Synthetic data only.
+ */
+export const stagingMailbox = app
+  .table(
+    'staging_mailbox',
+    {
+      id: id(),
+      toEmail: text('to_email').notNull(),
+      template: text('template').notNull(),
+      subject: text('subject').notNull(),
+      body: text('body').notNull(),
+      createdAt: createdAt(),
+    },
+    (t) => [
+      index('staging_mailbox_created').on(t.createdAt),
+      check('staging_mailbox_template', sql`${t.template} in ('password_set', 'password_reset')`),
+    ],
+  )
+  .enableRLS();

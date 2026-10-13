@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createApp } from '../../src/app';
+import { createApp } from '../../src/create-app';
 import { ctToInstant } from '../../src/lib/time';
 import { createTestApp, TEST_ORIGIN, testConfig, type TestApp } from '../helpers/app';
 
