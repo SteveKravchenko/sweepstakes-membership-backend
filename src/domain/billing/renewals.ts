@@ -21,8 +21,8 @@
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { and, eq, inArray, isNull, lt, lte, or, sql } from 'drizzle-orm';
-import type { Db } from '../../db/client';
-import { findTier, getCurrentSweepstakes } from '../../db/queries/catalog';
+import type { Db } from '../../db/client.js';
+import { findTier, getCurrentSweepstakes } from '../../db/queries/catalog.js';
 import {
   members,
   membershipChanges,
@@ -32,19 +32,19 @@ import {
   renewalAttempts,
   ruleSettings,
   tiers,
-} from '../../db/schema';
-import { GatewayUnknownOutcomeError } from '../../integrations/authorizenet/client';
+} from '../../db/schema.js';
+import { GatewayUnknownOutcomeError } from '../../integrations/authorizenet/client.js';
 import {
   MAX_LOOKUP_AGE_MS,
   type ChargeOutcome,
   type PaymentGateway,
-} from '../../integrations/authorizenet/gateway';
-import { log } from '../../lib/log';
-import { addDays, ctDate, ctToInstant, type Clock } from '../../lib/time';
-import { DEFAULT_ENTRY_SETTINGS, parseEntrySettings } from '../entries/settings';
-import { planVariant } from '../plans';
-import type { BillingPeriod } from './periods';
-import { billingDay, nextRenewal, planName, type Plan } from './schedule';
+} from '../../integrations/authorizenet/gateway.js';
+import { log } from '../../lib/log.js';
+import { addDays, ctDate, ctToInstant, type Clock } from '../../lib/time.js';
+import { DEFAULT_ENTRY_SETTINGS, parseEntrySettings } from '../entries/settings.js';
+import { planVariant } from '../plans/index.js';
+import type { BillingPeriod } from './periods.js';
+import { billingDay, nextRenewal, planName, type Plan } from './schedule.js';
 
 /** A try is worked on under this lease; every gateway call is bounded by the 25 s timeout. */
 export const RENEWAL_LEASE_MS = 120_000;

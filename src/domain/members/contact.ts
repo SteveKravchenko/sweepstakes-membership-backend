@@ -3,7 +3,7 @@
  * The winner is contacted by phone and/or email, so both must be right.
  */
 import { z } from 'zod';
-import { isValidDate } from '../../lib/time';
+import { isValidDate } from '../../lib/time.js';
 
 /**
  * Email match key: trim + lowercase (`eb_email_match = trim_lowercase`, Q6). Used for the

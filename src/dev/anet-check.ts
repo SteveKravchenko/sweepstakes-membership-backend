@@ -4,8 +4,8 @@
  * API Login ID or the Transaction Key. It does print the account's Public Client Key, which
  * Authorize.Net documents as public ("you may safely store [it] in a website").
  */
-import type { AppConfig } from '../config/env';
-import { AuthorizeNetClient, listOf, str } from '../integrations/authorizenet/client';
+import type { AppConfig } from '../config/env.js';
+import { AuthorizeNetClient, listOf, str } from '../integrations/authorizenet/client.js';
 
 export async function checkAnetCredentials(
   config: AppConfig,

@@ -1,5 +1,7 @@
+import { readFileSync } from 'node:fs';
+import { X509Certificate } from 'node:crypto';
 import { z } from 'zod';
-import { parseFieldKeys } from '../lib/crypto';
+import { parseFieldKeys } from '../lib/crypto.js';
 
 /**
  * Environment configuration (04-architecture.md §11). Values come from Vercel / .env.local and
@@ -31,11 +33,74 @@ const origin = z.string().refine((value) => {
   }
 }, 'must be an exact https origin like https://voyageforgood.org');
 
+/**
+ * The database server's root CA (Supabase: Database Settings → SSL Configuration → Download
+ * certificate) as PEM text. Vercel keeps line breaks; a value pasted with literal "\n" also works.
+ * A public certificate, not a secret, but it is still validated so a bad paste fails at start.
+ */
+export function parseCaCertificate(value: string): string {
+  const pem = value.replace(/\r\n/g, '\n').replace(/\\n/g, '\n').trim();
+  if (!pem.startsWith('-----BEGIN CERTIFICATE-----')) {
+    throw new Error('must be a PEM certificate starting with -----BEGIN CERTIFICATE-----');
+  }
+  try {
+    new X509Certificate(pem);
+  } catch {
+    throw new Error('is not a readable PEM certificate');
+  }
+  return `${pem}\n`;
+}
+
+const caCertificate = z.string().transform((value, ctx) => {
+  try {
+    return parseCaCertificate(value);
+  } catch (error) {
+    ctx.addIssue({ code: 'custom', message: (error as Error).message });
+    return z.NEVER;
+  }
+});
+
+/** Local alternative to DATABASE_CA_CERT: a path to the downloaded .crt file. */
+const caCertificateFile = z.string().transform((path, ctx) => {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    ctx.addIssue({ code: 'custom', message: 'cannot be read (check the path)' });
+    return z.NEVER;
+  }
+  try {
+    return parseCaCertificate(text);
+  } catch (error) {
+    ctx.addIssue({ code: 'custom', message: (error as Error).message });
+    return z.NEVER;
+  }
+});
+
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+/**
+ * The database host, or null if DATABASE_URL isn't a valid postgres URL. Never throws: Node's URL
+ * error would carry the whole string, password included, into logs.
+ */
+export function databaseHost(databaseUrl: string): string | null {
+  if (!/^postgres(ql)?:\/\//.test(databaseUrl)) return null;
+  try {
+    return new URL(databaseUrl).hostname;
+  } catch {
+    return null;
+  }
+}
+
 const envSchema = z
   .object({
     APP_ENV: z.enum(['development', 'test', 'staging', 'production']).default('development'),
     PORT: z.coerce.number().int().positive().default(3000),
     DATABASE_URL: z.string().min(1),
+    /** Verified TLS to the database (required in staging and production): PEM text… */
+    DATABASE_CA_CERT: caCertificate.optional(),
+    /** …or, locally, the path to the certificate file. */
+    DATABASE_CA_CERT_FILE: caCertificateFile.optional(),
     FIELD_ENCRYPTION_KEYS: z.string().transform((value, ctx) => {
       try {
         return parseFieldKeys(value);
@@ -64,6 +129,18 @@ const envSchema = z
     SITE_URL: origin.optional(),
     ENROLLMENT_FORCE_OPEN: z.stringbool().default(false),
     CRON_SECRET: z.string().min(32).optional(),
+    /**
+     * Scheduled renewal charges (D46). Off unless set to true: the M1 staging demo must never
+     * charge renewals, and with it off the cron route doesn't exist even when CRON_SECRET is set.
+     */
+    BILLING_RUN_ENABLED: z.stringbool().default(false),
+    /**
+     * Staging only: password for the protected test pages (/dev/checkout-kit, /dev/mailbox),
+     * user name "staging". Without it staging has no test pages. Refused in production.
+     */
+    STAGING_ACCESS_PASSWORD: z.string().min(32).optional(),
+    /** Set by Vercel on every deployment ("1"): there, APP_ENV must be staging or production. */
+    VERCEL: z.string().optional(),
     POSTMARK_SERVER_TOKEN: z.string().min(1).optional(),
     POSTMARK_FROM: z.string().min(1).optional(),
   })
@@ -78,11 +155,68 @@ const envSchema = z
         message: 'is for sandbox testing only and must be false in production',
       });
     }
+    if (env.VERCEL && env.APP_ENV !== 'staging' && env.APP_ENV !== 'production') {
+      // A forgotten APP_ENV would default to development: open test pages, no TLS requirement.
+      ctx.addIssue({
+        code: 'custom',
+        path: ['APP_ENV'],
+        message: 'must be staging or production on Vercel',
+      });
+    }
+    const pglite = env.DATABASE_URL.startsWith('pglite://');
+    const host = pglite ? null : databaseHost(env.DATABASE_URL);
+    if (!pglite && !host) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['DATABASE_URL'],
+        message:
+          'is not a valid postgresql:// URL (percent-encode special characters in the password)',
+      });
+    }
+    if (
+      host &&
+      !LOCAL_HOSTS.has(host) &&
+      env.APP_ENV !== 'test' &&
+      !env.DATABASE_CA_CERT &&
+      !env.DATABASE_CA_CERT_FILE
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['DATABASE_CA_CERT'],
+        message: 'is required for a database that is not on this machine (verified TLS)',
+      });
+    }
     if (env.DATABASE_URL.startsWith('pglite://') && env.APP_ENV !== 'development') {
       ctx.addIssue({
         code: 'custom',
         path: ['DATABASE_URL'],
         message: 'pglite:// is for local development only',
+      });
+    }
+    if (env.DATABASE_CA_CERT && env.DATABASE_CA_CERT_FILE) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['DATABASE_CA_CERT_FILE'],
+        message: 'set DATABASE_CA_CERT or DATABASE_CA_CERT_FILE, not both',
+      });
+    }
+    if (
+      (env.APP_ENV === 'staging' || env.APP_ENV === 'production') &&
+      !env.DATABASE_CA_CERT &&
+      !env.DATABASE_CA_CERT_FILE
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['DATABASE_CA_CERT'],
+        message:
+          'is required in staging and production (the database root certificate, for verified TLS)',
+      });
+    }
+    if (env.STAGING_ACCESS_PASSWORD && env.APP_ENV === 'production') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['STAGING_ACCESS_PASSWORD'],
+        message: 'must not be set in production (no test pages there)',
       });
     }
     if (env.APP_ENV === 'staging' || env.APP_ENV === 'production') {
@@ -108,9 +242,22 @@ const envSchema = z
         message: 'must be production when APP_ENV is production',
       });
     }
+    if (env.ANET_ENV === 'production' && env.APP_ENV !== 'production') {
+      // Real cards only in production: never on staging or a developer machine.
+      ctx.addIssue({
+        code: 'custom',
+        path: ['ANET_ENV'],
+        message: 'can be production only when APP_ENV is production',
+      });
+    }
   });
 
 export type AppConfig = z.output<typeof envSchema>;
+
+/** The CA certificate the database connection must verify against, if any. */
+export function databaseCa(config: AppConfig): string | undefined {
+  return config.DATABASE_CA_CERT ?? config.DATABASE_CA_CERT_FILE;
+}
 
 export class ConfigError extends Error {
   override name = 'ConfigError';

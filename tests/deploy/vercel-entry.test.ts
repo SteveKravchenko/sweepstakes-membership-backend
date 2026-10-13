@@ -1,0 +1,92 @@
+/**
+ * The Vercel deployment contract (staging deployment, docs/17):
+ * - Vercel's Hono preset serves the default export of the FIRST of app, index, server (root,
+ *   then src/; each with js/cjs/mjs/ts/cts/mts) whose source matches its 'hono' import regex
+ *   (vercel/vercel packages/hono/src/build.ts). That must be src/index.ts and nothing earlier.
+ * - Vercel runs the compiled files as Node ESM ("type": "module"), so every relative import in
+ *   src/ needs its .js extension.
+ */
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { DevFileMailer, LogMailer, StagingMailbox } from '../../src/integrations/mail';
+import type { Db } from '../../src/db/client';
+import { FakeClock } from '../../src/lib/time';
+import { mailerFor } from '../../src/runtime';
+import { testConfig } from '../helpers/app';
+
+const ROOT = fileURLToPath(new URL('../../', import.meta.url));
+const HONO_IMPORT = /(?:from|require|import)\s*(?:\(\s*)?["']hono["']\s*(?:\))?/;
+const NAMES = ['app', 'index', 'server', 'src/app', 'src/index', 'src/server'];
+const EXTENSIONS = ['js', 'cjs', 'mjs', 'ts', 'cts', 'mts'];
+
+function sourceFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) return sourceFiles(path);
+    return path.endsWith('.ts') ? [path] : [];
+  });
+}
+
+describe('Vercel entry (Hono zero-config)', () => {
+  it('src/index.ts is the first candidate that imports hono, and it exports the app', () => {
+    const candidates = NAMES.flatMap((name) => EXTENSIONS.map((ext) => `${name}.${ext}`));
+    const matching = candidates.filter(
+      (file) =>
+        existsSync(join(ROOT, file)) && HONO_IMPORT.test(readFileSync(join(ROOT, file), 'utf8')),
+    );
+    expect(matching).toEqual(['src/index.ts']);
+    expect(readFileSync(join(ROOT, 'src/index.ts'), 'utf8')).toMatch(/^export default app;$/m);
+  });
+
+  it('every relative import in src/ has a .js extension that maps to a source file', () => {
+    const problems: string[] = [];
+    for (const file of sourceFiles(join(ROOT, 'src'))) {
+      const text = readFileSync(file, 'utf8');
+      for (const match of text.matchAll(
+        /(?:\bfrom\s+|\bimport\s*\(\s*)['"](\.{1,2}\/[^'"]+)['"]/g,
+      )) {
+        const spec = match[1]!;
+        const target = resolve(dirname(file), spec.replace(/\.js$/, '.ts'));
+        if (!spec.endsWith('.js') || !existsSync(target)) {
+          problems.push(`${relative(ROOT, file)}: ${spec}`);
+        }
+      }
+    }
+    expect(problems).toEqual([]);
+  });
+});
+
+describe('password emails per environment (runtime.ts)', () => {
+  const ca = readFileSync(join(ROOT, 'tests/fixtures/test-ca.pem'), 'utf8');
+  const db = {} as Db;
+  const clock = new FakeClock('2026-10-13T15:00:00Z');
+  const staging = {
+    APP_ENV: 'staging',
+    SITE_URL: 'https://staging.example.test',
+    DATABASE_CA_CERT: ca,
+  };
+
+  it('development → files, staging with test pages → mailbox, otherwise → log only', () => {
+    expect(mailerFor(testConfig({ APP_ENV: 'development' }), db, clock)).toBeInstanceOf(
+      DevFileMailer,
+    );
+    expect(
+      mailerFor(testConfig({ ...staging, STAGING_ACCESS_PASSWORD: 'x'.repeat(32) }), db, clock),
+    ).toBeInstanceOf(StagingMailbox);
+    expect(mailerFor(testConfig(staging), db, clock)).toBeInstanceOf(LogMailer);
+    expect(
+      mailerFor(
+        testConfig({
+          ...staging,
+          APP_ENV: 'production',
+          ANET_ENV: 'production',
+          SITE_URL: 'https://voyageforgood.org',
+        }),
+        db,
+        clock,
+      ),
+    ).toBeInstanceOf(LogMailer);
+  });
+});

@@ -1,8 +1,8 @@
 import { Hono } from 'hono';
-import type { AppDeps } from '../app';
-import { getCurrentSweepstakes, listActiveTiers } from '../db/queries/catalog';
-import { isEnrollmentOpen } from '../domain/eligibility';
-import { buildTierPlans, monthsInWindow } from '../domain/plans';
+import type { AppDeps } from '../create-app.js';
+import { getCurrentSweepstakes, listActiveTiers } from '../db/queries/catalog.js';
+import { isEnrollmentOpen } from '../domain/eligibility/index.js';
+import { buildTierPlans, monthsInWindow } from '../domain/plans/index.js';
 
 const ACCEPT_JS_URL = {
   sandbox: 'https://jstest.authorize.net/v1/Accept.js',

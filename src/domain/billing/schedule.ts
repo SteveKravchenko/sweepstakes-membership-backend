@@ -7,8 +7,8 @@
  * last day of shorter months"). They are never chained from a clamped date, so the day never
  * drifts (ARB would have kept Jun 30 → Jul 30 → Aug 30, C15).
  */
-import { addMonthsClamped, ctDate, ctToInstant } from '../../lib/time';
-import { PERIOD_MONTHS, type BillingPeriod } from './periods';
+import { addMonthsClamped, ctDate, ctToInstant } from '../../lib/time.js';
+import { PERIOD_MONTHS, type BillingPeriod } from './periods.js';
 
 export interface Plan {
   tierCode: string;

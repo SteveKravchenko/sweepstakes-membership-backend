@@ -2,8 +2,8 @@
  * Eligibility rules checked on the server (Official Rules "ELIGIBILITY"; REQ-ELIG-1/2/5).
  * Pure functions: callers pass "now" from the injected Clock.
  */
-import { ApiError } from '../../lib/errors';
-import { ctDate, parseDate } from '../../lib/time';
+import { ApiError } from '../../lib/errors.js';
+import { ctDate, parseDate } from '../../lib/time.js';
 
 export const MINIMUM_AGE = 21;
 

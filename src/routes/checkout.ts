@@ -1,18 +1,24 @@
 import { Hono } from 'hono';
-import type { AppDeps } from '../app';
+import type { AppDeps } from '../create-app.js';
 import {
   CHECKOUT_SESSION_TTL_DAYS,
   createSession,
   findSessionMember,
   sendWelcomePasswordLink,
-} from '../domain/auth';
-import { checkoutBody, IDEMPOTENCY_KEY } from '../domain/checkout/input';
-import { runCheckout } from '../domain/checkout/service';
-import { enforce, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit';
-import { clientIp, readJson, readSessionCookie, setSessionCookie, type AppEnv } from '../http';
-import { ApiError } from '../lib/errors';
-import { log } from '../lib/log';
-import { authDepsFrom } from './auth';
+} from '../domain/auth/index.js';
+import { checkoutBody, IDEMPOTENCY_KEY } from '../domain/checkout/input.js';
+import { runCheckout } from '../domain/checkout/service.js';
+import { enforce, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit.js';
+import {
+  clientIp,
+  readJson,
+  readSessionCookie,
+  setSessionCookie,
+  type AppEnv,
+} from '../http/index.js';
+import { ApiError } from '../lib/errors.js';
+import { log } from '../lib/log.js';
+import { authDepsFrom } from './auth.js';
 
 /**
  * POST /v1/checkout (04 §6). The form sends an `Idempotency-Key` created when it loads.

@@ -5,14 +5,20 @@
  * call these; none of them charges outside the renewal rules in renewals.ts.
  */
 import { and, eq, inArray, isNull } from 'drizzle-orm';
-import type { Db } from '../../db/client';
-import { findTier } from '../../db/queries/catalog';
-import { BILLING_PERIODS, membershipChanges, memberships, outbox, payments } from '../../db/schema';
-import { ApiError } from '../../lib/errors';
-import { log } from '../../lib/log';
-import type { Clock } from '../../lib/time';
-import { chargeTry, type BillingDeps, type TryResult } from './renewals';
-import type { Plan } from './schedule';
+import type { Db } from '../../db/client.js';
+import { findTier } from '../../db/queries/catalog.js';
+import {
+  BILLING_PERIODS,
+  membershipChanges,
+  memberships,
+  outbox,
+  payments,
+} from '../../db/schema.js';
+import { ApiError } from '../../lib/errors.js';
+import { log } from '../../lib/log.js';
+import type { Clock } from '../../lib/time.js';
+import { chargeTry, type BillingDeps, type TryResult } from './renewals.js';
+import type { Plan } from './schedule.js';
 
 interface Deps {
   db: Db;

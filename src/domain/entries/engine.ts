@@ -17,8 +17,8 @@ import type {
   PAYMENT_KINDS,
   WAITLIST_EVENT_TYPES,
   WAITLIST_SOURCES,
-} from '../../db/schema';
-import { EARLY_BIRD_MULTIPLIER, monthsInWindow } from '../plans';
+} from '../../db/schema.js';
+import { EARLY_BIRD_MULTIPLIER, monthsInWindow } from '../plans/index.js';
 import {
   addDays,
   addMonthsClamped,
@@ -27,8 +27,8 @@ import {
   ctMonth,
   ctMonthInterval,
   ctToInstant,
-} from '../../lib/time';
-import type { EntrySettings } from './settings';
+} from '../../lib/time.js';
+import type { EntrySettings } from './settings.js';
 
 type BillingPeriod = (typeof BILLING_PERIODS)[number];
 type WaitlistSource = (typeof WAITLIST_SOURCES)[number];

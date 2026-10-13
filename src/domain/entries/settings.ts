@@ -4,7 +4,7 @@
  * database names, so the code, the docs and the data use the same words.
  */
 import { z } from 'zod';
-import { WAITLIST_SOURCES } from '../../db/schema';
+import { WAITLIST_SOURCES } from '../../db/schema.js';
 
 const days = z.int().min(0).max(60);
 

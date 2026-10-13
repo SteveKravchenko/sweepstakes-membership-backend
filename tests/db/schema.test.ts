@@ -65,6 +65,7 @@ describe('migrations (M1.2)', () => {
       'renewal_attempts',
       'rule_settings',
       'sessions',
+      'staging_mailbox',
       'subscriber_list_emails',
       'subscriber_list_uploads',
       'sweepstakes',

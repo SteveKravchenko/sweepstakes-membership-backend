@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createApp } from '../src/app';
+import { createApp } from '../src/create-app';
 import type { Db } from '../src/db/client';
 import { MemoryMailer } from '../src/integrations/mail';
 import { ApiError } from '../src/lib/errors';

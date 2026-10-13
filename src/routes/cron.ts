@@ -1,13 +1,14 @@
 /**
  * Scheduled jobs (D28, D46). Vercel Cron calls them with `Authorization: Bearer <CRON_SECRET>`
- * (vercel.json). Without CRON_SECRET the routes don't exist. Locally a person can run one with
+ * (vercel.json). The billing route exists only with BILLING_RUN_ENABLED=true AND CRON_SECRET set:
+ * off by default, so the M1 staging demo can never charge renewals. Locally a person can run one with
  * curl and the same header; it charges the Authorize.Net sandbox, so only with the user's OK.
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
-import type { AppDeps } from '../app';
-import { loadBillingPolicy, runBilling } from '../domain/billing/renewals';
-import { ApiError } from '../lib/errors';
+import type { AppDeps } from '../create-app.js';
+import { loadBillingPolicy, runBilling } from '../domain/billing/renewals.js';
+import { ApiError } from '../lib/errors.js';
 
 /** Constant-time comparison of the whole header (hashes make the lengths equal). */
 function authorized(header: string | undefined, secret: string): boolean {
@@ -23,7 +24,9 @@ export function cronRoutes(deps: AppDeps): Hono {
 
   app.get('/cron/billing', async (c) => {
     const secret = deps.config.CRON_SECRET;
-    if (!secret) throw new ApiError(404, 'NOT_FOUND', 'Not found');
+    if (!deps.config.BILLING_RUN_ENABLED || !secret) {
+      throw new ApiError(404, 'NOT_FOUND', 'Not found');
+    }
     if (!authorized(c.req.header('authorization'), secret)) {
       throw new ApiError(401, 'UNAUTHORIZED', 'Not authorized');
     }

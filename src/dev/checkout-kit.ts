@@ -1,10 +1,17 @@
+import { STAGING_BANNER } from './html.js';
+
 /**
- * Sandbox checkout kit (M1.9): a bare test page for running real sandbox checkouts locally.
- * Served ONLY when APP_ENV=development and ANET_ENV=sandbox (see routes/dev.ts).
+ * Sandbox checkout kit (M1.9): a bare test page for running real sandbox checkouts.
+ * Served ONLY with ANET_ENV=sandbox: locally with APP_ENV=development, and on staging behind the
+ * staging login (STAGING_ACCESS_PASSWORD), with password emails in the test mailbox (routes/dev.ts).
  * Card data goes from this page straight to Authorize.Net (Accept.js); our API only ever
  * receives the nonce. Test data is synthetic; use Authorize.Net sandbox test cards only.
  */
-export function checkoutKitHtml(): string {
+export function checkoutKitHtml(mode: 'development' | 'staging' = 'development'): string {
+  const staging = mode === 'staging';
+  const mailHelp = staging
+    ? 'After a purchase, the &ldquo;set your password&rdquo; email appears in the <a href="/dev/mailbox">test mailbox</a> (not sent on staging).'
+    : 'After a purchase, a &ldquo;set your password&rdquo; email is written to <code>.data/dev-mail/</code> (newest file).';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -22,10 +29,12 @@ export function checkoutKitHtml(): string {
   button { padding: 10px 18px; font: inherit; font-weight: 600; }
   pre { background: #8881; padding: 12px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
   .warn { background: #fc03; padding: 8px 12px; border-radius: 8px; }
+  .staging { background: #f60; color: #fff; padding: 10px 14px; border-radius: 8px; font-weight: 600; }
   @media (max-width: 560px) { label { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
+${staging ? `<p class="staging">${STAGING_BANNER}</p>` : ''}
 <h1>Sandbox Checkout Kit</h1>
 <p class="warn">Authorize.Net <b>sandbox</b> only. Use sandbox test cards (e.g. Visa 4111111111111111).
 Billing ZIP <b>46282</b> = decline. Never enter real card or personal data.</p>
@@ -64,7 +73,7 @@ Billing ZIP <b>46282</b> = decline. Never enter real card or personal data.</p>
 <pre id="out">Loading config…</pre>
 
 <h2 id="password">Member login (email and password)</h2>
-<p>After a purchase, a &ldquo;set your password&rdquo; email is written to <code>.data/dev-mail/</code> (newest file).
+<p>${mailHelp}
 Open the link in it: it brings you back here with the token filled in. &ldquo;Forgot password&rdquo; works the same way.</p>
 <fieldset><legend>1. Set or reset the password (from the emailed link)</legend>
   <label>Token from the link <input id="resetToken" autocomplete="off"></label>

@@ -10,7 +10,7 @@
  * the production account is never used from here. Reads DATABASE_URL and the Authorize.Net
  * settings from .env.local. Prints ids and statuses only, no personal data.
  */
-import { loadConfig } from '../src/config/env';
+import { databaseCa, loadConfig } from '../src/config/env';
 import { createDb, type Db } from '../src/db/client';
 import { handOverToBackend, listArbMemberships } from '../src/domain/billing/transition';
 import { AuthorizeNetGateway } from '../src/integrations/authorizenet/gateway';
@@ -26,7 +26,10 @@ if (config.ANET_ENV !== 'sandbox' && command !== 'list') {
 
 async function openDb(): Promise<{ db: Db; close: () => Promise<void> }> {
   if (!config.DATABASE_URL.startsWith('pglite://')) {
-    return { db: createDb(config.DATABASE_URL), close: () => Promise.resolve() };
+    return {
+      db: createDb(config.DATABASE_URL, { caCertificate: databaseCa(config) }),
+      close: () => Promise.resolve(),
+    };
   }
   const { openPgliteDb } = await import('../src/dev/pglite-db');
   const { pg, db } = await openPgliteDb(config.DATABASE_URL.slice('pglite://'.length));

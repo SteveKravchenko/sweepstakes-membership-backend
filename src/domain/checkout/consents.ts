@@ -3,7 +3,7 @@
  * version it showed and that each box was ticked, and we store the exact text of that version.
  * Change the wording on the page → add a new version here; never edit an old one.
  */
-import type { CONSENT_KINDS } from '../../db/schema';
+import type { CONSENT_KINDS } from '../../db/schema.js';
 
 export type ConsentKind = (typeof CONSENT_KINDS)[number];
 

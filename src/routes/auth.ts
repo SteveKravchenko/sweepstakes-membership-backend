@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import type { AppDeps } from '../app';
+import type { AppDeps } from '../create-app.js';
 import {
   createSession,
   loginWithPassword,
@@ -9,9 +9,9 @@ import {
   resetPassword,
   revokeSession,
   type AuthDeps,
-} from '../domain/auth';
-import { contactFields, normalizeEmail } from '../domain/members/contact';
-import { enforce, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit';
+} from '../domain/auth/index.js';
+import { contactFields, normalizeEmail } from '../domain/members/contact.js';
+import { enforce, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit.js';
 import {
   clearSessionCookie,
   clientIp,
@@ -19,8 +19,8 @@ import {
   readSessionCookie,
   setSessionCookie,
   type AppEnv,
-} from '../http';
-import { DEFAULT_PASSWORD_COST, PASSWORD_MAX_LENGTH, TEST_PASSWORD_COST } from '../lib/password';
+} from '../http/index.js';
+import { DEFAULT_PASSWORD_COST, PASSWORD_MAX_LENGTH, TEST_PASSWORD_COST } from '../lib/password.js';
 
 /** Login settings from the app config (D40). Tests hash with a fast cost. */
 export function authDepsFrom({ db, mailer, config }: AppDeps): AuthDeps {

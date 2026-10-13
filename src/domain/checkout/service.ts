@@ -17,9 +17,9 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { and, eq, inArray, isNull, lt, notInArray, or, sql } from 'drizzle-orm';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
-import type { AppConfig } from '../../config/env';
-import type { Db } from '../../db/client';
-import { findTier, getCurrentSweepstakes, type TierRecord } from '../../db/queries/catalog';
+import type { AppConfig } from '../../config/env.js';
+import type { Db } from '../../db/client.js';
+import { findTier, getCurrentSweepstakes, type TierRecord } from '../../db/queries/catalog.js';
 import {
   checkoutAttempts,
   consents,
@@ -29,25 +29,25 @@ import {
   memberships,
   outbox,
   payments,
-} from '../../db/schema';
-import { GatewayUnknownOutcomeError } from '../../integrations/authorizenet/client';
+} from '../../db/schema.js';
+import { GatewayUnknownOutcomeError } from '../../integrations/authorizenet/client.js';
 import {
   MAX_LOOKUP_AGE_MS,
   type PaymentGateway,
   type ProfileIds,
   type TransactionDetails,
-} from '../../integrations/authorizenet/gateway';
-import { FieldCipher } from '../../lib/crypto';
-import { ApiError, type ErrorCode } from '../../lib/errors';
-import { log } from '../../lib/log';
-import type { Clock } from '../../lib/time';
-import { firstPeriod, type BillingPeriod } from '../billing/periods';
-import { billingDay, planName } from '../billing/schedule';
-import { assertEligible, assertEnrollmentOpen } from '../eligibility';
-import { formatUsPhone, normalizeEmail } from '../members/contact';
-import { planVariant } from '../plans';
-import { consentRecords } from './consents';
-import { checkoutRequestHash, type CheckoutInput } from './input';
+} from '../../integrations/authorizenet/gateway.js';
+import { FieldCipher } from '../../lib/crypto.js';
+import { ApiError, type ErrorCode } from '../../lib/errors.js';
+import { log } from '../../lib/log.js';
+import type { Clock } from '../../lib/time.js';
+import { firstPeriod, type BillingPeriod } from '../billing/periods.js';
+import { billingDay, planName } from '../billing/schedule.js';
+import { assertEligible, assertEnrollmentOpen } from '../eligibility/index.js';
+import { formatUsPhone, normalizeEmail } from '../members/contact.js';
+import { planVariant } from '../plans/index.js';
+import { consentRecords } from './consents.js';
+import { checkoutRequestHash, type CheckoutInput } from './input.js';
 
 /**
  * How long one request may work on an attempt before another may take over. Every gateway

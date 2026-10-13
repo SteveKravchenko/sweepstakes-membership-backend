@@ -1110,14 +1110,30 @@ describe('ARB → backend handover (D46)', () => {
 });
 
 describe('cron route', () => {
-  it('needs CRON_SECRET: 404 without one, 401 with a wrong header, 200 and a run with the right one', async () => {
+  it('needs BILLING_RUN_ENABLED and CRON_SECRET: 404 without either, 401 with a wrong header, 200 and a run with the right one', async () => {
     const noSecret = await t.app.request('/v1/cron/billing');
     expect(noSecret.status).toBe(404);
 
     const secret = 'x'.repeat(40);
-    const withSecret = await createTestApp({
+    // The M1 staging demo: a secret is set but billing is off (the default) → no route.
+    const billingOff = await createTestApp({
       now: '2027-05-01T14:00:00Z',
       env: { CRON_SECRET: secret },
+      testDb: await cloneTestDb(template),
+    });
+    try {
+      const off = await billingOff.app.request('/v1/cron/billing', {
+        headers: { Authorization: `Bearer ${secret}` },
+      });
+      expect(off.status).toBe(404);
+      expect(billingOff.gateway.profileCharges).toHaveLength(0);
+    } finally {
+      await billingOff.pg.close();
+    }
+
+    const withSecret = await createTestApp({
+      now: '2027-05-01T14:00:00Z',
+      env: { CRON_SECRET: secret, BILLING_RUN_ENABLED: 'true' },
       testDb: await cloneTestDb(template),
     });
     try {

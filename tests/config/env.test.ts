@@ -1,6 +1,12 @@
 import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { ConfigError, loadConfig } from '../../src/config/env';
+import { ConfigError, databaseCa, loadConfig } from '../../src/config/env';
+
+// A throwaway self-signed certificate (tests/fixtures), standing in for Supabase's root CA.
+const CA_FILE = fileURLToPath(new URL('../fixtures/test-ca.pem', import.meta.url));
+const CA_PEM = readFileSync(CA_FILE, 'utf8');
 
 // Throwaway values for tests only.
 const key = () => randomBytes(32).toString('base64');
@@ -73,15 +79,129 @@ describe('loadConfig', () => {
   });
 
   it('D40: needs an https SITE_URL (not localhost) in staging and production', () => {
-    expect(() => loadConfig({ ...valid(), APP_ENV: 'staging' })).toThrow(/SITE_URL is required/);
-    expect(() =>
-      loadConfig({ ...valid(), APP_ENV: 'staging', SITE_URL: 'http://localhost:3000' }),
-    ).toThrow(/SITE_URL/);
-    expect(
-      loadConfig({ ...valid(), APP_ENV: 'staging', SITE_URL: 'https://voyageforgood.org' })
-        .SITE_URL,
-    ).toBe('https://voyageforgood.org');
+    const staging = { ...valid(), APP_ENV: 'staging', DATABASE_CA_CERT: CA_PEM };
+    expect(() => loadConfig(staging)).toThrow(/SITE_URL is required/);
+    expect(() => loadConfig({ ...staging, SITE_URL: 'http://localhost:3000' })).toThrow(/SITE_URL/);
+    expect(loadConfig({ ...staging, SITE_URL: 'https://voyageforgood.org' }).SITE_URL).toBe(
+      'https://voyageforgood.org',
+    );
     // Locally it is optional (links fall back to the first ALLOWED_ORIGINS entry).
     expect(loadConfig(valid()).SITE_URL).toBeUndefined();
+  });
+});
+
+describe('hosted database TLS (staging deployment)', () => {
+  const staging = () => ({
+    ...valid(),
+    APP_ENV: 'staging',
+    SITE_URL: 'https://staging.example.test',
+  });
+
+  it('requires the database root certificate in staging and production', () => {
+    expect(() => loadConfig(staging())).toThrow(/DATABASE_CA_CERT is required/);
+    expect(databaseCa(loadConfig({ ...staging(), DATABASE_CA_CERT: CA_PEM }))).toContain(
+      '-----BEGIN CERTIFICATE-----',
+    );
+    // Locally (development, test) it stays optional.
+    expect(databaseCa(loadConfig(valid()))).toBeUndefined();
+  });
+
+  it('accepts the PEM with real line breaks, with literal \\n, or from a file', () => {
+    const pem = `${CA_PEM.trim().replace(/\r\n/g, '\n')}\n`;
+    const escaped = pem.trim().replace(/\n/g, '\\n');
+    const fromLines = databaseCa(loadConfig({ ...staging(), DATABASE_CA_CERT: CA_PEM }));
+    const fromEscaped = databaseCa(loadConfig({ ...staging(), DATABASE_CA_CERT: escaped }));
+    const fromFile = databaseCa(loadConfig({ ...staging(), DATABASE_CA_CERT_FILE: CA_FILE }));
+    expect(fromLines).toBe(pem);
+    expect(fromEscaped).toBe(pem);
+    expect(fromFile).toBe(pem);
+  });
+
+  it('refuses a bad certificate without echoing it, an unreadable file, and both at once', () => {
+    let message = '';
+    try {
+      loadConfig({ ...staging(), DATABASE_CA_CERT: 'not-a-cert-value-123' });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toMatch(/DATABASE_CA_CERT must be a PEM certificate/);
+    expect(message).not.toContain('not-a-cert-value-123');
+    expect(() =>
+      loadConfig({
+        ...staging(),
+        DATABASE_CA_CERT: '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----',
+      }),
+    ).toThrow(/not a readable PEM certificate/);
+    expect(() =>
+      loadConfig({ ...staging(), DATABASE_CA_CERT_FILE: 'C:/does/not/exist.crt' }),
+    ).toThrow(/DATABASE_CA_CERT_FILE cannot be read/);
+    expect(() =>
+      loadConfig({ ...staging(), DATABASE_CA_CERT: CA_PEM, DATABASE_CA_CERT_FILE: CA_FILE }),
+    ).toThrow(/not both/);
+  });
+});
+
+describe('staging demo switches', () => {
+  it('keeps renewal charges off unless BILLING_RUN_ENABLED=true', () => {
+    expect(loadConfig(valid()).BILLING_RUN_ENABLED).toBe(false);
+    expect(loadConfig({ ...valid(), BILLING_RUN_ENABLED: 'true' }).BILLING_RUN_ENABLED).toBe(true);
+  });
+
+  it('STAGING_ACCESS_PASSWORD: at least 20 characters, never in production', () => {
+    expect(() => loadConfig({ ...valid(), STAGING_ACCESS_PASSWORD: 'short' })).toThrow(
+      /STAGING_ACCESS_PASSWORD/,
+    );
+    expect(() =>
+      loadConfig({
+        ...valid(),
+        APP_ENV: 'production',
+        ANET_ENV: 'production',
+        SITE_URL: 'https://voyageforgood.org',
+        DATABASE_CA_CERT: CA_PEM,
+        STAGING_ACCESS_PASSWORD: 'x'.repeat(32),
+      }),
+    ).toThrow(/STAGING_ACCESS_PASSWORD must not be set in production/);
+  });
+});
+
+describe('fail closed on hosted deployments (security review, D49)', () => {
+  it('refuses development or test on Vercel (a forgotten APP_ENV would open the test pages)', () => {
+    expect(() => loadConfig({ ...valid(), VERCEL: '1' })).toThrow(
+      /APP_ENV must be staging or production on Vercel/,
+    );
+    // Not set at all (empty counts as missing): it would default to development.
+    expect(() => loadConfig({ ...valid(), APP_ENV: '', VERCEL: '1' })).toThrow(
+      /APP_ENV must be staging/,
+    );
+  });
+
+  it('refuses a malformed DATABASE_URL without repeating it', () => {
+    let message = '';
+    try {
+      loadConfig({ ...valid(), DATABASE_URL: 'postgresql://user:p#ss/word@host:6543/postgres' });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain('DATABASE_URL is not a valid postgresql:// URL');
+    expect(message).not.toContain('p#ss');
+  });
+
+  it('requires verified TLS for any database that is not on this machine', () => {
+    expect(() =>
+      loadConfig({ ...valid(), DATABASE_URL: 'postgresql://u:p@db.example.test:6543/postgres' }),
+    ).toThrow(/DATABASE_CA_CERT is required for a database that is not on this machine/);
+    expect(
+      loadConfig({
+        ...valid(),
+        DATABASE_URL: 'postgresql://u:p@db.example.test:6543/postgres',
+        DATABASE_CA_CERT: CA_PEM,
+      }).DATABASE_URL,
+    ).toContain('db.example.test');
+  });
+
+  it('allows production Authorize.Net only in a production app', () => {
+    expect(() => loadConfig({ ...valid(), ANET_ENV: 'production' })).toThrow(
+      /ANET_ENV can be production only when APP_ENV is production/,
+    );
   });
 });
