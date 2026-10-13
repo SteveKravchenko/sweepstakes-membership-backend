@@ -73,7 +73,8 @@ export async function loadBillingFacts(db: Db, memberId: string): Promise<Billin
         voidedAt: p.voidedAt,
       })),
     refunds: rows
-      .filter((p) => p.kind === 'refund' && p.refersToPaymentId)
+      // A voided refund never gave the money back (M2.3 webhooks).
+      .filter((p) => p.kind === 'refund' && p.refersToPaymentId && p.status !== 'voided')
       .map((p) => ({
         id: p.id,
         chargeId: p.refersToPaymentId!,

@@ -115,7 +115,11 @@ const envSchema = z
     ANET_API_LOGIN_ID: z.string().min(1),
     ANET_TRANSACTION_KEY: z.string().min(1),
     ANET_PUBLIC_CLIENT_KEY: z.string().min(1),
-    ANET_SIGNATURE_KEY: z.string().min(1).optional(),
+    /** Webhook Signature Key (M2.3): 128 hex characters, as the Merchant Interface shows it. */
+    ANET_SIGNATURE_KEY: z
+      .string()
+      .regex(/^[0-9A-Fa-f]{128}$/, 'must be the 128-character hex Signature Key')
+      .optional(),
     ALLOWED_ORIGINS: z
       .string()
       .transform((value) =>

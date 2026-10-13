@@ -902,3 +902,203 @@ async function complete(deps: CheckoutDeps, attempt: Attempt): Promise<Attempt> 
     'recorded',
   );
 }
+
+// ---------------------------------------------------------------------------
+// Webhooks (M2.3): finish a checkout from what Authorize.Net tells us. Never charges.
+// ---------------------------------------------------------------------------
+
+export interface WebhookCheckoutResult {
+  memberId: string | null;
+  /** The attempt's state now; `open` = left for the member's retry or the daily resolver. */
+  outcome: 'completed' | 'declined' | 'failed' | 'open';
+  /** The membership became active through this call: send the set-password link. */
+  activated: boolean;
+  /** The transaction the attempt recorded (compare with the webhook's). */
+  transId: string | null;
+}
+
+function webhookResult(attempt: Attempt, activated = false): WebhookCheckoutResult {
+  const terminal = TERMINAL_STATES.includes(attempt.state);
+  return {
+    memberId: attempt.memberId,
+    outcome: terminal ? (attempt.state as WebhookCheckoutResult['outcome']) : 'open',
+    activated,
+    transId: attempt.anetTransactionId,
+  };
+}
+
+/**
+ * A checkout whose answer was lost (`charging`), or that was charged but not recorded yet: the
+ * webhook names the transaction for our invoice, so it can be finished now instead of waiting
+ * for the invoice search. The transaction is read back by id and must carry this invoice.
+ * Anything unclear, or an attempt another request is working on, is left alone.
+ */
+export async function resolveCheckoutWithTransaction(
+  deps: CheckoutDeps,
+  invoiceNumber: string,
+  transId: string,
+): Promise<WebhookCheckoutResult | null> {
+  const [attempt] = await deps.db
+    .select()
+    .from(checkoutAttempts)
+    .where(eq(checkoutAttempts.invoiceNumber, invoiceNumber));
+  if (!attempt) return null;
+  if (TERMINAL_STATES.includes(attempt.state)) return webhookResult(attempt);
+
+  try {
+    const claimed = await claimLease(deps, attempt.id);
+    if (!claimed) return webhookResult(attempt);
+    let current = claimed;
+    if (current.state === 'charging') {
+      const startedAt = current.chargeAttemptedAt;
+      const details = startedAt ? await safeDetails(deps, transId, invoiceNumber) : null;
+      if (!startedAt || !details || details.outcome === 'unclear') {
+        await updateAttempt(deps.db, current, { lockedUntil: null });
+        return webhookResult(current);
+      }
+      current =
+        details.outcome === 'not_charged'
+          ? await endAttempt(deps, current, 'declined', 'CARD_DECLINED', transId, {
+              keepPayload: true,
+            })
+          : await adoptTransaction(deps, current, details, startedAt);
+    }
+    current = await advance(deps, current, null);
+    const status = (current.result as CheckoutResponse | null)?.status;
+    return webhookResult(current, current.state === 'completed' && status === 'active');
+  } catch (error) {
+    if (!(error instanceof LeaseLostError)) throw error;
+    return webhookResult(attempt);
+  }
+}
+
+/**
+ * A first payment held by Authorize.Net's fraud filter (D27): once the review decides, the
+ * transaction is read back and the membership starts (approved; the approval is when it counts,
+ * 03 §2) or ends unpaid (refused or voided). Still held or unreadable: nothing changes. The
+ * stored card profile is created now if the held charge couldn't create it (08 §2.6).
+ */
+export async function settleHeldCheckout(
+  deps: CheckoutDeps,
+  paymentId: string,
+  /** When the review decided (the webhook's event time); the approval is when it counts. */
+  decidedAt?: Date,
+): Promise<{
+  memberId: string;
+  outcome: 'approved' | 'approved_needs_review' | 'declined' | 'open';
+}> {
+  const [row] = await deps.db
+    .select({ payment: payments, membership: memberships })
+    .from(payments)
+    .innerJoin(memberships, eq(memberships.id, payments.membershipId))
+    .where(eq(payments.id, paymentId));
+  if (!row) throw new Error('settleHeldCheckout: payment not found');
+  const { payment, membership } = row;
+  const memberId = membership.memberId;
+  const transId = payment.anetTransactionId;
+  if (payment.kind !== 'initial' || payment.status !== 'held_for_review' || !transId) {
+    return { memberId, outcome: 'open' };
+  }
+  const details = await deps.gateway.getTransactionDetails(transId).catch(() => null);
+  if (!details || details.outcome === 'held' || details.outcome === 'unclear') {
+    return { memberId, outcome: 'open' };
+  }
+  const now = deps.clock.now();
+  const at = decidedAt && decidedAt < now ? decidedAt : now;
+  const stillHeld = and(eq(payments.id, payment.id), eq(payments.status, 'held_for_review'));
+
+  if (details.outcome === 'not_charged') {
+    await deps.db.transaction(async (tx) => {
+      await tx.update(payments).set({ status: 'declined' }).where(stillHeld);
+      const [moved] = await tx
+        .update(memberships)
+        .set({ status: 'canceled', endedAt: at, endKnownAt: now, endReason: 'fraud_declined' })
+        .where(and(eq(memberships.id, membership.id), eq(memberships.status, 'pending_review')))
+        .returning({ id: memberships.id });
+      if (!moved) return;
+      await tx.insert(membershipChanges).values({
+        membershipId: membership.id,
+        type: 'status',
+        fromValue: { status: 'pending_review' },
+        toValue: { status: 'canceled', endReason: 'fraud_declined' },
+        effectiveAt: at,
+        actor: 'system',
+        reason: `fraud review refused (${details.status})`,
+      });
+    });
+    log.warn('Held checkout refused by the fraud review', { membershipId: membership.id });
+    return { memberId, outcome: 'declined' };
+  }
+
+  // Approved. The card profile first, outside the transaction (it calls Authorize.Net).
+  let profile = details.profile;
+  if (!profile) {
+    profile = await deps.gateway.createProfileFromTransaction(transId).catch((error: unknown) => {
+      if (error instanceof GatewayUnknownOutcomeError) return null;
+      throw error;
+    });
+    if (!profile) {
+      log.error('ALERT: no payment profile stored; renewals will need a card update', {
+        membershipId: membership.id,
+      });
+    }
+  }
+  const activated = await deps.db.transaction(async (tx) => {
+    // The money moved: the payment counts whatever happened to the membership meanwhile.
+    await tx.update(payments).set({ status: 'captured', approvedAt: at }).where(stillHeld);
+    const [moved] = await tx
+      .update(memberships)
+      .set({ status: 'active' })
+      .where(and(eq(memberships.id, membership.id), eq(memberships.status, 'pending_review')))
+      .returning({ id: memberships.id });
+    if (!moved) return false;
+    await tx
+      .update(members)
+      .set({
+        ...(profile
+          ? {
+              anetCustomerProfileId: profile.customerProfileId,
+              anetPaymentProfileId: profile.paymentProfileId,
+            }
+          : {}),
+        cardLast4: last4(details.accountNumber),
+        cardBrand: details.accountType,
+      })
+      .where(eq(members.id, memberId));
+    await tx.insert(membershipChanges).values({
+      membershipId: membership.id,
+      type: 'status',
+      fromValue: { status: 'pending_review' },
+      toValue: { status: 'active' },
+      effectiveAt: at,
+      actor: 'system',
+      reason: 'fraud review approved',
+    });
+    await tx
+      .insert(outbox)
+      .values([
+        {
+          type: 'email.welcome',
+          payload: { memberId, membershipId: membership.id },
+          dedupeKey: `email.welcome:${membership.id}`,
+        },
+        {
+          type: 'email.receipt',
+          payload: { paymentId: payment.id },
+          dedupeKey: `email.receipt:${payment.id}`,
+        },
+      ])
+      .onConflictDoNothing();
+    return true;
+  });
+  if (!activated) {
+    // E.g. the admin ended the membership during the review: paid, but nothing to start.
+    log.error('ALERT: held first payment approved after the membership moved on; refund?', {
+      membershipId: membership.id,
+      status: membership.status,
+    });
+    return { memberId, outcome: 'approved_needs_review' };
+  }
+  log.info('Held checkout approved', { membershipId: membership.id });
+  return { memberId, outcome: 'approved' };
+}

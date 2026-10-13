@@ -13,6 +13,10 @@
     {
       "path": "/v1/cron/entries",
       "schedule": "5 * * * *"
+    },
+    {
+      "path": "/v1/cron/billing-events",
+      "schedule": "10 * * * *"
     }
   ]
 }

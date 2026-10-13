@@ -20,7 +20,7 @@ import {
 import { ApiError } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { authDepsFrom } from './auth.js';
-import { ledgerDepsFrom } from './cron.js';
+import { ledgerDepsFrom } from './deps.js';
 
 /**
  * POST /v1/checkout (04 §6). The form sends an `Idempotency-Key` created when it loads.

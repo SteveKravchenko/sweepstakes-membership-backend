@@ -6,14 +6,18 @@
  *   charges the Authorize.Net sandbox, so only with the user's OK.
  * - entries: works the entry-ledger queue (hourly) and, at night, first re-arms everyone for the
  *   changes that come with time alone (M2.2). They charge nothing.
+ * - billing-events: retries stored Authorize.Net webhooks that couldn't apply yet (M2.3). Never
+ *   charges: it only reads transactions back.
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import type { AppDeps } from '../create-app.js';
 import { loadBillingPolicy, runBilling } from '../domain/billing/renewals.js';
-import { processEntryJobs, rearmAllEntries, type LedgerDeps } from '../domain/entries/ledger.js';
+import { processDueBillingEvents, sweepHeldCheckouts } from '../domain/billing/webhooks.js';
+import { processEntryJobs, rearmAllEntries } from '../domain/entries/ledger.js';
 import { ApiError } from '../lib/errors.js';
 import { log } from '../lib/log.js';
+import { eventDepsFrom, ledgerDepsFrom } from './deps.js';
 
 /** Constant-time comparison of the whole header (hashes make the lengths equal). */
 function authorized(header: string | undefined, secret: string): boolean {
@@ -30,10 +34,6 @@ function guard(c: Context, secret: string | undefined, enabled = true): void {
   if (!authorized(c.req.header('authorization'), secret)) {
     throw new ApiError(401, 'UNAUTHORIZED', 'Not authorized');
   }
-}
-
-export function ledgerDepsFrom({ db, clock, config }: AppDeps): LedgerDeps {
-  return { db, clock, lookupKey: config.LOOKUP_HMAC_KEY };
 }
 
 export function cronRoutes(deps: AppDeps): Hono {
@@ -63,6 +63,16 @@ export function cronRoutes(deps: AppDeps): Hono {
     guard(c, deps.config.CRON_SECRET);
     const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 50_000 });
     return c.json({ ok: true, entries });
+  });
+
+  // Hourly: stored webhooks that are due again (order-independent, idempotent).
+  app.get('/cron/billing-events', async (c) => {
+    guard(c, deps.config.CRON_SECRET);
+    const events = await processDueBillingEvents(eventDepsFrom(deps), { budgetMs: 30_000 });
+    // Held first payments whose decision never arrived as a webhook.
+    const held = await sweepHeldCheckouts(eventDepsFrom(deps));
+    const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 10_000 });
+    return c.json({ ok: true, events, held, entries });
   });
 
   // Nightly: annual months on the 1st, the end and the close change results with time alone.

@@ -690,10 +690,19 @@ export const billingEvents = app
       processedAt: tstz('processed_at'),
       attempts: integer('attempts').notNull().default(0),
       error: text('error'),
+      /** What processing did (e.g. `refund_recorded`, `ignored`): the audit line (M2.3). */
+      outcome: text('outcome'),
+      /** Retry with backoff when a fact can't apply yet (e.g. a refund before its charge). */
+      nextAttemptAt: tstz('next_attempt_at').notNull().defaultNow(),
+      /** A worker's claim; free again after it passes. */
+      lockedUntil: tstz('locked_until'),
       createdAt: createdAt(),
     },
     (t) => [
       uniqueIndex('billing_events_source_external_id').on(t.source, t.externalId),
+      index('billing_events_due')
+        .on(t.nextAttemptAt)
+        .where(sql`${t.processedAt} is null`),
       index('billing_events_unprocessed')
         .on(t.receivedAt)
         .where(sql`${t.processedAt} is null`),

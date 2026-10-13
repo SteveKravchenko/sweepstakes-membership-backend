@@ -16,6 +16,9 @@ export interface LedgerEntry {
   transId: string;
   status: string;
   profile: ProfileIds | null;
+  /** Refunds: the charge they refer to. */
+  refTransId?: string | null;
+  amountCents?: number | null;
 }
 
 /**
@@ -128,6 +131,8 @@ export class FakeGateway implements PaymentGateway {
             profile: t.profile,
             accountNumber: 'XXXX1111',
             accountType: 'Visa',
+            refTransId: t.refTransId ?? null,
+            amountCents: t.amountCents ?? null,
           }
         : null,
     );

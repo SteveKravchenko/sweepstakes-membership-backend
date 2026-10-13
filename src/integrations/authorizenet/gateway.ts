@@ -3,7 +3,7 @@
  * `PaymentGateway` interface; `AuthorizeNetGateway` maps it to the JSON API. Every request
  * body is built in XSD element order (docs/08-authorize-net-reference.md).
  */
-import { centsToDecimal } from '../../lib/money.js';
+import { centsToDecimal, decimalToCents } from '../../lib/money.js';
 import {
   AuthorizeNetClient,
   GatewayUnknownOutcomeError,
@@ -142,6 +142,10 @@ export interface TransactionDetails extends CardSummary {
   outcome: TransactionOutcome;
   invoiceNumber: string | null;
   profile: ProfileIds | null;
+  /** For a refund (or void of one): the transaction it refers to (M2.3 webhooks). */
+  refTransId: string | null;
+  /** Settled amount if known, else the authorized amount; null if neither is readable. */
+  amountCents: number | null;
 }
 
 export interface PaymentGateway {
@@ -245,6 +249,16 @@ export function profileChargeRequest(input: ProfileChargeInput): Record<string, 
 // ---------------------------------------------------------------------------
 // Response mapping
 // ---------------------------------------------------------------------------
+
+/** A decimal amount from a response (number or text) in cents; null if absent or unreadable. */
+function amountOf(value: unknown): number | null {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  try {
+    return decimalToCents(typeof value === 'number' ? value.toFixed(2) : value);
+  } catch {
+    return null;
+  }
+}
 
 function nullable(value: unknown): string | null {
   const s = str(value);
@@ -362,6 +376,8 @@ export class AuthorizeNetGateway implements PaymentGateway {
         customerProfileId && paymentProfileId ? { customerProfileId, paymentProfileId } : null,
       accountNumber: nullable(card.cardNumber),
       accountType: nullable(card.cardType),
+      refTransId: nullable(t.refTransId),
+      amountCents: amountOf(t.settleAmount) ?? amountOf(t.authAmount),
     };
   }
 

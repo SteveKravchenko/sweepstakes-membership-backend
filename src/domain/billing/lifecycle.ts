@@ -17,7 +17,13 @@ import {
 import { ApiError } from '../../lib/errors.js';
 import { log } from '../../lib/log.js';
 import type { Clock } from '../../lib/time.js';
-import { chargeTry, type BillingDeps, type TryResult } from './renewals.js';
+import {
+  chargeTry,
+  voidRenewalCharge,
+  type BillingDeps,
+  type TryResult,
+  type VoidResult,
+} from './renewals.js';
 import type { Plan } from './schedule.js';
 
 interface Deps {
@@ -266,6 +272,98 @@ export async function markRefundBillingError(
     )
     .returning({ id: payments.id });
   if (!row) throw new ApiError(404, 'NOT_FOUND', 'Refund not found or already marked');
+}
+
+export type VoidOutcome =
+  | 'not_found'
+  | 'held'
+  | 'held_renewal'
+  | 'already'
+  | 'refund_voided'
+  | 'membership_ended'
+  | VoidResult;
+
+/**
+ * A transaction voided in Authorize.Net (webhook, M2.3). Idempotent.
+ * - refund → the money was never given back: the refund no longer removes entries;
+ * - first payment → the sale is cancelled: the membership ends at once (`terminated`), so its
+ *   stored card is never charged (ALERT for the admin); a HELD first payment is the fraud review
+ *   (`settleHeldCheckout`), reported as `held`;
+ * - renewal or fix charge that counted → a failed charge (`voidRenewalCharge`); a HELD one is the
+ *   fraud review (`held_renewal`, resolved by `resolveHeldTry`); a declined one changes nothing.
+ * The caller must have confirmed the void with Authorize.Net first (review of D51).
+ */
+export async function recordVoid(
+  deps: Deps,
+  input: { transId: string; at: Date },
+): Promise<{ outcome: VoidOutcome; memberId: string | null; paymentId: string | null }> {
+  const [p] = await deps.db
+    .select({ payment: payments, memberId: memberships.memberId })
+    .from(payments)
+    .innerJoin(memberships, eq(memberships.id, payments.membershipId))
+    .where(eq(payments.anetTransactionId, input.transId));
+  if (!p) return { outcome: 'not_found', memberId: null, paymentId: null };
+  const { payment, memberId } = p;
+  const result = (outcome: VoidOutcome) => ({ outcome, memberId, paymentId: payment.id });
+
+  if (payment.status === 'voided') return result('already');
+  const counted = payment.status === 'captured' || payment.status === 'settled';
+  switch (payment.kind) {
+    case 'refund':
+      if (!counted) return result('already');
+      await deps.db.update(payments).set({ status: 'voided' }).where(eq(payments.id, payment.id));
+      return result('refund_voided');
+    case 'recurring':
+    case 'recovery':
+      if (payment.status === 'held_for_review') return result('held_renewal');
+      if (!counted) return result('already');
+      return result(await voidRenewalCharge(deps, payment.id, input.at));
+    case 'initial': {
+      if (payment.status === 'held_for_review') return result('held');
+      if (!counted) return result('already');
+      const ended = await deps.db.transaction(async (tx) => {
+        await tx
+          .update(payments)
+          .set({ status: 'voided', voidedAt: input.at })
+          .where(eq(payments.id, payment.id));
+        const [moved] = await tx
+          .update(memberships)
+          .set({
+            status: 'terminated',
+            pastDueDate: null,
+            endedAt: input.at,
+            endKnownAt: input.at,
+            endReason: 'terminated',
+            cancelAtPeriodEnd: false,
+          })
+          .where(
+            and(
+              eq(memberships.id, payment.membershipId),
+              inArray(memberships.status, ['active', 'past_due', 'pending_review']),
+            ),
+          )
+          .returning({ id: memberships.id });
+        if (moved) {
+          await tx.insert(membershipChanges).values({
+            membershipId: payment.membershipId,
+            type: 'status',
+            toValue: { status: 'terminated', endReason: 'terminated' },
+            effectiveAt: input.at,
+            actor: 'system',
+            reason: 'first payment voided in Authorize.Net',
+          });
+        }
+        return Boolean(moved);
+      });
+      log.error('ALERT: a first payment was voided; the membership was ended', {
+        membershipId: payment.membershipId,
+        ended,
+      });
+      return result('membership_ended');
+    }
+    default:
+      return result('already');
+  }
 }
 
 /**
