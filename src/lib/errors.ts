@@ -21,6 +21,16 @@ export type ErrorCode =
   | 'PAYMENT_PROVIDER_ERROR'
   /** The membership can't do this now (e.g. change plan while a payment is past due). */
   | 'MEMBERSHIP_STATE'
+  /** Account actions need a confirmed email (D42): the member uses the emailed link first. */
+  | 'EMAIL_NOT_VERIFIED'
+  /** Account-page action without a live (active or past due) membership. */
+  | 'NO_ACTIVE_MEMBERSHIP'
+  /** Card update: no stored card profile to update (support has to look). */
+  | 'NO_STORED_CARD'
+  /** Card update: the card details (Accept.js nonce) were refused; enter them again. */
+  | 'CARD_DATA_INVALID'
+  /** Card update: no answer from Authorize.Net; trying again is harmless. */
+  | 'CARD_UPDATE_UNCONFIRMED'
   | 'INTERNAL';
 
 export interface ErrorBody {

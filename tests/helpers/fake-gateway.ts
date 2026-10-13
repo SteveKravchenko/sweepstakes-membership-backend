@@ -1,5 +1,8 @@
 import {
   classifyStatus,
+  type CardSummary,
+  type CardUpdateInput,
+  type CardUpdateOutcome,
   type ChargeInput,
   type ChargeOutcome,
   type FoundTransaction,
@@ -7,6 +10,7 @@ import {
   type PaymentGateway,
   type ProfileChargeInput,
   type ProfileIds,
+  type StoredPaymentProfile,
   type TransactionDetails,
   type WebhookInfo,
 } from '../../src/integrations/authorizenet/gateway';
@@ -40,6 +44,12 @@ export class FakeGateway implements PaymentGateway {
   readonly lookups: string[] = [];
   readonly profileLookups: string[] = [];
   readonly cancelledSubscriptions: string[] = [];
+  /** Card update (REQ-SUB-3): profile reads and updates. */
+  readonly paymentProfileReads: ProfileIds[] = [];
+  readonly cardUpdates: CardUpdateInput[] = [];
+  /** The card on the stored profile (masked); a successful update puts `nextCard` there. */
+  storedCard: CardSummary = { accountNumber: 'XXXX1111', accountType: 'Visa' };
+  nextCard: CardSummary = { accountNumber: 'XXXX0027', accountType: 'MasterCard' };
   #seq = 0;
   /** ARB subscriptions "on file" per customer profile (legacy, D46 handover). */
   #byProfile = new Map<string, string[]>();
@@ -65,6 +75,30 @@ export class FakeGateway implements PaymentGateway {
   /** Reconciliation's lists: default = the whole ledger. Throw to simulate a failed call. */
   onListTransactions: Respond<{ settledFrom: Date; now: Date }, ListedTransaction[]> = () =>
     this.listLedger();
+  /** getCustomerPaymentProfile; null = the profile is gone. Throw to simulate a failed call. */
+  onGetPaymentProfile: Respond<ProfileIds, StoredPaymentProfile | null> = () => ({
+    customerType: 'individual',
+    billTo: {
+      firstName: 'Test',
+      lastName: 'Member',
+      address: '1 Old Rd',
+      city: 'Austin',
+      state: 'TX',
+      zip: '78701',
+      country: 'US',
+      phoneNumber: '(512) 555-0100',
+    },
+    defaultPaymentProfile: true,
+    ...this.storedCard,
+  });
+  /** updateCustomerPaymentProfile. Throw GatewayUnknownOutcomeError to simulate a lost answer. */
+  onUpdatePaymentProfile: Respond<CardUpdateInput, CardUpdateOutcome> = () => {
+    this.storedCard = this.nextCard;
+    // Each update brings another card (XXXX0027, then XXXX0028, …).
+    const next = Number(this.nextCard.accountNumber?.slice(-4) ?? '27') + 1;
+    this.nextCard = { ...this.nextCard, accountNumber: `XXXX${String(next).padStart(4, '0')}` };
+    return { kind: 'updated' };
+  };
   /** Registered webhooks (REST API): one active by default. */
   webhooks: WebhookInfo[] = [{ url: ACTIVE_WEBHOOK_URL, status: 'active' }];
 
@@ -138,6 +172,16 @@ export class FakeGateway implements PaymentGateway {
   async chargeWithNewProfile(input: ChargeInput): Promise<ChargeOutcome> {
     this.charges.push(input);
     return this.onCharge(input);
+  }
+
+  async getPaymentProfile(profile: ProfileIds): Promise<StoredPaymentProfile | null> {
+    this.paymentProfileReads.push(profile);
+    return this.onGetPaymentProfile(profile);
+  }
+
+  async updatePaymentProfile(input: CardUpdateInput): Promise<CardUpdateOutcome> {
+    this.cardUpdates.push(input);
+    return this.onUpdatePaymentProfile(input);
   }
 
   async chargeProfile(input: ProfileChargeInput): Promise<ChargeOutcome> {

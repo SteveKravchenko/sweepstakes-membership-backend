@@ -166,8 +166,43 @@ export interface TransactionDetails extends CardSummary {
   amountCents: number | null;
 }
 
+/** A stored payment profile as Authorize.Net returns it: the card is masked (08 §8). */
+export interface StoredPaymentProfile extends CardSummary {
+  customerType: string | null;
+  /** The billTo fields received, in their API names: resent on update, or they are erased. */
+  billTo: Record<string, string>;
+  defaultPaymentProfile: boolean;
+}
+
+export interface CardUpdateInput {
+  profile: ProfileIds;
+  /** What getPaymentProfile returned just before (fields we don't hold are resent as received). */
+  previous: StoredPaymentProfile;
+  /** Name and address of record (D48). A missing phone keeps the received one. */
+  billTo: BillTo;
+  opaqueData: { dataDescriptor: string; dataValue: string };
+}
+
+export type CardUpdateOutcome =
+  | { kind: 'updated' }
+  /** The bank refused the new card in the $0 check (`liveMode`): the old card stays. */
+  | { kind: 'declined'; code: string }
+  /** The request was refused (bad or expired nonce, profile gone…): nothing changed. */
+  | { kind: 'error'; code: string };
+
 export interface PaymentGateway {
   chargeWithNewProfile(input: ChargeInput): Promise<ChargeOutcome>;
+  /**
+   * The stored payment profile; null if Authorize.Net no longer has it (E00040). Throws
+   * GatewayUnknownOutcomeError if the call fails.
+   */
+  getPaymentProfile(profile: ProfileIds): Promise<StoredPaymentProfile | null>;
+  /**
+   * Puts a new card on the stored payment profile (card update, REQ-SUB-3): the profile keeps
+   * its ids, so renewals charge the new card. Throws GatewayUnknownOutcomeError if the answer
+   * is lost; trying again is harmless (it only sets the card again).
+   */
+  updatePaymentProfile(input: CardUpdateInput): Promise<CardUpdateOutcome>;
   getTransactionDetails(transId: string): Promise<TransactionDetails | null>;
   createProfileFromTransaction(transId: string): Promise<ProfileIds | null>;
   /**
@@ -269,6 +304,63 @@ export function profileChargeRequest(input: ProfileChargeInput): Record<string, 
         ],
       },
     },
+  };
+}
+
+/** `customerAddressType` children in XSD order (08 §8). */
+const BILL_TO_FIELDS = [
+  'firstName',
+  'lastName',
+  'company',
+  'address',
+  'city',
+  'state',
+  'zip',
+  'country',
+  'phoneNumber',
+  'faxNumber',
+  'email',
+] as const;
+
+/**
+ * updateCustomerPaymentProfile (08 §8): omitted fields are ERASED, so everything received is
+ * resent; the name and address are ours (address of record, D48). `liveMode` has the bank
+ * check the new card with a $0 (or $0.01, voided) authorization before it is stored.
+ */
+export function paymentProfileUpdateRequest(input: CardUpdateInput): Record<string, unknown> {
+  const ours = input.billTo;
+  const received = input.previous.billTo;
+  const values: Record<string, string | undefined> = {
+    ...received,
+    firstName: ours.firstName.slice(0, 50),
+    lastName: ours.lastName.slice(0, 50),
+    address: ours.address.slice(0, 60),
+    city: ours.city.slice(0, 40),
+    state: ours.state,
+    zip: ours.zip,
+    country: 'US',
+    phoneNumber: ours.phoneNumber?.slice(0, 25) ?? received.phoneNumber,
+  };
+  const billTo: Record<string, string> = {};
+  for (const field of BILL_TO_FIELDS) {
+    const value = values[field];
+    if (value) billTo[field] = value;
+  }
+  return {
+    customerProfileId: input.profile.customerProfileId,
+    paymentProfile: {
+      ...(input.previous.customerType ? { customerType: input.previous.customerType } : {}),
+      billTo,
+      payment: {
+        opaqueData: {
+          dataDescriptor: input.opaqueData.dataDescriptor,
+          dataValue: input.opaqueData.dataValue,
+        },
+      },
+      ...(input.previous.defaultPaymentProfile ? { defaultPaymentProfile: true } : {}),
+      customerPaymentProfileId: input.profile.paymentProfileId,
+    },
+    validationMode: 'liveMode',
   };
 }
 
@@ -381,6 +473,43 @@ export class AuthorizeNetGateway implements PaymentGateway {
 
   async chargeWithNewProfile(input: ChargeInput): Promise<ChargeOutcome> {
     return mapChargeResponse(await this.#client.call('createTransaction', chargeRequest(input)));
+  }
+
+  async getPaymentProfile(profile: ProfileIds): Promise<StoredPaymentProfile | null> {
+    const res = await this.#client.call('getCustomerPaymentProfile', {
+      customerProfileId: profile.customerProfileId,
+      customerPaymentProfileId: profile.paymentProfileId,
+    });
+    if (res.resultCode !== 'Ok' && res.messages.some((m) => m.code === 'E00040')) return null;
+    const p = expectOk(res, 'getCustomerPaymentProfile').body.paymentProfile;
+    if (!isObject(p)) {
+      throw new GatewayUnknownOutcomeError('getCustomerPaymentProfile', 'no payment profile');
+    }
+    const billTo: Record<string, string> = {};
+    const received = isObject(p.billTo) ? p.billTo : {};
+    for (const field of BILL_TO_FIELDS) {
+      const value = nullable(received[field]);
+      if (value) billTo[field] = value;
+    }
+    const card = isObject(p.payment) && isObject(p.payment.creditCard) ? p.payment.creditCard : {};
+    return {
+      customerType: nullable(p.customerType),
+      billTo,
+      defaultPaymentProfile: p.defaultPaymentProfile === true || p.defaultPaymentProfile === 'true',
+      accountNumber: nullable(card.cardNumber),
+      accountType: nullable(card.cardType),
+    };
+  }
+
+  async updatePaymentProfile(input: CardUpdateInput): Promise<CardUpdateOutcome> {
+    const res = await this.#client.call(
+      'updateCustomerPaymentProfile',
+      paymentProfileUpdateRequest(input),
+    );
+    if (res.resultCode === 'Ok') return { kind: 'updated' };
+    const code = res.messages[0]?.code ?? 'unknown';
+    // E00027: the validation authorization was declined (08 §8, liveMode).
+    return code === 'E00027' ? { kind: 'declined', code } : { kind: 'error', code };
   }
 
   async getTransactionDetails(transId: string): Promise<TransactionDetails | null> {

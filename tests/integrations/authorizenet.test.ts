@@ -716,3 +716,136 @@ describe('reconciliation reads (M2.5)', () => {
     await expect(rest(500).listWebhooks()).rejects.toBeInstanceOf(GatewayUnknownOutcomeError);
   });
 });
+
+interface UpdateBody {
+  paymentProfile: { billTo: Record<string, string> };
+  validationMode: string;
+}
+
+describe('card update calls (REQ-SUB-3, 08 §8)', () => {
+  const ids = { customerProfileId: '500100', paymentProfileId: '500200' };
+  const stored = {
+    paymentProfile: {
+      customerType: 'individual',
+      billTo: {
+        firstName: 'Test',
+        lastName: 'Member',
+        company: 'Synthetic Co',
+        address: '1 Old Rd',
+        city: 'Austin',
+        state: 'TX',
+        zip: '78701',
+        country: 'US',
+        phoneNumber: '(512) 555-0100',
+      },
+      customerProfileId: '500100',
+      customerPaymentProfileId: '500200',
+      defaultPaymentProfile: true,
+      payment: { creditCard: { cardNumber: 'XXXX1111', expirationDate: 'XXXX', cardType: 'Visa' } },
+    },
+  };
+
+  it('reads the stored profile (masked card, billTo); E00040 = gone; any other failure throws', async () => {
+    const sent: string[] = [];
+    const gateway = new AuthorizeNetGateway(
+      client(fakeFetch(() => jsonResponse({ messages: ok, ...stored }), sent)),
+    );
+    expect(await gateway.getPaymentProfile(ids)).toEqual({
+      customerType: 'individual',
+      billTo: stored.paymentProfile.billTo,
+      defaultPaymentProfile: true,
+      accountNumber: 'XXXX1111',
+      accountType: 'Visa',
+    });
+    const read = JSON.parse(sent[0]!) as { getCustomerPaymentProfileRequest: object };
+    expect(Object.keys(read.getCustomerPaymentProfileRequest)).toEqual([
+      'merchantAuthentication',
+      'customerProfileId',
+      'customerPaymentProfileId',
+    ]);
+
+    const gone = new AuthorizeNetGateway(
+      client(
+        fakeFetch(() =>
+          jsonResponse({ messages: failed('E00040', 'The record cannot be found.') }),
+        ),
+      ),
+    );
+    expect(await gone.getPaymentProfile(ids)).toBeNull();
+    const broken = new AuthorizeNetGateway(
+      client(fakeFetch(() => jsonResponse({ messages: failed('E00001', 'An error occurred.') }))),
+    );
+    await expect(broken.getPaymentProfile(ids)).rejects.toBeInstanceOf(GatewayUnknownOutcomeError);
+  });
+
+  it('update: everything resent in XSD order, liveMode; Ok / E00027 / other codes mapped', async () => {
+    const sent: string[] = [];
+    const answers = [
+      { messages: ok },
+      { messages: failed('E00027', 'The transaction was unsuccessful.') },
+      { messages: failed('E00114', 'Invalid OTS Token.') },
+    ];
+    const gateway = new AuthorizeNetGateway(
+      client(fakeFetch(() => jsonResponse(answers.shift()), sent)),
+    );
+    const previous = (await new AuthorizeNetGateway(
+      client(fakeFetch(() => jsonResponse({ messages: ok, ...stored }))),
+    ).getPaymentProfile(ids))!;
+    const input = {
+      profile: ids,
+      previous,
+      billTo: {
+        firstName: 'Test',
+        lastName: 'Member',
+        address: '1 Test St',
+        city: 'Austin',
+        state: 'TX',
+        zip: '78701',
+      },
+      opaqueData: { dataDescriptor: 'COMMON.ACCEPT.INAPP.PAYMENT', dataValue: 'nonce-value' },
+    };
+    expect(await gateway.updatePaymentProfile(input)).toEqual({ kind: 'updated' });
+    expect(await gateway.updatePaymentProfile(input)).toEqual({ kind: 'declined', code: 'E00027' });
+    expect(await gateway.updatePaymentProfile(input)).toEqual({ kind: 'error', code: 'E00114' });
+
+    const body = (JSON.parse(sent[0]!) as { updateCustomerPaymentProfileRequest: UpdateBody })
+      .updateCustomerPaymentProfileRequest;
+    expect(Object.keys(body)).toEqual([
+      'merchantAuthentication',
+      'customerProfileId',
+      'paymentProfile',
+      'validationMode',
+    ]);
+    expect(Object.keys(body.paymentProfile)).toEqual([
+      'customerType',
+      'billTo',
+      'payment',
+      'defaultPaymentProfile',
+      'customerPaymentProfileId',
+    ]);
+    // Received fields we don't hold (company, phone) are resent; the address is ours.
+    expect(body.paymentProfile.billTo).toEqual({
+      firstName: 'Test',
+      lastName: 'Member',
+      company: 'Synthetic Co',
+      address: '1 Test St',
+      city: 'Austin',
+      state: 'TX',
+      zip: '78701',
+      country: 'US',
+      phoneNumber: '(512) 555-0100',
+    });
+    expect(Object.keys(body.paymentProfile.billTo)).toEqual([
+      'firstName',
+      'lastName',
+      'company',
+      'address',
+      'city',
+      'state',
+      'zip',
+      'country',
+      'phoneNumber',
+    ]);
+    expect(body.validationMode).toBe('liveMode');
+  });
+});
