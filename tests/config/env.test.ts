@@ -220,3 +220,12 @@ describe('webhook signature key (M2.3)', () => {
     expect(message).not.toContain('not-a-signature-key');
   });
 });
+
+describe('email tool (M2.6, E1)', () => {
+  it('only the no-op adapter until the tool is built: a named tool fails at start', () => {
+    expect(loadConfig(valid()).EMAILTOOL_PROVIDER).toBe('noop');
+    expect(() => loadConfig({ ...valid(), EMAILTOOL_PROVIDER: 'mailchimp' })).toThrow(
+      /EMAILTOOL_PROVIDER/,
+    );
+  });
+});

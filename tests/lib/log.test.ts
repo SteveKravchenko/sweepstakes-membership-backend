@@ -11,6 +11,8 @@ const capture = () => {
 describe('PII-masking logger (REQ-SEC-5)', () => {
   it('masks emails and formatted phone numbers in text', () => {
     expect(maskEmail('jane.doe@example.com')).toBe('j***@example.com');
+    // An apostrophe is valid before the @ (M2.6 review): the whole local part is hidden.
+    expect(maskEmail("o'brien.kay@example.com")).toBe('o***@example.com');
     expect(maskText('call +15125550100 or (512) 555-0100 or 512-555-0100')).toBe(
       'call [PHONE] or [PHONE] or [PHONE]',
     );

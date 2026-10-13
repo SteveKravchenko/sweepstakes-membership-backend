@@ -16,6 +16,7 @@ import { cronRoutes } from './routes/cron.js';
 import { devRoutes, testPagesMode } from './routes/dev.js';
 import { meRoutes } from './routes/me.js';
 import { publicRoutes } from './routes/public.js';
+import { waitlistRoutes } from './routes/waitlist.js';
 import { webhookRoutes } from './routes/webhooks.js';
 
 /** Everything the routes depend on, injected so tests can use PGlite and a fake clock. */
@@ -52,6 +53,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route('/v1', checkoutRoutes(deps));
   app.route('/v1', cronRoutes(deps));
   app.route('/v1', webhookRoutes(deps));
+  app.route('/v1', waitlistRoutes(deps));
   const testPages = testPagesMode(deps.config);
   if (testPages) app.route('/', devRoutes(deps, testPages));
 

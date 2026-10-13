@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { X509Certificate } from 'node:crypto';
 import { z } from 'zod';
+import { EMAIL_TOOL_PROVIDERS } from '../integrations/emailtool/index.js';
 import { parseFieldKeys } from '../lib/crypto.js';
 
 /**
@@ -145,6 +146,8 @@ const envSchema = z
     STAGING_ACCESS_PASSWORD: z.string().min(32).optional(),
     /** Set by Vercel on every deployment ("1"): there, APP_ENV must be staging or production. */
     VERCEL: z.string().optional(),
+    /** The marketing email tool (E1). Only `noop` is built until the tool is chosen. */
+    EMAILTOOL_PROVIDER: z.enum(EMAIL_TOOL_PROVIDERS).default('noop'),
     POSTMARK_SERVER_TOKEN: z.string().min(1).optional(),
     POSTMARK_FROM: z.string().min(1).optional(),
   })
@@ -214,6 +217,14 @@ const envSchema = z
         path: ['DATABASE_CA_CERT'],
         message:
           'is required in staging and production (the database root certificate, for verified TLS)',
+      });
+    }
+    if (env.EMAILTOOL_PROVIDER !== 'noop') {
+      // Only the no-op adapter exists until the tool is chosen (E1): fail at start, not per request.
+      ctx.addIssue({
+        code: 'custom',
+        path: ['EMAILTOOL_PROVIDER'],
+        message: 'only "noop" is available until the email tool is built (E1)',
       });
     }
     if (env.STAGING_ACCESS_PASSWORD && env.APP_ENV === 'production') {
