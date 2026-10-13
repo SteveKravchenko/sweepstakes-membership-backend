@@ -1,2 +1,8 @@
 allowBuilds:
   esbuild: false
+
+# Vercel type-checks src/ without following pnpm's symlinks, so @types/node's own dependency
+# undici-types (the Response/Request/fetch types) must sit in node_modules/ at the top level.
+# Without this, the deploy log shows "Property 'status' does not exist on type 'Response'".
+publicHoistPattern:
+  - undici-types
