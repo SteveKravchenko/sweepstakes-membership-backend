@@ -295,8 +295,10 @@ export type VoidOutcome =
  */
 export async function recordVoid(
   deps: Deps,
-  input: { transId: string; at: Date },
+  /** `error`: the charge failed to settle (reconciliation, T38); same consequences as a void. */
+  input: { transId: string; at: Date; as?: 'voided' | 'error' },
 ): Promise<{ outcome: VoidOutcome; memberId: string | null; paymentId: string | null }> {
+  const as = input.as ?? 'voided';
   const [p] = await deps.db
     .select({ payment: payments, memberId: memberships.memberId })
     .from(payments)
@@ -306,25 +308,25 @@ export async function recordVoid(
   const { payment, memberId } = p;
   const result = (outcome: VoidOutcome) => ({ outcome, memberId, paymentId: payment.id });
 
-  if (payment.status === 'voided') return result('already');
+  if (payment.status === 'voided' || payment.status === 'error') return result('already');
   const counted = payment.status === 'captured' || payment.status === 'settled';
   switch (payment.kind) {
     case 'refund':
       if (!counted) return result('already');
-      await deps.db.update(payments).set({ status: 'voided' }).where(eq(payments.id, payment.id));
+      await deps.db.update(payments).set({ status: as }).where(eq(payments.id, payment.id));
       return result('refund_voided');
     case 'recurring':
     case 'recovery':
       if (payment.status === 'held_for_review') return result('held_renewal');
       if (!counted) return result('already');
-      return result(await voidRenewalCharge(deps, payment.id, input.at));
+      return result(await voidRenewalCharge(deps, payment.id, input.at, as));
     case 'initial': {
       if (payment.status === 'held_for_review') return result('held');
       if (!counted) return result('already');
       const ended = await deps.db.transaction(async (tx) => {
         await tx
           .update(payments)
-          .set({ status: 'voided', voidedAt: input.at })
+          .set({ status: as, voidedAt: input.at })
           .where(eq(payments.id, payment.id));
         const [moved] = await tx
           .update(memberships)
@@ -350,7 +352,10 @@ export async function recordVoid(
             toValue: { status: 'terminated', endReason: 'terminated' },
             effectiveAt: input.at,
             actor: 'system',
-            reason: 'first payment voided in Authorize.Net',
+            reason:
+              as === 'voided'
+                ? 'first payment voided in Authorize.Net'
+                : 'first payment failed to settle in Authorize.Net',
           });
         }
         return Boolean(moved);

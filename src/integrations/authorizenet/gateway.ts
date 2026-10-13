@@ -136,6 +136,24 @@ export interface FoundTransaction {
   outcome: TransactionOutcome;
 }
 
+/** One transaction from Authorize.Net's lists (reconciliation, M2.5). */
+export interface ListedTransaction {
+  transId: string;
+  status: string;
+  outcome: TransactionOutcome;
+  invoiceNumber: string | null;
+  submittedAt: Date | null;
+  /** Settled amount (unsettled: the amount so far), null if unreadable. */
+  amountCents: number | null;
+  /** Set for transactions an ARB subscription made (legacy, D46). */
+  subscriptionId: string | null;
+}
+
+export interface WebhookInfo {
+  url: string;
+  status: string;
+}
+
 export interface TransactionDetails extends CardSummary {
   transId: string;
   status: string;
@@ -176,6 +194,14 @@ export interface PaymentGateway {
     since: Date,
     now: Date,
   ): Promise<FoundTransaction[]>;
+  /**
+   * Every unsettled transaction, and every transaction in batches settled from `settledFrom`
+   * to `now` (≤ 25 days). Throws GatewayUnknownOutcomeError if ANY call fails: a partial list
+   * must never look like "missing".
+   */
+  listTransactions(settledFrom: Date, now: Date): Promise<ListedTransaction[]>;
+  /** The webhooks registered for this account (REST API). Throws if the call fails. */
+  listWebhooks(): Promise<WebhookInfo[]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -423,9 +449,24 @@ export class AuthorizeNetGateway implements PaymentGateway {
       // The settled-batch search can't reach that far back (31-day API limit).
       throw new GatewayUnknownOutcomeError('findTransactionsByInvoice', 'too old to search');
     }
-    const found: FoundTransaction[] = [];
+    // Settled batches from a day before `since`.
+    const all = await this.listTransactions(new Date(since.getTime() - DAY_MS), now);
+    return all
+      .filter((t) => t.invoiceNumber === invoiceNumber)
+      .map(({ transId, status, outcome }) => ({ transId, status, outcome }));
+  }
 
+  async listTransactions(settledFrom: Date, now: Date): Promise<ListedTransaction[]> {
+    if (now.getTime() - settledFrom.getTime() > MAX_LOOKUP_AGE_MS + DAY_MS) {
+      throw new GatewayUnknownOutcomeError('listTransactions', 'too old to search');
+    }
+    const found: ListedTransaction[] = [];
+
+    // Unsettled first, then batches up to AFTER that read (plus a margin): a batch that settles
+    // in between is then in the batch list, never missing from both (review of D52).
     for (let page = 1; ; page += 1) {
+      if (page > MAX_PAGES)
+        throw new GatewayUnknownOutcomeError('listTransactions', 'too many pages');
       const unsettled = expectOk(
         await this.#client.call('getUnsettledTransactionList', {
           status: 'any',
@@ -435,21 +476,23 @@ export class AuthorizeNetGateway implements PaymentGateway {
         'getUnsettledTransactionList',
       );
       const transactions = listOf(unsettled.body.transactions, 'transaction');
-      found.push(...matchInvoice(transactions, invoiceNumber));
+      found.push(...transactions.filter(isObject).map(listed));
       if (transactions.length < PAGE_SIZE) break;
     }
 
-    // Settled batches from a day before `since`.
     const batches = expectOk(
       await this.#client.call('getSettledBatchList', {
         includeStatistics: 'false',
-        firstSettlementDate: utcStamp(new Date(since.getTime() - DAY_MS)),
-        lastSettlementDate: utcStamp(now),
+        firstSettlementDate: utcStamp(settledFrom),
+        lastSettlementDate: utcStamp(new Date(Math.max(now.getTime(), Date.now()) + HOUR_MS)),
       }),
       'getSettledBatchList',
     );
     for (const batch of listOf(batches.body.batchList, 'batch').filter(isObject)) {
       for (let page = 1; ; page += 1) {
+        if (page > MAX_PAGES) {
+          throw new GatewayUnknownOutcomeError('listTransactions', 'too many pages');
+        }
         const list = expectOk(
           await this.#client.call('getTransactionList', {
             batchId: str(batch.batchId),
@@ -459,16 +502,27 @@ export class AuthorizeNetGateway implements PaymentGateway {
           'getTransactionList',
         );
         const transactions = listOf(list.body.transactions, 'transaction');
-        found.push(...matchInvoice(transactions, invoiceNumber));
+        found.push(...transactions.filter(isObject).map(listed));
         if (transactions.length < PAGE_SIZE) break;
       }
     }
     return found;
   }
+
+  async listWebhooks(): Promise<WebhookInfo[]> {
+    const body = await this.#client.restGet('webhooks');
+    return (Array.isArray(body) ? body : []).filter(isObject).map((w) => ({
+      url: str(w.url),
+      status: str(w.status),
+    }));
+  }
 }
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
 const PAGE_SIZE = 1000;
+/** A list longer than this is refused rather than read partly (it would look like "missing"). */
+const MAX_PAGES = 100;
 /** Settled batches can be searched 31 days back; keep a margin for the one-day lead. */
 export const MAX_LOOKUP_AGE_MS = 25 * DAY_MS;
 
@@ -477,12 +531,17 @@ function utcStamp(date: Date): string {
   return `${date.toISOString().slice(0, 19)}Z`;
 }
 
-function matchInvoice(transactions: unknown, invoiceNumber: string): FoundTransaction[] {
-  return listOf(transactions, 'transaction')
-    .filter(isObject)
-    .filter((t) => str(t.invoiceNumber) === invoiceNumber)
-    .map((t) => {
-      const status = str(t.transactionStatus);
-      return { transId: str(t.transId), status, outcome: classifyStatus(status) };
-    });
+function listed(t: Record<string, unknown>): ListedTransaction {
+  const status = str(t.transactionStatus);
+  const submitted = nullable(t.submitTimeUTC);
+  const subscription = isObject(t.subscription) ? nullable(t.subscription.id) : null;
+  return {
+    transId: str(t.transId),
+    status,
+    outcome: classifyStatus(status),
+    invoiceNumber: nullable(t.invoiceNumber),
+    submittedAt: submitted ? new Date(/[zZ]$/.test(submitted) ? submitted : `${submitted}Z`) : null,
+    amountCents: amountOf(t.settleAmount),
+    subscriptionId: subscription,
+  };
 }

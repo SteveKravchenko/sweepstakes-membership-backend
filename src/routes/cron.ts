@@ -8,10 +8,12 @@
  *   changes that come with time alone (M2.2). They charge nothing.
  * - billing-events: retries stored Authorize.Net webhooks that couldn't apply yet (M2.3). Never
  *   charges: it only reads transactions back.
+ * - reconcile: the nightly comparison with Authorize.Net's lists (M2.5). Never charges.
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import type { AppDeps } from '../create-app.js';
+import { reconcile } from '../domain/billing/reconcile.js';
 import { loadBillingPolicy, runBilling } from '../domain/billing/renewals.js';
 import { processDueBillingEvents, sweepHeldCheckouts } from '../domain/billing/webhooks.js';
 import { processEntryJobs, rearmAllEntries } from '../domain/entries/ledger.js';
@@ -73,6 +75,35 @@ export function cronRoutes(deps: AppDeps): Hono {
     const held = await sweepHeldCheckouts(eventDepsFrom(deps));
     const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 10_000 });
     return c.json({ ok: true, events, held, entries });
+  });
+
+  // Nightly reconciliation with Authorize.Net (D28): fixes safe gaps, reports the rest.
+  app.get('/cron/reconcile', async (c) => {
+    guard(c, deps.config.CRON_SECRET);
+    const report = await reconcile(eventDepsFrom(deps));
+    const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 15_000 });
+    // The findings stay in the stored report (reconciliation_runs); the answer has the counts.
+    // A run that could not read Authorize.Net answers 502, so the cron shows as failed.
+    const { runId, settledFrom, seen, compared, settled, fixed, alerts, error, stuckCheckouts } =
+      report;
+    return c.json(
+      {
+        ok: error === null,
+        report: {
+          runId,
+          settledFrom,
+          seen,
+          compared,
+          settled,
+          fixed,
+          alerts,
+          error,
+          stuckCheckouts,
+        },
+        entries,
+      },
+      error === null ? 200 : 502,
+    );
   });
 
   // Nightly: annual months on the 1st, the end and the close change results with time alone.

@@ -1063,3 +1063,28 @@ export const stagingMailbox = app
     ],
   )
   .enableRLS();
+
+/**
+ * One nightly reconciliation with Authorize.Net (M2.5, D28): what was compared, what was fixed
+ * and what needs a person. Read by the admin page (M4). Holds ids and statuses, no card data.
+ */
+export const reconciliationRuns = app
+  .table(
+    'reconciliation_runs',
+    {
+      id: id(),
+      startedAt: tstz('started_at').notNull(),
+      finishedAt: tstz('finished_at'),
+      /** Settled batches from this time were compared (plus every unsettled transaction). */
+      settledFrom: tstz('settled_from').notNull(),
+      /** Counts: transactions seen, fixed, alerts. */
+      summary: jsonb('summary').notNull().default({}),
+      /** [{ kind, severity: 'fixed' | 'alert', transId?, paymentId?, detail? }] */
+      findings: jsonb('findings').notNull().default([]),
+      /** Set when the run could not read Authorize.Net (nothing was compared). */
+      error: text('error'),
+      createdAt: createdAt(),
+    },
+    (t) => [index('reconciliation_runs_started').on(t.startedAt)],
+  )
+  .enableRLS();

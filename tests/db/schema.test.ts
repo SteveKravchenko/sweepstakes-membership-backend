@@ -62,6 +62,7 @@ describe('migrations (M1.2)', () => {
       'outbox',
       'payments',
       'rate_limits',
+      'reconciliation_runs',
       'renewal_attempts',
       'rule_settings',
       'sessions',

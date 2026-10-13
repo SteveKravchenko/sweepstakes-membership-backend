@@ -17,6 +17,12 @@ export const ANET_ENDPOINTS = {
 
 export type AnetEnvironment = keyof typeof ANET_ENDPOINTS;
 
+/** The REST API (webhook management, 08 §10): HTTP Basic auth with the same credentials. */
+export const ANET_REST_ENDPOINTS = {
+  sandbox: 'https://apitest.authorize.net/rest/v1/',
+  production: 'https://api.authorize.net/rest/v1/',
+} as const satisfies Record<AnetEnvironment, string>;
+
 export interface AnetClientOptions {
   environment: AnetEnvironment;
   apiLoginId: string;
@@ -50,12 +56,14 @@ export interface AnetResponse {
 
 export class AuthorizeNetClient {
   readonly #endpoint: string;
+  readonly #restEndpoint: string;
   readonly #auth: { name: string; transactionKey: string };
   readonly #timeoutMs: number;
   readonly #fetch: typeof fetch;
 
   constructor(options: AnetClientOptions) {
     this.#endpoint = ANET_ENDPOINTS[options.environment];
+    this.#restEndpoint = ANET_REST_ENDPOINTS[options.environment];
     this.#auth = { name: options.apiLoginId, transactionKey: options.transactionKey };
     this.#timeoutMs = options.timeoutMs ?? 25_000;
     this.#fetch = options.fetch ?? fetch;
@@ -93,6 +101,32 @@ export class AuthorizeNetClient {
       throw new GatewayUnknownOutcomeError(method, 'unreadable response');
     }
     return parseEnvelope(method, parsed);
+  }
+
+  /** A read-only REST GET (e.g. `webhooks`). Throws GatewayUnknownOutcomeError on any problem. */
+  async restGet(path: string): Promise<unknown> {
+    const credentials = Buffer.from(`${this.#auth.name}:${this.#auth.transactionKey}`).toString(
+      'base64',
+    );
+    let response: Response;
+    try {
+      response = await this.#fetch(`${this.#restEndpoint}${path}`, {
+        method: 'GET',
+        headers: { Authorization: `Basic ${credentials}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(this.#timeoutMs),
+      });
+    } catch (error) {
+      const reason = (error as Error).name === 'TimeoutError' ? 'timeout' : 'network error';
+      throw new GatewayUnknownOutcomeError(`rest:${path}`, reason);
+    }
+    if (response.status !== 200) {
+      throw new GatewayUnknownOutcomeError(`rest:${path}`, `HTTP ${response.status}`);
+    }
+    try {
+      return JSON.parse(stripBom(await response.text())) as unknown;
+    } catch {
+      throw new GatewayUnknownOutcomeError(`rest:${path}`, 'unreadable response');
+    }
   }
 }
 

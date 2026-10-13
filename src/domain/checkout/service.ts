@@ -15,7 +15,7 @@
  * Hardened after the independent review of 2026-10-08 (findings referenced as "Rn").
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { and, eq, inArray, isNull, lt, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, lt, notInArray, or, sql } from 'drizzle-orm';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { AppConfig } from '../../config/env.js';
 import type { Db } from '../../db/client.js';
@@ -1101,4 +1101,195 @@ export async function settleHeldCheckout(
   }
   log.info('Held checkout approved', { membershipId: membership.id });
   return { memberId, outcome: 'approved' };
+}
+
+// ---------------------------------------------------------------------------
+// Reconciliation (M2.5, D35): finish what requests left half-way. Never charges.
+// ---------------------------------------------------------------------------
+
+/** A `charging` attempt that never called Authorize.Net is ended only after this long. */
+const UNCALLED_GRACE_MS = 60 * 60_000;
+
+/**
+ * Attempts no request is working on and that aren't finished: an answer lost (`charging`, once
+ * the lookup delay has passed), charged or held but not recorded. Each is moved on exactly like
+ * a retry of the same request without a card (`advance` with no nonce): lookups and records
+ * only. Returns the members whose membership became active (send the set-password link).
+ */
+export async function resolveStuckCheckouts(
+  deps: CheckoutDeps,
+  options: { limit?: number } = {},
+): Promise<{
+  checked: number;
+  finished: number;
+  failed: number;
+  tooOld: string[];
+  activated: string[];
+}> {
+  const now = deps.clock.now();
+  const stuck = await deps.db
+    .select()
+    .from(checkoutAttempts)
+    .where(
+      and(
+        notInArray(checkoutAttempts.state, TERMINAL_STATES),
+        or(isNull(checkoutAttempts.lockedUntil), lt(checkoutAttempts.lockedUntil, now)),
+      ),
+    )
+    .orderBy(asc(checkoutAttempts.createdAt))
+    .limit(options.limit ?? 10);
+  const summary = {
+    checked: 0,
+    finished: 0,
+    failed: 0,
+    tooOld: [] as string[],
+    activated: [] as string[],
+  };
+  for (const attempt of stuck) {
+    // Past what the invoice search can reach: only a person can settle it (never "not charged").
+    const started = attempt.chargeAttemptedAt;
+    if (
+      attempt.state === 'charging' &&
+      started &&
+      now.getTime() - started.getTime() > MAX_LOOKUP_AGE_MS
+    ) {
+      summary.tooOld.push(attempt.id);
+      continue;
+    }
+    if (attempt.state === 'charging') {
+      const waitMore = attempt.chargeAttemptedAt
+        ? tooEarlyToLookUp(deps, attempt)
+        : now.getTime() - attempt.createdAt.getTime() < UNCALLED_GRACE_MS;
+      if (waitMore) continue;
+    }
+    summary.checked++;
+    try {
+      const claimed = await claimLease(deps, attempt.id);
+      if (!claimed) continue;
+      const current = await advance(deps, claimed, null);
+      if (TERMINAL_STATES.includes(current.state)) summary.finished++;
+      const status = (current.result as CheckoutResponse | null)?.status;
+      if (current.state === 'completed' && status === 'active' && current.memberId) {
+        summary.activated.push(current.memberId);
+      }
+    } catch (error) {
+      if (error instanceof LeaseLostError) continue;
+      // PAYMENT_UNCONFIRMED and the like: still unknown, tried again on the next run.
+      if (error instanceof ApiError) continue;
+      summary.failed++;
+      log.error('ALERT: unfinished checkout could not be moved on', {
+        attemptId: attempt.id,
+        state: attempt.state,
+        error,
+      });
+    }
+  }
+  return summary;
+}
+
+/** Marks an attempt whose late charge must never be recorded: a person refunds it (ALERT). */
+export const DOUBLE_CHARGE = 'DOUBLE_CHARGE';
+
+/**
+ * An attempt ended `failed` or `declined` after a lookup found no charge, with its payload kept
+ * for exactly this (D35, R10), but Authorize.Net's lists now show a charge with its invoice: the
+ * attempt is reopened and the charge recorded. Checked first under this email's checkout lock:
+ * if the member has a live membership or another open checkout (they bought again), both may
+ * have charged. Then nothing is reopened: the attempt is marked DOUBLE_CHARGE with that
+ * transaction, so no later step can turn it into a membership, and `conflict` is returned.
+ */
+export async function reviveCheckoutAttempt(
+  deps: CheckoutDeps,
+  invoiceNumber: string,
+  transId: string,
+): Promise<WebhookCheckoutResult | { conflict: true } | null> {
+  const [attempt] = await deps.db
+    .select()
+    .from(checkoutAttempts)
+    .where(eq(checkoutAttempts.invoiceNumber, invoiceNumber));
+  if (
+    !attempt ||
+    (attempt.state !== 'failed' && attempt.state !== 'declined') ||
+    !attempt.payloadEnc ||
+    !attempt.chargeAttemptedAt
+  ) {
+    return null;
+  }
+  if (attempt.errorCode === DOUBLE_CHARGE) return { conflict: true };
+
+  const markDoubleCharge = (db: Db | Tx) =>
+    db
+      .update(checkoutAttempts)
+      .set({
+        state: 'failed',
+        errorCode: DOUBLE_CHARGE,
+        anetTransactionId: transId,
+        lockedUntil: null,
+      })
+      .where(eq(checkoutAttempts.id, attempt.id));
+
+  const reopened = await deps.db.transaction(async (tx) => {
+    const email = attempt.emailNormalized;
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`checkout:${email}`}))`);
+    const [live] = await tx
+      .select({ id: memberships.id })
+      .from(memberships)
+      .innerJoin(members, eq(members.id, memberships.memberId))
+      .where(
+        and(
+          eq(members.emailNormalized, email),
+          inArray(memberships.status, LIVE_MEMBERSHIP_STATUSES),
+        ),
+      )
+      .limit(1);
+    const [open] = await tx
+      .select({ id: checkoutAttempts.id })
+      .from(checkoutAttempts)
+      .where(
+        and(
+          eq(checkoutAttempts.emailNormalized, email),
+          notInArray(checkoutAttempts.state, TERMINAL_STATES),
+        ),
+      )
+      .limit(1);
+    if (live || open) {
+      await markDoubleCharge(tx);
+      return false;
+    }
+    const [row] = await tx
+      .update(checkoutAttempts)
+      .set({ state: 'charging', lockedUntil: null })
+      .where(
+        and(
+          eq(checkoutAttempts.id, attempt.id),
+          inArray(checkoutAttempts.state, ['failed', 'declined']),
+        ),
+      )
+      .returning({ id: checkoutAttempts.id });
+    return Boolean(row);
+  });
+  if (!reopened) {
+    log.error('ALERT: checkout ended as not charged did charge, but the member bought again', {
+      attemptId: attempt.id,
+      transId,
+    });
+    return { conflict: true };
+  }
+  log.warn('Checkout ended as not charged was charged after all; recording it', {
+    attemptId: attempt.id,
+  });
+  try {
+    return await resolveCheckoutWithTransaction(deps, invoiceNumber, transId);
+  } catch (error) {
+    const e = error as { code?: string; cause?: { code?: string } };
+    if ((e.code ?? e.cause?.code) !== '23505') throw error;
+    // Another membership went live meanwhile: never leave this one half-way (it could still
+    // become a membership later and be billed).
+    await markDoubleCharge(deps.db);
+    log.error('ALERT: checkout ended as not charged did charge, but the member bought again', {
+      attemptId: attempt.id,
+      transId,
+    });
+    return { conflict: true };
+  }
 }

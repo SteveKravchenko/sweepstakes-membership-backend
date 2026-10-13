@@ -617,3 +617,102 @@ describe('status classification (R2)', () => {
     expect(classifyStatus(status)).toBe(outcome);
   });
 });
+
+describe('reconciliation reads (M2.5)', () => {
+  it('lists unsettled and settled transactions with invoice, time, amount and ARB subscription', async () => {
+    const gateway = new AuthorizeNetGateway(
+      client(
+        fakeFetch((body) => {
+          if ('getUnsettledTransactionListRequest' in body) {
+            return jsonResponse({
+              messages: ok,
+              transactions: [
+                {
+                  transId: '11',
+                  invoiceNumber: 'VFG1',
+                  transactionStatus: 'capturedPendingSettlement',
+                  submitTimeUTC: '2027-04-10T15:00:00Z',
+                  settleAmount: 25,
+                },
+              ],
+            });
+          }
+          if ('getSettledBatchListRequest' in body) {
+            return jsonResponse({ messages: ok, batchList: [{ batchId: 'B1' }] });
+          }
+          return jsonResponse({
+            messages: ok,
+            transactions: [
+              {
+                transId: '12',
+                transactionStatus: 'settledSuccessfully',
+                submitTimeUTC: '2027-04-09T15:00:00',
+                settleAmount: '10.00',
+                subscription: { id: 'SUB-1', payNum: 2 },
+              },
+            ],
+          });
+        }),
+      ),
+    );
+    const listed = await gateway.listTransactions(
+      new Date('2027-04-07T00:00:00Z'),
+      new Date('2027-04-10T16:00:00Z'),
+    );
+    expect(listed).toEqual([
+      {
+        transId: '11',
+        status: 'capturedPendingSettlement',
+        outcome: 'charged',
+        invoiceNumber: 'VFG1',
+        submittedAt: new Date('2027-04-10T15:00:00Z'),
+        amountCents: 2500,
+        subscriptionId: null,
+      },
+      {
+        transId: '12',
+        status: 'settledSuccessfully',
+        outcome: 'charged',
+        invoiceNumber: null,
+        submittedAt: new Date('2027-04-09T15:00:00Z'),
+        amountCents: 1000,
+        subscriptionId: 'SUB-1',
+      },
+    ]);
+  });
+
+  it('reads the webhooks with a GET and Basic auth; a failed read throws', async () => {
+    const calls: { url: string; method?: string; auth?: string | null }[] = [];
+    const rest = (status: number) =>
+      new AuthorizeNetGateway(
+        client((url, init) => {
+          calls.push({
+            url: url instanceof Request ? url.url : url.toString(),
+            method: init?.method,
+            auth: new Headers(init?.headers).get('Authorization'),
+          });
+          return Promise.resolve(
+            jsonResponse(
+              [
+                {
+                  webhookId: 'W1',
+                  url: 'https://staging.example.test/v1/webhooks/authorize-net',
+                  status: 'inactive',
+                },
+              ],
+              { status },
+            ),
+          );
+        }),
+      );
+    expect(await rest(200).listWebhooks()).toEqual([
+      { url: 'https://staging.example.test/v1/webhooks/authorize-net', status: 'inactive' },
+    ]);
+    expect(calls[0]).toEqual({
+      url: 'https://apitest.authorize.net/rest/v1/webhooks',
+      method: 'GET',
+      auth: `Basic ${Buffer.from('fake-login:fake-transaction-key').toString('base64')}`,
+    });
+    await expect(rest(500).listWebhooks()).rejects.toBeInstanceOf(GatewayUnknownOutcomeError);
+  });
+});

@@ -1167,13 +1167,15 @@ export async function voidRenewalCharge(
   deps: { db: Db; clock: Clock },
   paymentId: string,
   learnedAt: Date,
+  /** `voided` (void webhook) or `error` (failed to settle, found by reconciliation, T38). */
+  as: 'voided' | 'error' = 'voided',
 ): Promise<VoidResult> {
   return deps.db.transaction(async (tx) => {
     const [p] = await tx.select().from(payments).where(eq(payments.id, paymentId)).for('update');
     if (!p || (p.kind !== 'recurring' && p.kind !== 'recovery')) {
       throw new Error('voidRenewalCharge: not a renewal charge');
     }
-    if (p.status === 'voided') return 'already';
+    if (p.status === 'voided' || p.status === 'error') return 'already';
     const [m] = await tx
       .select()
       .from(memberships)
@@ -1181,10 +1183,7 @@ export async function voidRenewalCharge(
       .for('update');
 
     // The money didn't move: never counts again, whatever happens to the membership.
-    await tx
-      .update(payments)
-      .set({ status: 'voided', voidedAt: learnedAt })
-      .where(eq(payments.id, p.id));
+    await tx.update(payments).set({ status: as, voidedAt: learnedAt }).where(eq(payments.id, p.id));
     const [attempt] = await tx
       .select()
       .from(renewalAttempts)
@@ -1193,7 +1192,11 @@ export async function voidRenewalCharge(
     if (attempt?.state === 'approved') {
       await tx
         .update(renewalAttempts)
-        .set({ state: 'declined', errorCode: 'VOIDED', lockedUntil: null })
+        .set({
+          state: 'declined',
+          errorCode: as === 'voided' ? 'VOIDED' : 'NOT_SETTLED',
+          lockedUntil: null,
+        })
         .where(eq(renewalAttempts.id, attempt.id));
     }
 
@@ -1243,14 +1246,17 @@ export async function voidRenewalCharge(
       toValue: { status: 'past_due', pastDueDate: p.dueDate },
       effectiveAt: learnedAt,
       actor: 'system',
-      reason: 'paid renewal voided in Authorize.Net',
+      reason:
+        as === 'voided'
+          ? 'paid renewal voided in Authorize.Net'
+          : 'paid renewal failed to settle in Authorize.Net',
     });
     await tx
       .insert(outbox)
       .values({
         type: 'email.payment_failed',
         payload: { membershipId: m.id, dueDate: p.dueDate },
-        dedupeKey: `email.payment_failed:${m.id}:${p.dueDate}:voided`,
+        dedupeKey: `email.payment_failed:${m.id}:${p.dueDate}:${as}`,
       })
       .onConflictDoNothing();
     log.warn('Paid renewal voided: past due again, fix window from today', { membershipId: m.id });
