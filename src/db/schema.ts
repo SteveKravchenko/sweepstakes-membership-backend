@@ -41,6 +41,35 @@ export const MEMBERSHIP_STATUSES = [
   'expired',
   'terminated',
 ] as const;
+/**
+ * Who charges a membership's renewals (D46). Only `backend` memberships are charged by our
+ * scheduler; `arb` = an Authorize.Net ARB subscription exists (legacy, M1 sandbox runs);
+ * `review` = an ARB subscription may exist (its create answer was lost or still retrying):
+ * nothing charges it until a human checks the profile and hands it over.
+ */
+export const BILLING_OWNERS = ['backend', 'arb', 'review'] as const;
+/** `due` = on the billing date, `retry` = the automatic day-3 retry, `fix` = member's card update. */
+export const RENEWAL_ATTEMPT_KINDS = ['due', 'retry', 'fix'] as const;
+/**
+ * charging → approved | held | declined | failed. `charging` with an expired lease = the
+ * outcome is unknown: look it up by invoice number before ever charging again (D46).
+ */
+export const RENEWAL_ATTEMPT_STATES = [
+  'charging',
+  'approved',
+  'held',
+  'declined',
+  'failed',
+] as const;
+/** Why a membership ended (03 §2 "Membership end"). */
+export const MEMBERSHIP_END_REASONS = [
+  'renewal_off',
+  'not_fixed',
+  'chargeback',
+  'terminated',
+  'deleted',
+  'fraud_declined',
+] as const;
 /** A member may have at most one membership in these statuses (REQ-ELIG-4). */
 export const LIVE_MEMBERSHIP_STATUSES = ['pending_review', 'active', 'past_due'] as const;
 export const MEMBERSHIP_CHANGE_TYPES = [
@@ -81,7 +110,8 @@ export const WAITLIST_STATUSES = ['subscribed', 'unsubscribed'] as const;
 export const WAITLIST_EVENT_TYPES = ['subscribe', 'unsubscribe', 'resubscribe'] as const;
 /** Only `website` (our POST /waitlist) can create Early Bird eligibility (D23). */
 export const WAITLIST_SOURCES = ['website', 'csv_import', 'emailtool_webhook', 'admin'] as const;
-export const ENTRY_RUN_STATUSES = ['provisional', 'final', 'forfeited', 'ineligible'] as const;
+/** `forfeited` was dropped with the "paid months" rules (03 v2.1, D43): a total can simply be 0. */
+export const ENTRY_RUN_STATUSES = ['provisional', 'final', 'ineligible'] as const;
 export const ENTRY_LINE_SOURCES = [
   'monthly',
   'early_bird',
@@ -288,13 +318,71 @@ export const memberships = app
       currentPeriodStartAt: tstz('current_period_start_at'),
       currentPeriodEndAt: tstz('current_period_end_at'),
       startedAt: tstz('started_at').notNull(),
+      /**
+       * The effective end (03 §2 "Membership end"): end of the last paid period (renewal off),
+       * the failed due date (not fixed), or when a chargeback / termination happened.
+       */
       endedAt: tstz('ended_at'),
+      /**
+       * When the end became a fact: = ended_at, except for a failed payment that wasn't fixed
+       * (the day after the fix window). Before this moment the membership counts as live.
+       */
+      endKnownAt: tstz('end_known_at'),
+      endReason: text('end_reason', { enum: MEMBERSHIP_END_REASONS }),
+      /** When renewal was turned off (the scheduled end is current_period_end). */
+      cancelRequestedAt: tstz('cancel_requested_at'),
+      /** Who charges the renewals (D46): our scheduler only charges `backend`. */
+      billingOwner: text('billing_owner', { enum: BILLING_OWNERS }).notNull().default('backend'),
+      /**
+       * CT date the billing schedule counts from: the checkout date, or the date of the last
+       * monthly ↔ annual switch. Due dates = anchor + n periods, clamped to the month's end
+       * (May 31 → Jun 30 → Jul 31), never chained from a clamped date.
+       */
+      billingAnchorDate: date('billing_anchor_date', { mode: 'string' }),
+      /** Periods paid since the anchor (1 after checkout). */
+      billingCyclesPaid: integer('billing_cycles_paid').notNull().default(1),
+      /** CT date the next renewal is due (= the CT date of current_period_end). */
+      nextBillingDate: date('next_billing_date', { mode: 'string' }),
+      /** A plan change waiting for the next billing date (A11); applied when that charge succeeds. */
+      pendingTierCode: text('pending_tier_code').references(() => tiers.code),
+      pendingBillingPeriod: text('pending_billing_period', { enum: BILLING_PERIODS }),
+      pendingChangeRequestedAt: tstz('pending_change_requested_at'),
+      /** While past due: the failed charge's due date (the fix window counts from it). */
+      pastDueDate: date('past_due_date', { mode: 'string' }),
+      /** Legacy ARB subscription (M1 sandbox runs, D36). New memberships never get one (D46). */
       anetSubscriptionId: text('anet_subscription_id').unique(),
       createdAt: createdAt(),
       updatedAt: updatedAt(),
     },
     (t) => [
       index('memberships_member_id').on(t.memberId),
+      check(
+        'memberships_end_complete',
+        sql`(${t.endedAt} is null) = (${t.endKnownAt} is null) and (${t.endedAt} is null) = (${t.endReason} is null)`,
+      ),
+      check(
+        'memberships_end_reason',
+        sql`${t.endReason} is null or ${oneOf(t.endReason, MEMBERSHIP_END_REASONS)}`,
+      ),
+      check(
+        'memberships_cancel_requested',
+        sql`${t.cancelRequestedAt} is null or ${t.cancelAtPeriodEnd} or ${t.endedAt} is not null`,
+      ),
+      check('memberships_billing_owner', oneOf(t.billingOwner, BILLING_OWNERS)),
+      check(
+        'memberships_pending_change',
+        sql`(${t.pendingTierCode} is null) = (${t.pendingBillingPeriod} is null) and (${t.pendingTierCode} is null) = (${t.pendingChangeRequestedAt} is null)`,
+      ),
+      check(
+        'memberships_pending_billing_period',
+        sql`${t.pendingBillingPeriod} is null or ${oneOf(t.pendingBillingPeriod, BILLING_PERIODS)}`,
+      ),
+      check(
+        'memberships_past_due_date',
+        sql`(${t.status} = 'past_due') = (${t.pastDueDate} is not null)`,
+      ),
+      check('memberships_cycles_positive', sql`${t.billingCyclesPaid} >= 1`),
+      index('memberships_billing_due').on(t.billingOwner, t.status, t.nextBillingDate),
       // One live membership per member (REQ-ELIG-4).
       uniqueIndex('memberships_one_live_per_member')
         .on(t.memberId)
@@ -352,9 +440,27 @@ export const payments = app
       /** The paid service period. Null for refunds and chargebacks. */
       periodStartAt: tstz('period_start_at'),
       periodEndAt: tstz('period_end_at'),
+      /**
+       * The plan this charge paid for (03 §2 "Charge"). Set on every charge, so entries never
+       * have to guess it from plan-change history. Null for refunds and chargebacks.
+       */
+      tierCode: text('tier_code').references(() => tiers.code),
+      billingPeriod: text('billing_period', { enum: BILLING_PERIODS }),
+      /** CT date a renewal or fix was due (the ARB date). Null for the checkout charge. */
+      dueDate: date('due_date', { mode: 'string' }),
+      /** When the charge was approved; null while held for review or if never approved. */
+      approvedAt: tstz('approved_at'),
+      /** When an approved charge turned out voided or not settled (we learned it). */
+      voidedAt: tstz('voided_at'),
       anetSubscriptionPayNum: integer('anet_subscription_pay_num'),
       /** For refunds and chargebacks: the charge they reverse. */
       refersToPaymentId: uuid('refers_to_payment_id').references((): AnyPgColumn => payments.id),
+      /** Refunds only: the admin's "billing error" mark; the entries come back (A12). */
+      billingErrorAt: tstz('billing_error_at'),
+      billingErrorBy: text('billing_error_by'),
+      billingErrorReason: text('billing_error_reason'),
+      /** Chargebacks only: reversed in our favour; the charge counts again (03 §2). */
+      reversedAt: tstz('reversed_at'),
       submittedAt: tstz('submitted_at').notNull(),
       settledAt: tstz('settled_at'),
       createdAt: createdAt(),
@@ -373,6 +479,100 @@ export const payments = app
         'payments_transaction_id_required',
         sql`${t.anetTransactionId} is not null or ${t.kind} = 'chargeback'`,
       ),
+      check(
+        'payments_charge_plan',
+        sql`${t.kind} in ('refund', 'chargeback') or (${t.tierCode} is not null and ${t.billingPeriod} is not null and ${t.periodStartAt} is not null)`,
+      ),
+      check(
+        'payments_billing_period',
+        sql`${t.billingPeriod} is null or ${oneOf(t.billingPeriod, BILLING_PERIODS)}`,
+      ),
+      check(
+        'payments_billing_error_refund_only',
+        sql`${t.billingErrorAt} is null or (${t.kind} = 'refund' and ${t.billingErrorBy} is not null and ${t.billingErrorReason} is not null and length(trim(${t.billingErrorReason})) > 0)`,
+      ),
+      check(
+        'payments_reversed_chargeback_only',
+        sql`${t.reversedAt} is null or ${t.kind} = 'chargeback'`,
+      ),
+      // The engine reads approval and voiding from these times, so they must match the status.
+      check(
+        'payments_approved_matches_status',
+        sql`${t.kind} in ('refund', 'chargeback') or ${t.status} not in ('captured', 'settled') or ${t.approvedAt} is not null`,
+      ),
+      check(
+        'payments_voided_matches_status',
+        sql`${t.kind} in ('refund', 'chargeback') or ${t.status} not in ('voided', 'error') or ${t.approvedAt} is null or ${t.voidedAt} is not null`,
+      ),
+      check(
+        'payments_due_date_on_renewals',
+        sql`${t.kind} not in ('recurring', 'recovery') or ${t.dueDate} is not null`,
+      ),
+      check(
+        'payments_reversal_fields_only',
+        sql`${t.kind} not in ('refund', 'chargeback') or (${t.approvedAt} is null and ${t.voidedAt} is null and ${t.dueDate} is null)`,
+      ),
+    ],
+  )
+  .enableRLS();
+
+/**
+ * One row per renewal charge try (D46): the charge on the billing date, the automatic day-3
+ * retry, or a fix after the member updates the card. The unique key makes two workers unable
+ * to start the same try; the lease token makes a worker that lost its lease unable to write.
+ * Like a checkout attempt, `charging` with an expired lease means "outcome unknown": it is
+ * looked up by invoice number, never charged again blindly.
+ */
+export const renewalAttempts = app
+  .table(
+    'renewal_attempts',
+    {
+      id: id(),
+      membershipId: uuid('membership_id')
+        .notNull()
+        .references(() => memberships.id),
+      /** The billing date this try pays for (CT). */
+      dueDate: date('due_date', { mode: 'string' }).notNull(),
+      kind: text('kind', { enum: RENEWAL_ATTEMPT_KINDS }).notNull(),
+      /** 1 for `due` and `retry`; fixes count up (a member may try several cards). */
+      seq: integer('seq').notNull().default(1),
+      /** The plan and price this try charges; a retry or fix repeats the failed charge's. */
+      tierCode: text('tier_code')
+        .notNull()
+        .references(() => tiers.code),
+      billingPeriod: text('billing_period', { enum: BILLING_PERIODS }).notNull(),
+      amountCents: integer('amount_cents').notNull(),
+      periodStartAt: tstz('period_start_at').notNull(),
+      periodEndAt: tstz('period_end_at').notNull(),
+      /** ≤ 20 chars, sent as invoiceNumber and refId; how the charge is found again. */
+      invoiceNumber: text('invoice_number').notNull().unique(),
+      state: text('state', { enum: RENEWAL_ATTEMPT_STATES }).notNull().default('charging'),
+      leaseToken: uuid('lease_token'),
+      lockedUntil: tstz('locked_until'),
+      /** When the charge call started; an unknown outcome is looked up only after a delay. */
+      chargeAttemptedAt: tstz('charge_attempted_at'),
+      anetTransactionId: text('anet_transaction_id'),
+      paymentId: uuid('payment_id').references(() => payments.id),
+      errorCode: text('error_code'),
+      completedAt: tstz('completed_at'),
+      createdAt: createdAt(),
+      updatedAt: updatedAt(),
+    },
+    (t) => [
+      uniqueIndex('renewal_attempts_one_per_try').on(t.membershipId, t.dueDate, t.kind, t.seq),
+      // At most ONE try per membership and due date that may have charged or still can, of
+      // any kind: a day-3 retry and a member's fix (or two fix clicks) can never both charge.
+      uniqueIndex('renewal_attempts_one_open_per_due')
+        .on(t.membershipId, t.dueDate)
+        .where(sql`${t.state} in ('charging', 'held', 'approved')`),
+      index('renewal_attempts_open').on(t.state, t.lockedUntil),
+      check('renewal_attempts_kind', oneOf(t.kind, RENEWAL_ATTEMPT_KINDS)),
+      check('renewal_attempts_state', oneOf(t.state, RENEWAL_ATTEMPT_STATES)),
+      check('renewal_attempts_billing_period', oneOf(t.billingPeriod, BILLING_PERIODS)),
+      check('renewal_attempts_amount_positive', sql`${t.amountCents} > 0`),
+      check('renewal_attempts_period_order', sql`${t.periodStartAt} < ${t.periodEndAt}`),
+      check('renewal_attempts_seq', sql`${t.seq} >= 1 and (${t.kind} = 'fix' or ${t.seq} = 1)`),
+      check('renewal_attempts_invoice_number', sql`${t.invoiceNumber} ~ '^[A-Za-z0-9-]{1,20}$'`),
     ],
   )
   .enableRLS();
@@ -537,6 +737,51 @@ export const waitlistEvents = app
       check('waitlist_events_type', oneOf(t.type, WAITLIST_EVENT_TYPES)),
       check('waitlist_events_source', oneOf(t.source, WAITLIST_SOURCES)),
     ],
+  )
+  .enableRLS();
+
+/**
+ * The client's July 1 export of the email tool's subscriber list (D39): the VIP "still
+ * subscribed" check. An upload is never changed; a new upload replaces the previous one.
+ */
+export const subscriberListUploads = app
+  .table(
+    'subscriber_list_uploads',
+    {
+      id: id(),
+      sweepstakesId: uuid('sweepstakes_id')
+        .notNull()
+        .references(() => sweepstakes.id),
+      fileSha256: text('file_sha256').notNull(),
+      rowCount: integer('row_count').notNull(),
+      uploadedAt: tstz('uploaded_at').notNull(),
+      /** 'admin:<admin_user_id>'. */
+      uploadedBy: text('uploaded_by').notNull(),
+      createdAt: createdAt(),
+    },
+    (t) => [
+      index('subscriber_list_uploads_latest').on(t.sweepstakesId, t.uploadedAt),
+      check('subscriber_list_uploads_sha256', sql`${t.fileSha256} ~ '^[0-9a-f]{64}$'`),
+      check('subscriber_list_uploads_row_count', sql`${t.rowCount} >= 0`),
+    ],
+  )
+  .enableRLS();
+
+/** One row per email on an upload: the keyed HMAC only, never the address (REQ-SEC-9). */
+export const subscriberListEmails = app
+  .table(
+    'subscriber_list_emails',
+    {
+      id: id(),
+      uploadId: uuid('upload_id')
+        .notNull()
+        .references(() => subscriberListUploads.id),
+      emailHmac: text('email_hmac').notNull(),
+      /** If the file says the contact unsubscribed, when (dates at or after the end are ignored). */
+      unsubscribedAt: tstz('unsubscribed_at'),
+      createdAt: createdAt(),
+    },
+    (t) => [uniqueIndex('subscriber_list_emails_upload_email').on(t.uploadId, t.emailHmac)],
   )
   .enableRLS();
 

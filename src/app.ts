@@ -12,6 +12,7 @@ import { log } from './lib/log';
 import type { Clock } from './lib/time';
 import { authRoutes } from './routes/auth';
 import { checkoutRoutes } from './routes/checkout';
+import { cronRoutes } from './routes/cron';
 import { devRoutes, devToolsEnabled } from './routes/dev';
 import { meRoutes } from './routes/me';
 import { publicRoutes } from './routes/public';
@@ -48,6 +49,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route('/v1', authRoutes(deps));
   app.route('/v1', meRoutes(deps));
   app.route('/v1', checkoutRoutes(deps));
+  app.route('/v1', cronRoutes(deps));
   if (devToolsEnabled(deps.config)) app.route('/', devRoutes());
 
   app.notFound((c) => c.json(new ApiError(404, 'NOT_FOUND', 'Not found').toBody(), 404));

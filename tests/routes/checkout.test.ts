@@ -92,6 +92,16 @@ async function membershipsFor(email: string) {
   );
 }
 
+/** The customer profile renewals will charge (D46). */
+async function storedProfile(email: string) {
+  const [row] = await rows<{ customer: string | null; payment: string | null }>(
+    `select anet_customer_profile_id as customer, anet_payment_profile_id as payment
+     from app.members where email_normalized = $1`,
+    [email.toLowerCase()],
+  );
+  return row;
+}
+
 const lostCharge =
   (transId: string) =>
   // The charge went through, but the answer never reached us.
@@ -114,8 +124,8 @@ describe('checkout for all 6 plans (M1: REQ-CHK-4)', () => {
     ['ambassador', 'monthly', 5000, 1, '2027-05-10'],
     ['ambassador', 'annual', 50000, 12, '2028-04-10'],
   ])(
-    '%s %s: charges %i cents now, ARB every %i month(s) from %s',
-    async (tier, period, cents, months, nextDate) => {
+    '%s %s: charges %i cents now; our scheduler renews every %i month(s) from %s (D46)',
+    async (tier, period, cents, _months, nextDate) => {
       const body = checkoutBody({ tier, period });
       const res = await checkout(body, newKey());
 
@@ -148,26 +158,41 @@ describe('checkout for all 6 plans (M1: REQ-CHK-4)', () => {
         phoneNumber: '(512) 555-0142',
       });
 
-      // Recurring billing starts one period later, from the new CIM profile (D10).
-      expect(t.gateway.subscriptions).toHaveLength(1);
-      const subscription = t.gateway.subscriptions[0]!;
-      expect(subscription).toMatchObject({
-        amountCents: cents,
-        intervalMonths: months,
-        startDate: nextDate,
-        refId: `${charge.invoiceNumber}R`,
-      });
-      expect(subscription.profile.customerProfileId).toMatch(/^CP/);
-      expect(subscription.profile.paymentProfileId).toMatch(/^PP/);
-
+      // No ARB (D46): the profile is stored and our scheduler charges it from the next date.
+      expect(t.gateway.profileCharges).toHaveLength(0);
       const [membership] = await membershipsFor(body.member.email.toLowerCase());
       expect(membership?.status).toBe('active');
-      expect(membership?.anet_subscription_id).toMatch(/^SUB/);
-      const payments = await rows<{ kind: string; status: string; amount_cents: number }>(
-        `select kind, status, amount_cents from app.payments where membership_id = $1`,
+      expect(membership?.anet_subscription_id).toBeNull();
+      const [billing] = await rows(
+        `select ms.billing_owner, ms.billing_anchor_date::text as anchor, ms.billing_cycles_paid,
+                ms.next_billing_date::text as next, m.anet_customer_profile_id like 'CP%' as has_profile
+         from app.memberships ms join app.members m on m.id = ms.member_id where ms.id = $1`,
         [membership!.id],
       );
-      expect(payments).toEqual([{ kind: 'initial', status: 'captured', amount_cents: cents }]);
+      expect(billing).toEqual({
+        billing_owner: 'backend',
+        anchor: '2027-04-10',
+        billing_cycles_paid: 1,
+        next: nextDate,
+        has_profile: true,
+      });
+      const outbox = await rows(`select 1 from app.outbox where type = 'arb.create'`);
+      expect(outbox).toHaveLength(0);
+      const payments = await rows(
+        `select kind, status, amount_cents, tier_code, billing_period, approved_at is not null as approved
+         from app.payments where membership_id = $1`,
+        [membership!.id],
+      );
+      expect(payments).toEqual([
+        {
+          kind: 'initial',
+          status: 'captured',
+          amount_cents: cents,
+          tier_code: tier,
+          billing_period: period,
+          approved: true,
+        },
+      ]);
     },
   );
 
@@ -303,7 +328,7 @@ describe('never charge twice (REQ-CHK-5, T26)', () => {
     expect(second.status).toBe(201);
     expect(await second.json()).toEqual(await first.json());
     expect(t.gateway.charges).toHaveLength(1);
-    expect(t.gateway.subscriptions).toHaveLength(1);
+    expect(t.gateway.profileCharges).toHaveLength(0);
     expect(await membershipsFor(body.member.email.toLowerCase())).toHaveLength(1);
   });
 
@@ -359,7 +384,7 @@ describe('never charge twice (REQ-CHK-5, T26)', () => {
     const body = checkoutBody();
     const cookie = sessionCookie(await checkout(body, newKey()));
     await t.pg.query(
-      `update app.memberships set status = 'canceled', ended_at = now() where member_id =
+      `update app.memberships set status = 'canceled', ended_at = now(), end_known_at = now(), end_reason = 'renewal_off' where member_id =
          (select id from app.members where email_normalized = $1)`,
       [body.member.email.toLowerCase()],
     );
@@ -382,7 +407,7 @@ describe('never charge twice (REQ-CHK-5, T26)', () => {
     const owner = sessionCookie(await checkout(body, newKey()));
     const stranger = sessionCookie(await checkout(checkoutBody(), newKey()));
     await t.pg.query(
-      `update app.memberships set status = 'canceled', ended_at = now() where member_id =
+      `update app.memberships set status = 'canceled', ended_at = now(), end_known_at = now(), end_reason = 'renewal_off' where member_id =
          (select id from app.members where email_normalized = $1)`,
       [body.member.email.toLowerCase()],
     );
@@ -438,9 +463,10 @@ describe('unknown charge outcome: look it up, never charge blindly (08 §13)', (
     expect(later.status).toBe(201);
     expect(t.gateway.charges).toHaveLength(1);
     expect(t.gateway.lookups).toHaveLength(1);
-    expect(t.gateway.subscriptions[0]!.profile).toEqual({
-      customerProfileId: 'CP-6019000002',
-      paymentProfileId: 'PP-6019000002',
+    // The adopted charge's profile is the one renewals will charge (D46).
+    expect(await storedProfile(body.member.email)).toEqual({
+      customer: 'CP-6019000002',
+      payment: 'PP-6019000002',
     });
     const [p] = await rows<{ anet_transaction_id: string }>(
       `select p.anet_transaction_id from app.payments p join app.memberships ms on ms.id = p.membership_id
@@ -547,7 +573,7 @@ describe('unknown charge outcome: look it up, never charge blindly (08 §13)', (
 
     expect(res.status).toBe(201);
     expect(t.gateway.charges).toHaveLength(1);
-    expect(t.gateway.subscriptions[0]!.profile.customerProfileId).toBe('CP-15');
+    expect((await storedProfile(body.member.email))?.customer).toBe('CP-15');
   });
 
   it('R7: reason 11 pointing at someone else’s transaction is not adopted', async () => {
@@ -657,7 +683,7 @@ describe('unknown charge outcome: look it up, never charge blindly (08 §13)', (
   });
 });
 
-describe('lease ownership (R4) and the ARB marker (R6)', () => {
+describe('lease ownership (R4)', () => {
   const waitFor = async (condition: () => boolean) => {
     for (let i = 0; i < 200 && !condition(); i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 5));
@@ -665,25 +691,26 @@ describe('lease ownership (R4) and the ARB marker (R6)', () => {
     expect(condition()).toBe(true);
   };
 
-  it('a request that loses its lease mid-ARB call cannot overwrite, and ARB is asked only once', async () => {
+  it('a request that loses its lease during the profile call cannot overwrite; one charge, one membership', async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    t.gateway.onSubscribe = async () => {
+    t.gateway.onCharge = () => t.gateway.approve({ profile: null });
+    t.gateway.onProfileRecovery = async () => {
       await gate;
-      return { kind: 'created', subscriptionId: 'SUB-LATE' };
+      return { customerProfileId: 'CP-LATE', paymentProfileId: 'PP-LATE' };
     };
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const body = checkoutBody();
     const key = newKey();
 
-    // Request A charges, records, and is stuck waiting on the ARB answer.
+    // Request A charges and is stuck waiting on the profile answer.
     const a = checkout(body, key);
-    await waitFor(() => t.gateway.subscriptions.length === 1);
+    await waitFor(() => t.gateway.profileRecoveries.length === 1);
 
-    // A's lease runs out; request B (same key) takes over.
+    // A's lease runs out; request B (same key) takes over and finishes.
     t.clock.advance(LEASE_MS + 1000);
     const b = await checkout(body, key);
     expect(b.status).toBe(201);
@@ -695,16 +722,7 @@ describe('lease ownership (R4) and the ARB marker (R6)', () => {
     expect(await aRes.json()).toMatchObject({ error: { code: 'CHECKOUT_IN_PROGRESS' } });
 
     expect(t.gateway.charges).toHaveLength(1);
-    expect(t.gateway.subscriptions).toHaveLength(1);
-    const [membership] = await membershipsFor(body.member.email.toLowerCase());
-    expect(membership!.status).toBe('active');
-    const jobs = await rows<{ payload: { checkExistingFirst: boolean } }>(
-      `select payload from app.outbox where type = 'arb.create' and payload->>'membershipId' = $1`,
-      [membership!.id],
-    );
-    expect(jobs).toEqual([
-      { payload: expect.objectContaining({ checkExistingFirst: true }) as unknown },
-    ]);
+    expect(await membershipsFor(body.member.email.toLowerCase())).toHaveLength(1);
   });
 });
 
@@ -865,7 +883,7 @@ describe('eligibility is checked on the server before any charge (REQ-ELIG-1/2/5
 });
 
 describe('held for review (T33, REQ-CHK-10, D27)', () => {
-  it('T33: membership pending_review, no ARB, no welcome email', async () => {
+  it('T33: membership pending_review, no renewal, no welcome email', async () => {
     t.gateway.onCharge = () => ({
       kind: 'held_for_review',
       transId: '6019000007',
@@ -878,7 +896,7 @@ describe('held for review (T33, REQ-CHK-10, D27)', () => {
 
     expect(res.status).toBe(202);
     expect(await res.json()).toMatchObject({ status: 'pending_review' });
-    expect(t.gateway.subscriptions).toHaveLength(0);
+    expect(t.gateway.profileCharges).toHaveLength(0);
     const [membership] = await membershipsFor(body.member.email.toLowerCase());
     expect(membership).toMatchObject({ status: 'pending_review', anet_subscription_id: null });
     const payments = await rows<{ status: string }>(
@@ -895,59 +913,42 @@ describe('held for review (T33, REQ-CHK-10, D27)', () => {
   });
 });
 
-describe('recurring billing problems never undo a paid membership (REQ-CHK-6)', () => {
-  it('ARB error → membership active, retry job queued', async () => {
-    t.gateway.onSubscribe = () => ({ kind: 'error', code: 'E00012' });
-    vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const body = checkoutBody();
-    const res = await checkout(body, newKey());
-
-    expect(res.status).toBe(201);
-    const [membership] = await membershipsFor(body.member.email.toLowerCase());
-    expect(membership).toMatchObject({ status: 'active', anet_subscription_id: null });
-    const jobs = await rows(
-      `select 1 from app.outbox where type = 'arb.create' and payload->>'membershipId' = $1`,
-      [membership!.id],
-    );
-    expect(jobs).toHaveLength(1);
-  });
-
-  it('ARB outcome unknown → same, and a repeat of the request does not create it twice', async () => {
-    t.gateway.onSubscribe = () => {
-      throw new GatewayUnknownOutcomeError('ARBCreateSubscription', 'timeout');
-    };
-    vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const body = checkoutBody();
-    const key = newKey();
-    expect((await checkout(body, key)).status).toBe(201);
-    expect((await checkout(body, key)).status).toBe(201);
-    expect(t.gateway.subscriptions).toHaveLength(1);
-  });
-
-  it('charge OK but no profile → recovers it from the transaction, then ARB (08 §2.6)', async () => {
+describe('the stored profile renewals will charge (D46, REQ-CHK-6)', () => {
+  it('charge OK but no profile → recovers it from the transaction (08 §2.6)', async () => {
     t.gateway.onCharge = () => t.gateway.approve({ profile: null });
     t.gateway.onProfileRecovery = () => ({
       customerProfileId: 'CP-REC',
       paymentProfileId: 'PP-REC',
     });
-    const res = await checkout(checkoutBody(), newKey());
+    const body = checkoutBody();
+    const res = await checkout(body, newKey());
 
     expect(res.status).toBe(201);
     expect(t.gateway.profileRecoveries).toHaveLength(1);
-    expect(t.gateway.subscriptions[0]!.profile).toEqual({
-      customerProfileId: 'CP-REC',
-      paymentProfileId: 'PP-REC',
+    expect(await storedProfile(body.member.email)).toEqual({
+      customer: 'CP-REC',
+      payment: 'PP-REC',
     });
   });
 
-  it('no profile at all → active membership, no ARB call, retry job queued', async () => {
+  it('no profile at all → the membership is still active, and an ALERT says renewals need a card update', async () => {
     t.gateway.onCharge = () => t.gateway.approve({ profile: null });
-    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const body = checkoutBody();
     expect((await checkout(body, newKey())).status).toBe(201);
-    expect(t.gateway.subscriptions).toHaveLength(0);
     const [membership] = await membershipsFor(body.member.email.toLowerCase());
     expect(membership!.status).toBe('active');
+    expect(await storedProfile(body.member.email)).toEqual({ customer: null, payment: null });
+    expect(errors.mock.calls.map((c) => String(c[0]))).toEqual(
+      expect.arrayContaining([expect.stringContaining('no payment profile')]),
+    );
+  });
+
+  it('never asks Authorize.Net for an ARB subscription', async () => {
+    const body = checkoutBody();
+    expect((await checkout(body, newKey())).status).toBe(201);
+    expect('createSubscription' in t.gateway).toBe(false);
+    expect(await rows(`select 1 from app.outbox where type = 'arb.create'`)).toHaveLength(0);
   });
 });
 

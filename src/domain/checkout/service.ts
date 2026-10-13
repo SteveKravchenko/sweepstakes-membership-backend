@@ -41,15 +41,8 @@ import { FieldCipher } from '../../lib/crypto';
 import { ApiError, type ErrorCode } from '../../lib/errors';
 import { log } from '../../lib/log';
 import type { Clock } from '../../lib/time';
-import { firstPeriod, PERIOD_MONTHS, type BillingPeriod } from '../billing/periods';
-import {
-  ARB_RETRY_DELAY_MS,
-  ARB_UNKNOWN_DELAY_MS,
-  mayHaveCreated,
-  planName,
-  PROFILE_NOT_READY,
-  type ArbCreatePayload,
-} from '../billing/recurring';
+import { firstPeriod, type BillingPeriod } from '../billing/periods';
+import { billingDay, planName } from '../billing/schedule';
 import { assertEligible, assertEnrollmentOpen } from '../eligibility';
 import { formatUsPhone, normalizeEmail } from '../members/contact';
 import { planVariant } from '../plans';
@@ -453,7 +446,8 @@ async function advance(
   if (current.state === 'charged' || current.state === 'held_for_review') {
     current = await record(deps, current);
   }
-  if (current.state === 'recorded') current = await subscribe(deps, current);
+  // `recorded` is left only by attempts from before D46 (which then asked for ARB): finish them.
+  if (current.state === 'recorded') current = await complete(deps, current);
   return current;
 }
 
@@ -732,6 +726,12 @@ async function record(deps: CheckoutDeps, attempt: Attempt): Promise<Attempt> {
   const plan = planVariant(tier, attempt.billingPeriod);
   const m = payload.member;
   const email = normalizeEmail(m.email);
+  if (!charge.profile && !charge.held) {
+    // Paid, but nothing stored to renew from: the first renewal will fail and ask for a card.
+    log.error('ALERT: no payment profile stored; renewals will need a card update', {
+      attemptId: attempt.id,
+    });
+  }
 
   return deps.db.transaction(async (tx) => {
     const details = {
@@ -781,6 +781,11 @@ async function record(deps: CheckoutDeps, attempt: Attempt): Promise<Attempt> {
         currentPeriodStartAt: period.start,
         currentPeriodEndAt: period.end,
         startedAt: chargedAt,
+        // Renewals are charged by our scheduler on the stored profile, never ARB (D46).
+        billingOwner: 'backend',
+        billingAnchorDate: billingDay(chargedAt),
+        billingCyclesPaid: 1,
+        nextBillingDate: period.nextBillingDate,
       })
       .returning({ id: memberships.id });
     const membershipId = membership!.id;
@@ -795,6 +800,10 @@ async function record(deps: CheckoutDeps, attempt: Attempt): Promise<Attempt> {
         amountCents: attempt.amountCents,
         periodStartAt: period.start,
         periodEndAt: period.end,
+        tierCode: tier.code,
+        billingPeriod: attempt.billingPeriod,
+        // A held payment is approved later by the fraud review (D27, M2.3).
+        approvedAt: charge.held ? null : chargedAt,
         submittedAt: chargedAt,
       })
       .returning({ id: payments.id });
@@ -858,17 +867,20 @@ async function record(deps: CheckoutDeps, attempt: Attempt): Promise<Attempt> {
       emailVerified: Boolean(existing?.emailVerifiedAt),
     };
 
-    // A held payment stops here: no recurring billing until it is approved (T33, D27).
-    // Guarded: if the lease was lost, the whole transaction rolls back (R4).
+    // Done: renewals are our scheduler's job from here (D46; a held membership is billed only
+    // once approved, T33, D27). Guarded: if the lease was lost, the whole transaction rolls
+    // back (R4).
     const updated = await updateAttempt(
       tx,
       attempt,
       {
-        state: charge.held ? 'completed' : 'recorded',
+        state: 'completed',
         memberId,
         membershipId,
         result,
-        ...(charge.held ? { completedAt: now, lockedUntil: null, payloadEnc: null } : {}),
+        completedAt: now,
+        lockedUntil: null,
+        payloadEnc: null,
       },
       attempt.state,
     );
@@ -878,108 +890,15 @@ async function record(deps: CheckoutDeps, attempt: Attempt): Promise<Attempt> {
 }
 
 /**
- * Recurring billing from the next period (D10). Failure never undoes the membership: the
- * `arb.create` job retries (D36).
+ * Finishes an attempt left `recorded` by the code before D46 (which asked Authorize.Net for an
+ * ARB subscription at this step). Nothing is asked any more: the membership's billing owner
+ * was set by the transition migration, and renewals are our scheduler's job.
  */
-async function subscribe(deps: CheckoutDeps, attempt: Attempt): Promise<Attempt> {
-  const charge = attempt.charge as ChargeRecord;
-  const tier = (await findTier(deps.db, attempt.tierCode))!;
-  const period = firstPeriod(new Date(charge.chargedAt), attempt.billingPeriod);
-  let current = attempt;
-  let subscriptionId: string | null = null;
-  // A subscription may exist that we didn't hear about: the retry waits longer (D36).
-  let mayExist = false;
-
-  if (current.arbRequestedAt) {
-    // An earlier request asked for the subscription and we never saw the answer: asking
-    // again could create a second one (R6). The job checks the profile first.
-    mayExist = true;
-    log.error('ALERT: recurring billing request outcome unknown', {
-      attemptId: current.id,
-      membershipId: current.membershipId,
-    });
-  } else if (charge.profile) {
-    current = await updateAttempt(
-      deps.db,
-      current,
-      {
-        arbRequestedAt: deps.clock.now(),
-        lockedUntil: new Date(deps.clock.now().getTime() + LEASE_MS),
-      },
-      'recorded',
-    );
-    try {
-      const result = await deps.gateway.createSubscription({
-        refId: `${current.invoiceNumber}R`,
-        name: planName(tier, current.billingPeriod),
-        invoiceNumber: `${current.invoiceNumber}R`,
-        amountCents: current.amountCents,
-        intervalMonths: PERIOD_MONTHS[current.billingPeriod],
-        startDate: period.nextBillingDate,
-        profile: charge.profile,
-      });
-      if (result.kind === 'created') subscriptionId = result.subscriptionId;
-      else if (result.code === PROFILE_NOT_READY)
-        // Expected right after the profile was created: the job retries in a minute.
-        log.warn('Recurring billing not ready yet; a job will retry', {
-          attemptId: current.id,
-          membershipId: current.membershipId,
-          code: result.code,
-        });
-      else {
-        mayExist = mayHaveCreated(result.code);
-        log.error('ALERT: recurring billing not set up', {
-          attemptId: current.id,
-          membershipId: current.membershipId,
-          code: result.code,
-        });
-      }
-    } catch (error) {
-      if (!(error instanceof GatewayUnknownOutcomeError)) throw error;
-      mayExist = true;
-      log.error('ALERT: recurring billing outcome unknown', {
-        attemptId: current.id,
-        membershipId: current.membershipId,
-      });
-    }
-  } else {
-    log.error('ALERT: no payment profile, recurring billing not set up', {
-      attemptId: current.id,
-      membershipId: current.membershipId,
-    });
-  }
-
-  const finalAttempt = current;
-  return deps.db.transaction(async (tx) => {
-    if (subscriptionId) {
-      await tx
-        .update(memberships)
-        .set({ anetSubscriptionId: subscriptionId })
-        .where(eq(memberships.id, finalAttempt.membershipId!));
-    } else {
-      // Retried by the job, which first checks the profile for an existing subscription.
-      const payload: ArbCreatePayload = {
-        membershipId: finalAttempt.membershipId!,
-        attemptId: finalAttempt.id,
-        checkExistingFirst: finalAttempt.arbRequestedAt !== null,
-      };
-      await tx
-        .insert(outbox)
-        .values({
-          type: 'arb.create',
-          payload,
-          dedupeKey: `arb.create:${finalAttempt.membershipId}`,
-          nextAttemptAt: new Date(
-            deps.clock.now().getTime() + (mayExist ? ARB_UNKNOWN_DELAY_MS : ARB_RETRY_DELAY_MS),
-          ),
-        })
-        .onConflictDoNothing();
-    }
-    return updateAttempt(
-      tx,
-      finalAttempt,
-      { state: 'completed', completedAt: deps.clock.now(), lockedUntil: null, payloadEnc: null },
-      'recorded',
-    );
-  });
+async function complete(deps: CheckoutDeps, attempt: Attempt): Promise<Attempt> {
+  return updateAttempt(
+    deps.db,
+    attempt,
+    { state: 'completed', completedAt: deps.clock.now(), lockedUntil: null, payloadEnc: null },
+    'recorded',
+  );
 }

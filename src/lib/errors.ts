@@ -19,6 +19,8 @@ export type ErrorCode =
   | 'CHECKOUT_IN_PROGRESS'
   | 'PAYMENT_UNCONFIRMED'
   | 'PAYMENT_PROVIDER_ERROR'
+  /** The membership can't do this now (e.g. change plan while a payment is past due). */
+  | 'MEMBERSHIP_STATE'
   | 'INTERNAL';
 
 export interface ErrorBody {

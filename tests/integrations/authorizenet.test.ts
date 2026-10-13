@@ -9,7 +9,6 @@ import {
   chargeRequest,
   classifyStatus,
   mapChargeResponse,
-  subscriptionRequest,
   type ChargeInput,
 } from '../../src/integrations/authorizenet/gateway';
 
@@ -115,37 +114,6 @@ describe('request bodies keep the XSD element order (08 §1, §2.1, §5)', () =>
       transactionRequest: Record<string, unknown>;
     };
     expect(body.transactionRequest).not.toHaveProperty('customerIP');
-  });
-
-  it('ARBCreateSubscription: subscription children in order', () => {
-    expect(
-      JSON.stringify(
-        subscriptionRequest({
-          refId: 'VFG0123456789ABCDEFR',
-          name: 'Voyage for Good Patron (monthly)',
-          invoiceNumber: 'VFG0123456789ABCDEFR',
-          amountCents: 2500,
-          intervalMonths: 1,
-          startDate: '2027-05-01',
-          profile: { customerProfileId: '500100', paymentProfileId: '500200' },
-        }),
-      ),
-    ).toBe(
-      JSON.stringify({
-        refId: 'VFG0123456789ABCDEFR',
-        subscription: {
-          name: 'Voyage for Good Patron (monthly)',
-          paymentSchedule: {
-            interval: { length: '1', unit: 'months' },
-            startDate: '2027-05-01',
-            totalOccurrences: '9999',
-          },
-          amount: '25.00',
-          order: { invoiceNumber: 'VFG0123456789ABCDEFR' },
-          profile: { customerProfileId: '500100', customerPaymentProfileId: '500200' },
-        },
-      }),
-    );
   });
 });
 
@@ -304,6 +272,34 @@ describe('charge outcomes (08 §2.4)', () => {
     expect(mapChargeResponse(res)).toEqual({ kind: 'error', code: 'E00114' });
   });
 
+  it('a duplicate or processor timeout with transId 0 stays unknown, never "not charged" (D47)', () => {
+    const errors = (code: string) => ({ errors: [{ errorCode: code }] });
+    expect(
+      mapChargeResponse(
+        envelope(
+          { responseCode: '3', transId: '0', ...errors('11') },
+          { messages: failed('E00027', 'x') },
+        ),
+      ),
+    ).toEqual({ kind: 'unknown', transId: null, reason: 'duplicate' });
+    expect(
+      mapChargeResponse(
+        envelope(
+          { responseCode: '3', transId: '0', ...errors('121') },
+          { messages: failed('E00027', 'x') },
+        ),
+      ),
+    ).toEqual({ kind: 'unknown', transId: null, reason: 'processor_timeout' });
+    expect(
+      mapChargeResponse(
+        envelope(
+          { responseCode: '2', transId: '0', ...errors('2') },
+          { messages: failed('E00027', 'x') },
+        ),
+      ),
+    ).toMatchObject({ kind: 'declined', transId: null });
+  });
+
   it('test mode (transId 0) is not a charge', () => {
     expect(
       mapChargeResponse(envelope({ responseCode: '1', transId: '0' }, { messages: ok })),
@@ -339,32 +335,113 @@ describe('charge outcomes (08 §2.4)', () => {
 });
 
 describe('other gateway calls', () => {
-  it('creates a subscription or reports the error code', async () => {
-    const created = new AuthorizeNetGateway(
-      client(fakeFetch(() => jsonResponse({ messages: ok, subscriptionId: '9001' }))),
+  const renewal = {
+    refId: 'VFR0123456789ABCDEF',
+    invoiceNumber: 'VFR0123456789ABCDEF',
+    description: 'Voyage for Good Patron (monthly) renewal 2027-05-01',
+    amountCents: 2500,
+    profile: { customerProfileId: '500100', paymentProfileId: '500200' },
+  };
+
+  it('charges a stored profile: profile instead of payment, children in XSD order (D46)', async () => {
+    const sent: string[] = [];
+    const gateway = new AuthorizeNetGateway(
+      client(
+        fakeFetch(
+          () =>
+            jsonResponse({
+              messages: ok,
+              transactionResponse: {
+                responseCode: '1',
+                transId: '60200000001',
+                authCode: 'AB12',
+                accountNumber: 'XXXX1111',
+                accountType: 'Visa',
+              },
+            }),
+          sent,
+        ),
+      ),
     );
-    const input = {
-      refId: 'R',
-      name: 'n',
-      invoiceNumber: 'I',
-      amountCents: 1000,
-      intervalMonths: 1 as const,
-      startDate: '2027-05-01',
-      profile: { customerProfileId: '1', paymentProfileId: '2' },
-    };
-    expect(await created.createSubscription(input)).toEqual({
-      kind: 'created',
-      subscriptionId: '9001',
+    expect(await gateway.chargeProfile(renewal)).toEqual({
+      kind: 'approved',
+      transId: '60200000001',
+      authCode: 'AB12',
+      profile: null,
+      accountNumber: 'XXXX1111',
+      accountType: 'Visa',
+    });
+    expect(sent[0]).toBe(
+      JSON.stringify({
+        createTransactionRequest: {
+          merchantAuthentication: { name: 'fake-login', transactionKey: 'fake-transaction-key' },
+          refId: 'VFR0123456789ABCDEF',
+          transactionRequest: {
+            transactionType: 'authCaptureTransaction',
+            amount: '25.00',
+            profile: {
+              customerProfileId: '500100',
+              paymentProfile: { paymentProfileId: '500200' },
+            },
+            order: {
+              invoiceNumber: 'VFR0123456789ABCDEF',
+              description: 'Voyage for Good Patron (monthly) renewal 2027-05-01',
+            },
+            transactionSettings: {
+              setting: [{ settingName: 'duplicateWindow', settingValue: '28800' }],
+            },
+          },
+        },
+      }),
+    );
+  });
+
+  it('maps a declined or duplicate profile charge like a checkout charge', async () => {
+    const declined = new AuthorizeNetGateway(
+      client(
+        fakeFetch(() =>
+          jsonResponse({
+            messages: failed('E00027', 'The transaction was unsuccessful.'),
+            transactionResponse: {
+              responseCode: '2',
+              transId: '60200000002',
+              errors: [{ errorCode: '2' }],
+            },
+          }),
+        ),
+      ),
+    );
+    expect(await declined.chargeProfile(renewal)).toMatchObject({
+      kind: 'declined',
+      cardProblem: true,
     });
 
-    const dup = new AuthorizeNetGateway(
-      client(fakeFetch(() => jsonResponse({ messages: failed('E00012', 'Duplicate') }))),
+    const duplicate = new AuthorizeNetGateway(
+      client(
+        fakeFetch(() =>
+          jsonResponse({
+            messages: failed('E00027', 'A duplicate transaction has been submitted.'),
+            transactionResponse: {
+              responseCode: '3',
+              transId: '60200000001',
+              errors: [{ errorCode: '11' }],
+            },
+          }),
+        ),
+      ),
     );
-    expect(await dup.createSubscription(input)).toEqual({ kind: 'error', code: 'E00012' });
+    expect(await duplicate.chargeProfile(renewal)).toEqual({
+      kind: 'unknown',
+      transId: '60200000001',
+      reason: 'duplicate',
+    });
+  });
 
-    // "Ok" without an id: it may exist, so it is unknown, never "not created" (D37).
-    const noId = new AuthorizeNetGateway(client(fakeFetch(() => jsonResponse({ messages: ok }))));
-    await expect(noId.createSubscription(input)).rejects.toBeInstanceOf(GatewayUnknownOutcomeError);
+  it('has no way to create an ARB subscription any more (D46)', () => {
+    const gateway = new AuthorizeNetGateway(
+      client(fakeFetch(() => jsonResponse({ messages: ok }))),
+    );
+    expect('createSubscription' in gateway).toBe(false);
   });
 
   it.each([

@@ -7,7 +7,6 @@ import { loadConfig } from './config/env';
 import { createDb, type Db } from './db/client';
 import { AuthorizeNetGateway } from './integrations/authorizenet/gateway';
 import { DevFileMailer, LogMailer } from './integrations/mail';
-import { runDueJobs } from './jobs';
 import { log } from './lib/log';
 import { systemClock } from './lib/time';
 
@@ -40,21 +39,8 @@ const app = createApp({
   gateway,
 });
 
-// The retry queue (D36): e.g. recurring billing that Authorize.Net wasn't ready for at
-// checkout. Production calls runDueJobs from a cron route (M2.5); locally the server does it.
-const JOB_INTERVAL_MS = 30_000;
-if (config.APP_ENV === 'development') {
-  let running = false;
-  setInterval(() => {
-    if (running) return;
-    running = true;
-    runDueJobs({ db, clock: systemClock, gateway })
-      .catch((error: unknown) => log.error('Job run failed', { error }))
-      .finally(() => {
-        running = false;
-      });
-  }, JOB_INTERVAL_MS);
-}
+// Renewals (D46) run from the cron route `GET /v1/cron/billing`, never on a timer here: every
+// local run charges the Authorize.Net sandbox, so a person starts it (with the user's OK).
 
 // Accept.js only works on HTTPS pages, so the sandbox kit needs local HTTPS: point these two
 // variables at a self-signed certificate (docs/09-sandbox-checkout-test.md). Local only.

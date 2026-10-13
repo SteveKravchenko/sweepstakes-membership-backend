@@ -4,9 +4,8 @@ import {
   type ChargeOutcome,
   type FoundTransaction,
   type PaymentGateway,
+  type ProfileChargeInput,
   type ProfileIds,
-  type SubscriptionInput,
-  type SubscriptionOutcome,
   type TransactionDetails,
 } from '../../src/integrations/authorizenet/gateway';
 
@@ -25,24 +24,34 @@ export interface LedgerEntry {
  */
 export class FakeGateway implements PaymentGateway {
   readonly charges: ChargeInput[] = [];
-  readonly subscriptions: SubscriptionInput[] = [];
+  /** Renewal charges on stored profiles (D46). */
+  readonly profileCharges: ProfileChargeInput[] = [];
   readonly profileRecoveries: string[] = [];
   readonly lookups: string[] = [];
   readonly profileLookups: string[] = [];
+  readonly cancelledSubscriptions: string[] = [];
   #seq = 0;
-  /** Subscriptions "on file" per customer profile (what getCustomerProfile would list). */
+  /** ARB subscriptions "on file" per customer profile (legacy, D46 handover). */
   #byProfile = new Map<string, string[]>();
+  #subscriptionStatus = new Map<string, string>();
 
   /** Transactions the lookup can find (e.g. a charge whose answer we "lost"). */
   ledger: LedgerEntry[] = [];
 
   onCharge: Respond<ChargeInput, ChargeOutcome> = () => this.approve();
-  onSubscribe: Respond<SubscriptionInput, SubscriptionOutcome> = () => this.created();
+  onProfileCharge: Respond<ProfileChargeInput, ChargeOutcome> = () =>
+    this.approve({ profile: null });
   onProfileRecovery: Respond<string, ProfileIds | null> = () => null;
-  /** Default: the subscriptions created for that profile. Throw to simulate a failed call. */
+  /** Default: the subscriptions put on that profile. Throw to simulate a failed call. */
   onProfileSubscriptions: Respond<string, string[]> = (id) => this.#byProfile.get(id) ?? [];
   /** ARBGetSubscriptionStatus; null = the call failed. */
-  onSubscriptionStatus: Respond<string, string | null> = () => 'active';
+  onSubscriptionStatus: Respond<string, string | null> = (id) =>
+    this.#subscriptionStatus.get(id) ?? 'active';
+  /** ARBCancelSubscription. */
+  onCancelSubscription: Respond<string, { ok: boolean; code: string | null }> = (id) => {
+    this.#subscriptionStatus.set(id, 'canceled');
+    return { ok: true, code: null };
+  };
   /** Default: search the ledger. Throw here to simulate a failed lookup. */
   onLookup: Respond<string, FoundTransaction[]> = (invoiceNumber) =>
     this.ledger
@@ -52,17 +61,23 @@ export class FakeGateway implements PaymentGateway {
   /** Back to the default behaviour (approve everything) with empty call logs. */
   reset(): void {
     this.charges.length = 0;
-    this.subscriptions.length = 0;
+    this.profileCharges.length = 0;
     this.profileRecoveries.length = 0;
     this.lookups.length = 0;
     this.profileLookups.length = 0;
+    this.cancelledSubscriptions.length = 0;
     this.ledger = [];
     this.#byProfile.clear();
+    this.#subscriptionStatus.clear();
     this.onCharge = () => this.approve();
-    this.onSubscribe = () => this.created();
+    this.onProfileCharge = () => this.approve({ profile: null });
     this.onProfileRecovery = () => null;
     this.onProfileSubscriptions = (id) => this.#byProfile.get(id) ?? [];
-    this.onSubscriptionStatus = () => 'active';
+    this.onSubscriptionStatus = (id) => this.#subscriptionStatus.get(id) ?? 'active';
+    this.onCancelSubscription = (id) => {
+      this.#subscriptionStatus.set(id, 'canceled');
+      return { ok: true, code: null };
+    };
     this.onLookup = (invoiceNumber) =>
       this.ledger
         .filter((t) => t.invoiceNumber === invoiceNumber)
@@ -82,13 +97,23 @@ export class FakeGateway implements PaymentGateway {
     };
   }
 
-  created(): SubscriptionOutcome {
-    return { kind: 'created', subscriptionId: `SUB${++this.#seq}` };
+  decline(): ChargeOutcome {
+    return {
+      kind: 'declined',
+      transId: `6090${String(++this.#seq).padStart(7, '0')}`,
+      reasonCode: '2',
+      cardProblem: true,
+    };
   }
 
   async chargeWithNewProfile(input: ChargeInput): Promise<ChargeOutcome> {
     this.charges.push(input);
     return this.onCharge(input);
+  }
+
+  async chargeProfile(input: ProfileChargeInput): Promise<ChargeOutcome> {
+    this.profileCharges.push(input);
+    return this.onProfileCharge(input);
   }
 
   getTransactionDetails(transId: string): Promise<TransactionDetails | null> {
@@ -113,18 +138,11 @@ export class FakeGateway implements PaymentGateway {
     return this.onProfileRecovery(transId);
   }
 
-  async createSubscription(input: SubscriptionInput): Promise<SubscriptionOutcome> {
-    this.subscriptions.push(input);
-    const outcome = await this.onSubscribe(input);
-    if (outcome.kind === 'created')
-      this.addProfileSubscription(input.profile, outcome.subscriptionId);
-    return outcome;
-  }
-
-  /** Puts a subscription on a profile (e.g. one whose create answer was "lost"). */
-  addProfileSubscription(profile: ProfileIds, subscriptionId: string): void {
+  /** Puts a legacy ARB subscription on a profile (D46 handover tests). */
+  addProfileSubscription(profile: ProfileIds, subscriptionId: string, status = 'active'): void {
     const ids = this.#byProfile.get(profile.customerProfileId) ?? [];
     this.#byProfile.set(profile.customerProfileId, [...ids, subscriptionId]);
+    this.#subscriptionStatus.set(subscriptionId, status);
   }
 
   async findProfileSubscriptions(customerProfileId: string): Promise<string[]> {
@@ -132,8 +150,9 @@ export class FakeGateway implements PaymentGateway {
     return this.onProfileSubscriptions(customerProfileId);
   }
 
-  cancelSubscription(): Promise<{ ok: boolean; code: string | null }> {
-    return Promise.resolve({ ok: true, code: null });
+  async cancelSubscription(subscriptionId: string): Promise<{ ok: boolean; code: string | null }> {
+    this.cancelledSubscriptions.push(subscriptionId);
+    return this.onCancelSubscription(subscriptionId);
   }
 
   async getSubscriptionStatus(subscriptionId: string): Promise<string | null> {
