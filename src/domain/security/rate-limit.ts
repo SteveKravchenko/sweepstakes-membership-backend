@@ -1,0 +1,63 @@
+/**
+ * Fixed-window rate limits stored in Postgres (REQ-SEC-8). No new external service (04 §11).
+ * Keys never contain raw PII: callers pass an HMAC of the email or IP (see `rateLimitKey`).
+ */
+import { sql } from 'drizzle-orm';
+import type { Db } from '../../db/client';
+import { lookupHmac } from '../../lib/crypto';
+import { ApiError } from '../../lib/errors';
+
+export interface RateLimitRule {
+  /** Max requests per window. */
+  limit: number;
+  windowSeconds: number;
+}
+
+export const RATE_LIMITS = {
+  /** Password login attempts (D40). */
+  loginPerEmail: { limit: 10, windowSeconds: 15 * 60 },
+  loginPerIp: { limit: 30, windowSeconds: 15 * 60 },
+  /** "Forgot password" emails. */
+  passwordEmailPerEmail: { limit: 5, windowSeconds: 15 * 60 },
+  passwordEmailPerIp: { limit: 20, windowSeconds: 15 * 60 },
+  /** Setting a password from a link. */
+  passwordResetPerIp: { limit: 30, windowSeconds: 15 * 60 },
+  /** Logged-in password change. */
+  passwordChangePerMember: { limit: 10, windowSeconds: 15 * 60 },
+  checkoutPerIp: { limit: 20, windowSeconds: 60 * 60 },
+} as const satisfies Record<string, RateLimitRule>;
+
+/** `scope:<hmac>`; the same value always maps to the same key, without storing it. */
+export function rateLimitKey(lookupKey: Buffer, scope: string, value: string): string {
+  return `${scope}:${lookupHmac(lookupKey, 'rate-limit', value).slice(0, 32)}`;
+}
+
+/** Counts one hit atomically and returns true if it is within the limit. */
+export async function hit(db: Db, key: string, rule: RateLimitRule, now: Date): Promise<boolean> {
+  const at = now.toISOString();
+  const result = await db.execute(sql`
+    insert into app.rate_limits as r (key, window_start_at, count)
+    values (${key}, ${at}::timestamptz, 1)
+    on conflict (key) do update set
+      window_start_at = case
+        when r.window_start_at <= ${at}::timestamptz - make_interval(secs => ${rule.windowSeconds})
+        then ${at}::timestamptz else r.window_start_at end,
+      count = case
+        when r.window_start_at <= ${at}::timestamptz - make_interval(secs => ${rule.windowSeconds})
+        then 1 else r.count + 1 end
+    returning count`);
+  const count = Number(rowsOf<{ count: number | string }>(result)[0]?.count ?? Infinity);
+  return count <= rule.limit;
+}
+
+export async function enforce(db: Db, key: string, rule: RateLimitRule, now: Date): Promise<void> {
+  if (!(await hit(db, key, rule, now))) {
+    throw new ApiError(429, 'RATE_LIMITED', 'Too many attempts. Please wait a few minutes.');
+  }
+}
+
+/** postgres.js returns an array; PGlite returns `{ rows }`. */
+export function rowsOf<T>(result: unknown): T[] {
+  if (Array.isArray(result)) return result as T[];
+  return (result as { rows?: T[] }).rows ?? [];
+}

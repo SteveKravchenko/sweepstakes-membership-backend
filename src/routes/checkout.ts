@@ -1,0 +1,75 @@
+import { Hono } from 'hono';
+import type { AppDeps } from '../app';
+import {
+  CHECKOUT_SESSION_TTL_DAYS,
+  createSession,
+  findSessionMember,
+  sendWelcomePasswordLink,
+} from '../domain/auth';
+import { checkoutBody, IDEMPOTENCY_KEY } from '../domain/checkout/input';
+import { runCheckout } from '../domain/checkout/service';
+import { enforce, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit';
+import { clientIp, readJson, readSessionCookie, setSessionCookie, type AppEnv } from '../http';
+import { ApiError } from '../lib/errors';
+import { log } from '../lib/log';
+import { authDepsFrom } from './auth';
+
+/**
+ * POST /v1/checkout (04 §6). The form sends an `Idempotency-Key` created when it loads.
+ * Same key = same purchase: repeats never charge twice (T26). After a final error
+ * (declined, validation…) the form makes a new key; after PAYMENT_UNCONFIRMED or
+ * CHECKOUT_IN_PROGRESS it retries with the SAME key.
+ */
+export function checkoutRoutes(deps: AppDeps): Hono<AppEnv> {
+  const { db, clock, config, gateway } = deps;
+  const routes = new Hono<AppEnv>();
+
+  routes.post('/checkout', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const idempotencyKey = c.req.header('Idempotency-Key') ?? '';
+    if (!IDEMPOTENCY_KEY.test(idempotencyKey)) {
+      throw new ApiError(
+        400,
+        'VALIDATION',
+        'Idempotency-Key header is required (a UUID created when the form loads).',
+        'Idempotency-Key',
+      );
+    }
+    const input = await readJson(c, checkoutBody);
+    const ip = clientIp(c);
+    await enforce(
+      db,
+      rateLimitKey(config.LOOKUP_HMAC_KEY, 'checkout-ip', ip),
+      RATE_LIMITS.checkoutPerIp,
+      clock.now(),
+    );
+
+    const userAgent = c.req.header('User-Agent');
+    const session = await findSessionMember(db, readSessionCookie(c), clock.now());
+    const { memberId, body } = await runCheckout({ db, clock, config, gateway }, input, {
+      idempotencyKey,
+      ip,
+      userAgent,
+      sessionMemberId: session?.memberId ?? null,
+    });
+
+    // A new account is logged in right away (REQ-AUTH-1), for a short time until the email is
+    // proven: the emailed link sets the password and verifies it (D24, D40). A returning member
+    // was already logged in to get here. A mail problem never fails a purchase.
+    if (session?.memberId !== memberId) {
+      const created = await createSession(db, memberId, userAgent, clock.now(), {
+        ttlDays: CHECKOUT_SESSION_TTL_DAYS,
+      });
+      setSessionCookie(c, created.token, created.expiresAt);
+    }
+    if (body.status === 'active') {
+      // Held payments get nothing until approved (D27).
+      await sendWelcomePasswordLink(authDepsFrom(deps), memberId, clock.now()).catch(
+        (error: unknown) => log.error('Set-password email failed', { memberId, error }),
+      );
+    }
+    return c.json(body, body.status === 'active' ? 201 : 202);
+  });
+
+  return routes;
+}

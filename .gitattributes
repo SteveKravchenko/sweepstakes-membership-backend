@@ -1,0 +1,5 @@
+# Keep LF in the repo on every OS (this machine has core.autocrlf=true).
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.pdf binary
