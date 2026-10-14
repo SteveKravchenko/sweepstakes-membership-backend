@@ -7,6 +7,14 @@ import { isKnownConsentVersion } from './consents.js';
 
 const ticked = z.literal(true, { error: 'must be checked' });
 
+/** An Accept.js payment nonce (checkout and card update). Card data never reaches us. */
+export const acceptNonce = z.object({
+  dataDescriptor: z.literal('COMMON.ACCEPT.INAPP.PAYMENT', {
+    error: 'is not an Accept.js payment nonce',
+  }),
+  dataValue: z.string().min(1).max(8192),
+});
+
 export const checkoutBody = z.object({
   /** `?tier=` from the membership page (K4). */
   tier: z
@@ -24,14 +32,7 @@ export const checkoutBody = z.object({
     recurringAuth: ticked,
   }),
   /** Accept.js nonce. Card data never reaches this server (REQ-CHK-2). */
-  payment: z.object({
-    opaqueData: z.object({
-      dataDescriptor: z.literal('COMMON.ACCEPT.INAPP.PAYMENT', {
-        error: 'is not an Accept.js payment nonce',
-      }),
-      dataValue: z.string().min(1).max(8192),
-    }),
-  }),
+  payment: z.object({ opaqueData: acceptNonce }),
 });
 
 export type CheckoutInput = z.output<typeof checkoutBody>;

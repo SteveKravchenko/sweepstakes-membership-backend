@@ -20,7 +20,7 @@
  * Hardened after an independent review (D47).
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { and, eq, inArray, isNull, lt, lte, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
 import { findTier, getCurrentSweepstakes } from '../../db/queries/catalog.js';
 import {
@@ -243,7 +243,8 @@ export function fixWindowEnd(windowStartDate: string, policy: BillingPolicy): Da
 /**
  * The fix window starts on the day of the first failed charge (A10). Normally that is the due
  * date; if our daily run was late, it is the later day the charge actually failed, so a member
- * never loses days of the window to an outage.
+ * never loses days of the window to an outage; for a paid charge voided later, the day we
+ * learned it (03 §2, D47).
  */
 export async function fixWindowStart(
   db: Db | Tx,
@@ -261,8 +262,19 @@ export async function fixWindowStart(
       ),
     );
   const failedAt = first?.at ?? first?.done;
-  const failedDay = failedAt ? ctDate(failedAt) : dueDate;
-  return failedDay > dueDate ? failedDay : dueDate;
+  const voided = await db
+    .select({ at: payments.voidedAt })
+    .from(payments)
+    .where(
+      and(
+        eq(payments.membershipId, membershipId),
+        eq(payments.dueDate, dueDate),
+        isNotNull(payments.voidedAt),
+      ),
+    );
+  const days = [dueDate, ...(failedAt ? [ctDate(failedAt)] : [])];
+  for (const v of voided) if (v.at) days.push(ctDate(v.at));
+  return days.sort().at(-1)!;
 }
 
 // ---------------------------------------------------------------------------
@@ -894,6 +906,96 @@ export async function resolveTry(deps: BillingDeps, attemptId: string): Promise<
   }
 }
 
+/**
+ * Resolves a try whose answer was lost, when Authorize.Net names the transaction (webhook,
+ * M2.3): no need to wait for the invoice search. The transaction is read back by id and must
+ * carry this try's invoice; anything unclear leaves the try to the daily lookup. Never charges.
+ */
+export async function resolveTryWithTransaction(
+  deps: BillingDeps,
+  attemptId: string,
+  transId: string,
+): Promise<TryResult> {
+  try {
+    const claimed = await claimTry(deps, attemptId, 'charging');
+    if (!claimed) return { kind: 'skipped', reason: 'busy_or_done' };
+    const release = async (): Promise<TryResult> => {
+      await guardedUpdate(deps.db, claimed, { lockedUntil: null });
+      return { kind: 'unknown', attemptId: claimed.id };
+    };
+    // Never called: nothing was charged, and the daily run ends it.
+    if (!claimed.chargeAttemptedAt) return release();
+    const details = await deps.gateway.getTransactionDetails(transId).catch(() => null);
+    if (!details || details.invoiceNumber !== claimed.invoiceNumber) return release();
+
+    const card = { accountNumber: details.accountNumber, accountType: details.accountType };
+    switch (details.outcome) {
+      case 'charged':
+        // The money moved when the call was made (review D47).
+        return applyOutcome(
+          deps,
+          claimed,
+          { kind: 'approved', transId, authCode: null, profile: null, ...card },
+          { approvedAt: claimed.chargeAttemptedAt },
+        );
+      case 'held':
+        return applyOutcome(deps, claimed, {
+          kind: 'held_for_review',
+          transId,
+          profile: null,
+          ...card,
+        });
+      case 'not_charged':
+        return applyOutcome(deps, claimed, {
+          kind: 'declined',
+          transId,
+          reasonCode: 'WEBHOOK',
+          cardProblem: true,
+        });
+      default:
+        return release();
+    }
+  } catch (error) {
+    if (!(error instanceof LeaseLostError)) throw error;
+    return { kind: 'skipped', reason: 'lease_lost' };
+  }
+}
+
+/**
+ * A try ended `failed` because a lookup found nothing, but Authorize.Net now proves its invoice
+ * was charged (webhook, review of D51). The daily run would take a `failed` try over with a new
+ * invoice and charge again, so the proof is applied first: the try goes back to `charging` and
+ * is resolved from the transaction. If another try for that due date is already open or paid,
+ * both may have charged: `conflict` (the caller raises an ALERT; a person refunds one).
+ */
+export async function reviveFailedTry(
+  deps: BillingDeps,
+  attemptId: string,
+  transId: string,
+): Promise<TryResult | { kind: 'conflict' }> {
+  try {
+    const [revived] = await deps.db
+      .update(renewalAttempts)
+      .set({ state: 'charging', lockedUntil: null, errorCode: null, completedAt: null })
+      .where(
+        and(
+          eq(renewalAttempts.id, attemptId),
+          eq(renewalAttempts.state, 'failed'),
+          isNotNull(renewalAttempts.chargeAttemptedAt),
+        ),
+      )
+      .returning({ id: renewalAttempts.id });
+    if (!revived) return { kind: 'skipped', reason: 'busy_or_done' };
+  } catch (error) {
+    const e = error as { code?: string; cause?: { code?: string } };
+    // renewal_attempts_one_open_per_due: another try for this due date is open or paid.
+    if ((e.code ?? e.cause?.code) === '23505') return { kind: 'conflict' };
+    throw error;
+  }
+  log.warn('Renewal try marked failed was charged after all; applying the charge', { attemptId });
+  return resolveTryWithTransaction(deps, attemptId, transId);
+}
+
 async function lookUpTry(deps: BillingDeps, attemptId: string): Promise<TryResult> {
   const now = deps.clock.now();
   const claimed = await claimTry(deps, attemptId, 'charging');
@@ -1045,6 +1147,121 @@ export async function resolveHeldTry(deps: BillingDeps, attemptId: string): Prom
     if (!(error instanceof LeaseLostError)) throw error;
     return { kind: 'skipped', reason: 'lease_lost' };
   }
+}
+
+// ---------------------------------------------------------------------------
+// A paid renewal voided later (webhook, M2.3)
+// ---------------------------------------------------------------------------
+
+export type VoidResult = 'past_due' | 'already' | 'review';
+
+/**
+ * A renewal or fix charge voided in Authorize.Net after we recorded it is a failed charge
+ * (03 §2): the payment no longer counts, its try counts as declined (so a retry or fix for that
+ * due date may run), and the membership goes back to past due on that due date with one cycle
+ * less paid; the fix window starts the day we learned it (D47, `fixWindowStart`). Done only while
+ * the membership stands exactly where this charge left it and the charge didn't switch monthly ↔
+ * annual (the earlier schedule isn't recorded); otherwise an ALERT and a person decides.
+ */
+export async function voidRenewalCharge(
+  deps: { db: Db; clock: Clock },
+  paymentId: string,
+  learnedAt: Date,
+  /** `voided` (void webhook) or `error` (failed to settle, found by reconciliation, T38). */
+  as: 'voided' | 'error' = 'voided',
+): Promise<VoidResult> {
+  return deps.db.transaction(async (tx) => {
+    const [p] = await tx.select().from(payments).where(eq(payments.id, paymentId)).for('update');
+    if (!p || (p.kind !== 'recurring' && p.kind !== 'recovery')) {
+      throw new Error('voidRenewalCharge: not a renewal charge');
+    }
+    if (p.status === 'voided' || p.status === 'error') return 'already';
+    const [m] = await tx
+      .select()
+      .from(memberships)
+      .where(eq(memberships.id, p.membershipId))
+      .for('update');
+
+    // The money didn't move: never counts again, whatever happens to the membership.
+    await tx.update(payments).set({ status: as, voidedAt: learnedAt }).where(eq(payments.id, p.id));
+    const [attempt] = await tx
+      .select()
+      .from(renewalAttempts)
+      .where(eq(renewalAttempts.paymentId, p.id))
+      .for('update');
+    if (attempt?.state === 'approved') {
+      await tx
+        .update(renewalAttempts)
+        .set({
+          state: 'declined',
+          errorCode: as === 'voided' ? 'VOIDED' : 'NOT_SETTLED',
+          lockedUntil: null,
+        })
+        .where(eq(renewalAttempts.id, attempt.id));
+    }
+
+    const charges = await tx
+      .select()
+      .from(payments)
+      .where(
+        and(
+          eq(payments.membershipId, p.membershipId),
+          inArray(payments.kind, ['initial', 'recurring', 'recovery']),
+          inArray(payments.status, ['captured', 'settled']),
+        ),
+      );
+    const later = charges.some((c) => c.periodStartAt! > p.periodStartAt!);
+    const previous = charges
+      .filter((c) => c.periodStartAt! < p.periodStartAt!)
+      .sort((a, b) => b.periodStartAt!.getTime() - a.periodStartAt!.getTime())[0];
+    const standsHere =
+      m?.billingOwner === 'backend' &&
+      m.status === 'active' &&
+      m.nextBillingDate === ctDate(p.periodEndAt!) &&
+      m.billingPeriod === p.billingPeriod &&
+      m.billingCyclesPaid >= 2;
+    if (!m || !standsHere || later || !previous || previous.billingPeriod !== p.billingPeriod) {
+      log.error('ALERT: a paid renewal was voided; the membership needs a person to decide', {
+        membershipId: p.membershipId,
+        paymentId: p.id,
+      });
+      return 'review';
+    }
+
+    await tx
+      .update(memberships)
+      .set({
+        status: 'past_due',
+        pastDueDate: p.dueDate,
+        nextBillingDate: p.dueDate,
+        billingCyclesPaid: m.billingCyclesPaid - 1,
+        currentPeriodStartAt: previous.periodStartAt,
+        currentPeriodEndAt: p.periodStartAt,
+      })
+      .where(eq(memberships.id, m.id));
+    await tx.insert(membershipChanges).values({
+      membershipId: m.id,
+      type: 'status',
+      fromValue: { status: 'active' },
+      toValue: { status: 'past_due', pastDueDate: p.dueDate },
+      effectiveAt: learnedAt,
+      actor: 'system',
+      reason:
+        as === 'voided'
+          ? 'paid renewal voided in Authorize.Net'
+          : 'paid renewal failed to settle in Authorize.Net',
+    });
+    await tx
+      .insert(outbox)
+      .values({
+        type: 'email.payment_failed',
+        payload: { membershipId: m.id, dueDate: p.dueDate },
+        dedupeKey: `email.payment_failed:${m.id}:${p.dueDate}:${as}`,
+      })
+      .onConflictDoNothing();
+    log.warn('Paid renewal voided: past due again, fix window from today', { membershipId: m.id });
+    return 'past_due';
+  });
 }
 
 // ---------------------------------------------------------------------------

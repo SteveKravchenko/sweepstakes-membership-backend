@@ -205,3 +205,27 @@ describe('fail closed on hosted deployments (security review, D49)', () => {
     );
   });
 });
+
+describe('webhook signature key (M2.3)', () => {
+  it('must be the 128-character hex key, and is never echoed', () => {
+    const key = randomBytes(64).toString('hex').toUpperCase();
+    expect(loadConfig({ ...valid(), ANET_SIGNATURE_KEY: key }).ANET_SIGNATURE_KEY).toBe(key);
+    let message = '';
+    try {
+      loadConfig({ ...valid(), ANET_SIGNATURE_KEY: 'not-a-signature-key' });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toMatch(/ANET_SIGNATURE_KEY must be the 128-character hex Signature Key/);
+    expect(message).not.toContain('not-a-signature-key');
+  });
+});
+
+describe('email tool (M2.6, E1)', () => {
+  it('only the no-op adapter until the tool is built: a named tool fails at start', () => {
+    expect(loadConfig(valid()).EMAILTOOL_PROVIDER).toBe('noop');
+    expect(() => loadConfig({ ...valid(), EMAILTOOL_PROVIDER: 'mailchimp' })).toThrow(
+      /EMAILTOOL_PROVIDER/,
+    );
+  });
+});

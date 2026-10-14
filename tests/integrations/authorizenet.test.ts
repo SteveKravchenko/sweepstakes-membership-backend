@@ -617,3 +617,235 @@ describe('status classification (R2)', () => {
     expect(classifyStatus(status)).toBe(outcome);
   });
 });
+
+describe('reconciliation reads (M2.5)', () => {
+  it('lists unsettled and settled transactions with invoice, time, amount and ARB subscription', async () => {
+    const gateway = new AuthorizeNetGateway(
+      client(
+        fakeFetch((body) => {
+          if ('getUnsettledTransactionListRequest' in body) {
+            return jsonResponse({
+              messages: ok,
+              transactions: [
+                {
+                  transId: '11',
+                  invoiceNumber: 'VFG1',
+                  transactionStatus: 'capturedPendingSettlement',
+                  submitTimeUTC: '2027-04-10T15:00:00Z',
+                  settleAmount: 25,
+                },
+              ],
+            });
+          }
+          if ('getSettledBatchListRequest' in body) {
+            return jsonResponse({ messages: ok, batchList: [{ batchId: 'B1' }] });
+          }
+          return jsonResponse({
+            messages: ok,
+            transactions: [
+              {
+                transId: '12',
+                transactionStatus: 'settledSuccessfully',
+                submitTimeUTC: '2027-04-09T15:00:00',
+                settleAmount: '10.00',
+                subscription: { id: 'SUB-1', payNum: 2 },
+              },
+            ],
+          });
+        }),
+      ),
+    );
+    const listed = await gateway.listTransactions(
+      new Date('2027-04-07T00:00:00Z'),
+      new Date('2027-04-10T16:00:00Z'),
+    );
+    expect(listed).toEqual([
+      {
+        transId: '11',
+        status: 'capturedPendingSettlement',
+        outcome: 'charged',
+        invoiceNumber: 'VFG1',
+        submittedAt: new Date('2027-04-10T15:00:00Z'),
+        amountCents: 2500,
+        subscriptionId: null,
+      },
+      {
+        transId: '12',
+        status: 'settledSuccessfully',
+        outcome: 'charged',
+        invoiceNumber: null,
+        submittedAt: new Date('2027-04-09T15:00:00Z'),
+        amountCents: 1000,
+        subscriptionId: 'SUB-1',
+      },
+    ]);
+  });
+
+  it('reads the webhooks with a GET and Basic auth; a failed read throws', async () => {
+    const calls: { url: string; method?: string; auth?: string | null }[] = [];
+    const rest = (status: number) =>
+      new AuthorizeNetGateway(
+        client((url, init) => {
+          calls.push({
+            url: url instanceof Request ? url.url : url.toString(),
+            method: init?.method,
+            auth: new Headers(init?.headers).get('Authorization'),
+          });
+          return Promise.resolve(
+            jsonResponse(
+              [
+                {
+                  webhookId: 'W1',
+                  url: 'https://staging.example.test/v1/webhooks/authorize-net',
+                  status: 'inactive',
+                },
+              ],
+              { status },
+            ),
+          );
+        }),
+      );
+    expect(await rest(200).listWebhooks()).toEqual([
+      { url: 'https://staging.example.test/v1/webhooks/authorize-net', status: 'inactive' },
+    ]);
+    expect(calls[0]).toEqual({
+      url: 'https://apitest.authorize.net/rest/v1/webhooks',
+      method: 'GET',
+      auth: `Basic ${Buffer.from('fake-login:fake-transaction-key').toString('base64')}`,
+    });
+    await expect(rest(500).listWebhooks()).rejects.toBeInstanceOf(GatewayUnknownOutcomeError);
+  });
+});
+
+interface UpdateBody {
+  paymentProfile: { billTo: Record<string, string> };
+  validationMode: string;
+}
+
+describe('card update calls (REQ-SUB-3, 08 §8)', () => {
+  const ids = { customerProfileId: '500100', paymentProfileId: '500200' };
+  const stored = {
+    paymentProfile: {
+      customerType: 'individual',
+      billTo: {
+        firstName: 'Test',
+        lastName: 'Member',
+        company: 'Synthetic Co',
+        address: '1 Old Rd',
+        city: 'Austin',
+        state: 'TX',
+        zip: '78701',
+        country: 'US',
+        phoneNumber: '(512) 555-0100',
+      },
+      customerProfileId: '500100',
+      customerPaymentProfileId: '500200',
+      defaultPaymentProfile: true,
+      payment: { creditCard: { cardNumber: 'XXXX1111', expirationDate: 'XXXX', cardType: 'Visa' } },
+    },
+  };
+
+  it('reads the stored profile (masked card, billTo); E00040 = gone; any other failure throws', async () => {
+    const sent: string[] = [];
+    const gateway = new AuthorizeNetGateway(
+      client(fakeFetch(() => jsonResponse({ messages: ok, ...stored }), sent)),
+    );
+    expect(await gateway.getPaymentProfile(ids)).toEqual({
+      customerType: 'individual',
+      billTo: stored.paymentProfile.billTo,
+      defaultPaymentProfile: true,
+      accountNumber: 'XXXX1111',
+      accountType: 'Visa',
+    });
+    const read = JSON.parse(sent[0]!) as { getCustomerPaymentProfileRequest: object };
+    expect(Object.keys(read.getCustomerPaymentProfileRequest)).toEqual([
+      'merchantAuthentication',
+      'customerProfileId',
+      'customerPaymentProfileId',
+    ]);
+
+    const gone = new AuthorizeNetGateway(
+      client(
+        fakeFetch(() =>
+          jsonResponse({ messages: failed('E00040', 'The record cannot be found.') }),
+        ),
+      ),
+    );
+    expect(await gone.getPaymentProfile(ids)).toBeNull();
+    const broken = new AuthorizeNetGateway(
+      client(fakeFetch(() => jsonResponse({ messages: failed('E00001', 'An error occurred.') }))),
+    );
+    await expect(broken.getPaymentProfile(ids)).rejects.toBeInstanceOf(GatewayUnknownOutcomeError);
+  });
+
+  it('update: everything resent in XSD order, liveMode; Ok / E00027 / other codes mapped', async () => {
+    const sent: string[] = [];
+    const answers = [
+      { messages: ok },
+      { messages: failed('E00027', 'The transaction was unsuccessful.') },
+      { messages: failed('E00114', 'Invalid OTS Token.') },
+    ];
+    const gateway = new AuthorizeNetGateway(
+      client(fakeFetch(() => jsonResponse(answers.shift()), sent)),
+    );
+    const previous = (await new AuthorizeNetGateway(
+      client(fakeFetch(() => jsonResponse({ messages: ok, ...stored }))),
+    ).getPaymentProfile(ids))!;
+    const input = {
+      profile: ids,
+      previous,
+      billTo: {
+        firstName: 'Test',
+        lastName: 'Member',
+        address: '1 Test St',
+        city: 'Austin',
+        state: 'TX',
+        zip: '78701',
+      },
+      opaqueData: { dataDescriptor: 'COMMON.ACCEPT.INAPP.PAYMENT', dataValue: 'nonce-value' },
+    };
+    expect(await gateway.updatePaymentProfile(input)).toEqual({ kind: 'updated' });
+    expect(await gateway.updatePaymentProfile(input)).toEqual({ kind: 'declined', code: 'E00027' });
+    expect(await gateway.updatePaymentProfile(input)).toEqual({ kind: 'error', code: 'E00114' });
+
+    const body = (JSON.parse(sent[0]!) as { updateCustomerPaymentProfileRequest: UpdateBody })
+      .updateCustomerPaymentProfileRequest;
+    expect(Object.keys(body)).toEqual([
+      'merchantAuthentication',
+      'customerProfileId',
+      'paymentProfile',
+      'validationMode',
+    ]);
+    expect(Object.keys(body.paymentProfile)).toEqual([
+      'customerType',
+      'billTo',
+      'payment',
+      'defaultPaymentProfile',
+      'customerPaymentProfileId',
+    ]);
+    // Received fields we don't hold (company, phone) are resent; the address is ours.
+    expect(body.paymentProfile.billTo).toEqual({
+      firstName: 'Test',
+      lastName: 'Member',
+      company: 'Synthetic Co',
+      address: '1 Test St',
+      city: 'Austin',
+      state: 'TX',
+      zip: '78701',
+      country: 'US',
+      phoneNumber: '(512) 555-0100',
+    });
+    expect(Object.keys(body.paymentProfile.billTo)).toEqual([
+      'firstName',
+      'lastName',
+      'company',
+      'address',
+      'city',
+      'state',
+      'zip',
+      'country',
+      'phoneNumber',
+    ]);
+    expect(body.validationMode).toBe('liveMode');
+  });
+});

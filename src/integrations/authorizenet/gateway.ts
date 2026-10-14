@@ -3,7 +3,7 @@
  * `PaymentGateway` interface; `AuthorizeNetGateway` maps it to the JSON API. Every request
  * body is built in XSD element order (docs/08-authorize-net-reference.md).
  */
-import { centsToDecimal } from '../../lib/money.js';
+import { centsToDecimal, decimalToCents } from '../../lib/money.js';
 import {
   AuthorizeNetClient,
   GatewayUnknownOutcomeError,
@@ -136,16 +136,73 @@ export interface FoundTransaction {
   outcome: TransactionOutcome;
 }
 
+/** One transaction from Authorize.Net's lists (reconciliation, M2.5). */
+export interface ListedTransaction {
+  transId: string;
+  status: string;
+  outcome: TransactionOutcome;
+  invoiceNumber: string | null;
+  submittedAt: Date | null;
+  /** Settled amount (unsettled: the amount so far), null if unreadable. */
+  amountCents: number | null;
+  /** Set for transactions an ARB subscription made (legacy, D46). */
+  subscriptionId: string | null;
+}
+
+export interface WebhookInfo {
+  url: string;
+  status: string;
+}
+
 export interface TransactionDetails extends CardSummary {
   transId: string;
   status: string;
   outcome: TransactionOutcome;
   invoiceNumber: string | null;
   profile: ProfileIds | null;
+  /** For a refund (or void of one): the transaction it refers to (M2.3 webhooks). */
+  refTransId: string | null;
+  /** Settled amount if known, else the authorized amount; null if neither is readable. */
+  amountCents: number | null;
 }
+
+/** A stored payment profile as Authorize.Net returns it: the card is masked (08 §8). */
+export interface StoredPaymentProfile extends CardSummary {
+  customerType: string | null;
+  /** The billTo fields received, in their API names: resent on update, or they are erased. */
+  billTo: Record<string, string>;
+  defaultPaymentProfile: boolean;
+}
+
+export interface CardUpdateInput {
+  profile: ProfileIds;
+  /** What getPaymentProfile returned just before (fields we don't hold are resent as received). */
+  previous: StoredPaymentProfile;
+  /** Name and address of record (D48). A missing phone keeps the received one. */
+  billTo: BillTo;
+  opaqueData: { dataDescriptor: string; dataValue: string };
+}
+
+export type CardUpdateOutcome =
+  | { kind: 'updated' }
+  /** The bank refused the new card in the $0 check (`liveMode`): the old card stays. */
+  | { kind: 'declined'; code: string }
+  /** The request was refused (bad or expired nonce, profile gone…): nothing changed. */
+  | { kind: 'error'; code: string };
 
 export interface PaymentGateway {
   chargeWithNewProfile(input: ChargeInput): Promise<ChargeOutcome>;
+  /**
+   * The stored payment profile; null if Authorize.Net no longer has it (E00040). Throws
+   * GatewayUnknownOutcomeError if the call fails.
+   */
+  getPaymentProfile(profile: ProfileIds): Promise<StoredPaymentProfile | null>;
+  /**
+   * Puts a new card on the stored payment profile (card update, REQ-SUB-3): the profile keeps
+   * its ids, so renewals charge the new card. Throws GatewayUnknownOutcomeError if the answer
+   * is lost; trying again is harmless (it only sets the card again).
+   */
+  updatePaymentProfile(input: CardUpdateInput): Promise<CardUpdateOutcome>;
   getTransactionDetails(transId: string): Promise<TransactionDetails | null>;
   createProfileFromTransaction(transId: string): Promise<ProfileIds | null>;
   /**
@@ -172,6 +229,14 @@ export interface PaymentGateway {
     since: Date,
     now: Date,
   ): Promise<FoundTransaction[]>;
+  /**
+   * Every unsettled transaction, and every transaction in batches settled from `settledFrom`
+   * to `now` (≤ 25 days). Throws GatewayUnknownOutcomeError if ANY call fails: a partial list
+   * must never look like "missing".
+   */
+  listTransactions(settledFrom: Date, now: Date): Promise<ListedTransaction[]>;
+  /** The webhooks registered for this account (REST API). Throws if the call fails. */
+  listWebhooks(): Promise<WebhookInfo[]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -242,9 +307,76 @@ export function profileChargeRequest(input: ProfileChargeInput): Record<string, 
   };
 }
 
+/** `customerAddressType` children in XSD order (08 §8). */
+const BILL_TO_FIELDS = [
+  'firstName',
+  'lastName',
+  'company',
+  'address',
+  'city',
+  'state',
+  'zip',
+  'country',
+  'phoneNumber',
+  'faxNumber',
+  'email',
+] as const;
+
+/**
+ * updateCustomerPaymentProfile (08 §8): omitted fields are ERASED, so everything received is
+ * resent; the name and address are ours (address of record, D48). `liveMode` has the bank
+ * check the new card with a $0 (or $0.01, voided) authorization before it is stored.
+ */
+export function paymentProfileUpdateRequest(input: CardUpdateInput): Record<string, unknown> {
+  const ours = input.billTo;
+  const received = input.previous.billTo;
+  const values: Record<string, string | undefined> = {
+    ...received,
+    firstName: ours.firstName.slice(0, 50),
+    lastName: ours.lastName.slice(0, 50),
+    address: ours.address.slice(0, 60),
+    city: ours.city.slice(0, 40),
+    state: ours.state,
+    zip: ours.zip,
+    country: 'US',
+    phoneNumber: ours.phoneNumber?.slice(0, 25) ?? received.phoneNumber,
+  };
+  const billTo: Record<string, string> = {};
+  for (const field of BILL_TO_FIELDS) {
+    const value = values[field];
+    if (value) billTo[field] = value;
+  }
+  return {
+    customerProfileId: input.profile.customerProfileId,
+    paymentProfile: {
+      ...(input.previous.customerType ? { customerType: input.previous.customerType } : {}),
+      billTo,
+      payment: {
+        opaqueData: {
+          dataDescriptor: input.opaqueData.dataDescriptor,
+          dataValue: input.opaqueData.dataValue,
+        },
+      },
+      ...(input.previous.defaultPaymentProfile ? { defaultPaymentProfile: true } : {}),
+      customerPaymentProfileId: input.profile.paymentProfileId,
+    },
+    validationMode: 'liveMode',
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Response mapping
 // ---------------------------------------------------------------------------
+
+/** A decimal amount from a response (number or text) in cents; null if absent or unreadable. */
+function amountOf(value: unknown): number | null {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  try {
+    return decimalToCents(typeof value === 'number' ? value.toFixed(2) : value);
+  } catch {
+    return null;
+  }
+}
 
 function nullable(value: unknown): string | null {
   const s = str(value);
@@ -343,6 +475,43 @@ export class AuthorizeNetGateway implements PaymentGateway {
     return mapChargeResponse(await this.#client.call('createTransaction', chargeRequest(input)));
   }
 
+  async getPaymentProfile(profile: ProfileIds): Promise<StoredPaymentProfile | null> {
+    const res = await this.#client.call('getCustomerPaymentProfile', {
+      customerProfileId: profile.customerProfileId,
+      customerPaymentProfileId: profile.paymentProfileId,
+    });
+    if (res.resultCode !== 'Ok' && res.messages.some((m) => m.code === 'E00040')) return null;
+    const p = expectOk(res, 'getCustomerPaymentProfile').body.paymentProfile;
+    if (!isObject(p)) {
+      throw new GatewayUnknownOutcomeError('getCustomerPaymentProfile', 'no payment profile');
+    }
+    const billTo: Record<string, string> = {};
+    const received = isObject(p.billTo) ? p.billTo : {};
+    for (const field of BILL_TO_FIELDS) {
+      const value = nullable(received[field]);
+      if (value) billTo[field] = value;
+    }
+    const card = isObject(p.payment) && isObject(p.payment.creditCard) ? p.payment.creditCard : {};
+    return {
+      customerType: nullable(p.customerType),
+      billTo,
+      defaultPaymentProfile: p.defaultPaymentProfile === true || p.defaultPaymentProfile === 'true',
+      accountNumber: nullable(card.cardNumber),
+      accountType: nullable(card.cardType),
+    };
+  }
+
+  async updatePaymentProfile(input: CardUpdateInput): Promise<CardUpdateOutcome> {
+    const res = await this.#client.call(
+      'updateCustomerPaymentProfile',
+      paymentProfileUpdateRequest(input),
+    );
+    if (res.resultCode === 'Ok') return { kind: 'updated' };
+    const code = res.messages[0]?.code ?? 'unknown';
+    // E00027: the validation authorization was declined (08 §8, liveMode).
+    return code === 'E00027' ? { kind: 'declined', code } : { kind: 'error', code };
+  }
+
   async getTransactionDetails(transId: string): Promise<TransactionDetails | null> {
     const res = await this.#client.call('getTransactionDetails', { transId });
     const t = res.body.transaction;
@@ -362,6 +531,8 @@ export class AuthorizeNetGateway implements PaymentGateway {
         customerProfileId && paymentProfileId ? { customerProfileId, paymentProfileId } : null,
       accountNumber: nullable(card.cardNumber),
       accountType: nullable(card.cardType),
+      refTransId: nullable(t.refTransId),
+      amountCents: amountOf(t.settleAmount) ?? amountOf(t.authAmount),
     };
   }
 
@@ -407,9 +578,24 @@ export class AuthorizeNetGateway implements PaymentGateway {
       // The settled-batch search can't reach that far back (31-day API limit).
       throw new GatewayUnknownOutcomeError('findTransactionsByInvoice', 'too old to search');
     }
-    const found: FoundTransaction[] = [];
+    // Settled batches from a day before `since`.
+    const all = await this.listTransactions(new Date(since.getTime() - DAY_MS), now);
+    return all
+      .filter((t) => t.invoiceNumber === invoiceNumber)
+      .map(({ transId, status, outcome }) => ({ transId, status, outcome }));
+  }
 
+  async listTransactions(settledFrom: Date, now: Date): Promise<ListedTransaction[]> {
+    if (now.getTime() - settledFrom.getTime() > MAX_LOOKUP_AGE_MS + DAY_MS) {
+      throw new GatewayUnknownOutcomeError('listTransactions', 'too old to search');
+    }
+    const found: ListedTransaction[] = [];
+
+    // Unsettled first, then batches up to AFTER that read (plus a margin): a batch that settles
+    // in between is then in the batch list, never missing from both (review of D52).
     for (let page = 1; ; page += 1) {
+      if (page > MAX_PAGES)
+        throw new GatewayUnknownOutcomeError('listTransactions', 'too many pages');
       const unsettled = expectOk(
         await this.#client.call('getUnsettledTransactionList', {
           status: 'any',
@@ -419,21 +605,23 @@ export class AuthorizeNetGateway implements PaymentGateway {
         'getUnsettledTransactionList',
       );
       const transactions = listOf(unsettled.body.transactions, 'transaction');
-      found.push(...matchInvoice(transactions, invoiceNumber));
+      found.push(...transactions.filter(isObject).map(listed));
       if (transactions.length < PAGE_SIZE) break;
     }
 
-    // Settled batches from a day before `since`.
     const batches = expectOk(
       await this.#client.call('getSettledBatchList', {
         includeStatistics: 'false',
-        firstSettlementDate: utcStamp(new Date(since.getTime() - DAY_MS)),
-        lastSettlementDate: utcStamp(now),
+        firstSettlementDate: utcStamp(settledFrom),
+        lastSettlementDate: utcStamp(new Date(Math.max(now.getTime(), Date.now()) + HOUR_MS)),
       }),
       'getSettledBatchList',
     );
     for (const batch of listOf(batches.body.batchList, 'batch').filter(isObject)) {
       for (let page = 1; ; page += 1) {
+        if (page > MAX_PAGES) {
+          throw new GatewayUnknownOutcomeError('listTransactions', 'too many pages');
+        }
         const list = expectOk(
           await this.#client.call('getTransactionList', {
             batchId: str(batch.batchId),
@@ -443,16 +631,27 @@ export class AuthorizeNetGateway implements PaymentGateway {
           'getTransactionList',
         );
         const transactions = listOf(list.body.transactions, 'transaction');
-        found.push(...matchInvoice(transactions, invoiceNumber));
+        found.push(...transactions.filter(isObject).map(listed));
         if (transactions.length < PAGE_SIZE) break;
       }
     }
     return found;
   }
+
+  async listWebhooks(): Promise<WebhookInfo[]> {
+    const body = await this.#client.restGet('webhooks');
+    return (Array.isArray(body) ? body : []).filter(isObject).map((w) => ({
+      url: str(w.url),
+      status: str(w.status),
+    }));
+  }
 }
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
 const PAGE_SIZE = 1000;
+/** A list longer than this is refused rather than read partly (it would look like "missing"). */
+const MAX_PAGES = 100;
 /** Settled batches can be searched 31 days back; keep a margin for the one-day lead. */
 export const MAX_LOOKUP_AGE_MS = 25 * DAY_MS;
 
@@ -461,12 +660,17 @@ function utcStamp(date: Date): string {
   return `${date.toISOString().slice(0, 19)}Z`;
 }
 
-function matchInvoice(transactions: unknown, invoiceNumber: string): FoundTransaction[] {
-  return listOf(transactions, 'transaction')
-    .filter(isObject)
-    .filter((t) => str(t.invoiceNumber) === invoiceNumber)
-    .map((t) => {
-      const status = str(t.transactionStatus);
-      return { transId: str(t.transId), status, outcome: classifyStatus(status) };
-    });
+function listed(t: Record<string, unknown>): ListedTransaction {
+  const status = str(t.transactionStatus);
+  const submitted = nullable(t.submitTimeUTC);
+  const subscription = isObject(t.subscription) ? nullable(t.subscription.id) : null;
+  return {
+    transId: str(t.transId),
+    status,
+    outcome: classifyStatus(status),
+    invoiceNumber: nullable(t.invoiceNumber),
+    submittedAt: submitted ? new Date(/[zZ]$/.test(submitted) ? submitted : `${submitted}Z`) : null,
+    amountCents: amountOf(t.settleAmount),
+    subscriptionId: subscription,
+  };
 }

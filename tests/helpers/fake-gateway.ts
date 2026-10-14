@@ -1,12 +1,18 @@
 import {
   classifyStatus,
+  type CardSummary,
+  type CardUpdateInput,
+  type CardUpdateOutcome,
   type ChargeInput,
   type ChargeOutcome,
   type FoundTransaction,
+  type ListedTransaction,
   type PaymentGateway,
   type ProfileChargeInput,
   type ProfileIds,
+  type StoredPaymentProfile,
   type TransactionDetails,
+  type WebhookInfo,
 } from '../../src/integrations/authorizenet/gateway';
 
 type Respond<I, O> = (input: I) => O | Promise<O>;
@@ -16,12 +22,20 @@ export interface LedgerEntry {
   transId: string;
   status: string;
   profile: ProfileIds | null;
+  /** Refunds: the charge they refer to. */
+  refTransId?: string | null;
+  amountCents?: number | null;
+  submittedAt?: Date | null;
+  /** Made by a (legacy) ARB subscription. */
+  subscriptionId?: string | null;
 }
 
 /**
  * In-memory stand-in for Authorize.Net (company policy: tests never call the real API).
  * Records every call; each response can be scripted per test.
  */
+export const ACTIVE_WEBHOOK_URL = 'https://staging.example.test/v1/webhooks/authorize-net';
+
 export class FakeGateway implements PaymentGateway {
   readonly charges: ChargeInput[] = [];
   /** Renewal charges on stored profiles (D46). */
@@ -30,6 +44,12 @@ export class FakeGateway implements PaymentGateway {
   readonly lookups: string[] = [];
   readonly profileLookups: string[] = [];
   readonly cancelledSubscriptions: string[] = [];
+  /** Card update (REQ-SUB-3): profile reads and updates. */
+  readonly paymentProfileReads: ProfileIds[] = [];
+  readonly cardUpdates: CardUpdateInput[] = [];
+  /** The card on the stored profile (masked); a successful update puts `nextCard` there. */
+  storedCard: CardSummary = { accountNumber: 'XXXX1111', accountType: 'Visa' };
+  nextCard: CardSummary = { accountNumber: 'XXXX0027', accountType: 'MasterCard' };
   #seq = 0;
   /** ARB subscriptions "on file" per customer profile (legacy, D46 handover). */
   #byProfile = new Map<string, string[]>();
@@ -52,6 +72,47 @@ export class FakeGateway implements PaymentGateway {
     this.#subscriptionStatus.set(id, 'canceled');
     return { ok: true, code: null };
   };
+  /** Reconciliation's lists: default = the whole ledger. Throw to simulate a failed call. */
+  onListTransactions: Respond<{ settledFrom: Date; now: Date }, ListedTransaction[]> = () =>
+    this.listLedger();
+  /** getCustomerPaymentProfile; null = the profile is gone. Throw to simulate a failed call. */
+  onGetPaymentProfile: Respond<ProfileIds, StoredPaymentProfile | null> = () => ({
+    customerType: 'individual',
+    billTo: {
+      firstName: 'Test',
+      lastName: 'Member',
+      address: '1 Old Rd',
+      city: 'Austin',
+      state: 'TX',
+      zip: '78701',
+      country: 'US',
+      phoneNumber: '(512) 555-0100',
+    },
+    defaultPaymentProfile: true,
+    ...this.storedCard,
+  });
+  /** updateCustomerPaymentProfile. Throw GatewayUnknownOutcomeError to simulate a lost answer. */
+  onUpdatePaymentProfile: Respond<CardUpdateInput, CardUpdateOutcome> = () => {
+    this.storedCard = this.nextCard;
+    // Each update brings another card (XXXX0027, then XXXX0028, …).
+    const next = Number(this.nextCard.accountNumber?.slice(-4) ?? '27') + 1;
+    this.nextCard = { ...this.nextCard, accountNumber: `XXXX${String(next).padStart(4, '0')}` };
+    return { kind: 'updated' };
+  };
+  /** Registered webhooks (REST API): one active by default. */
+  webhooks: WebhookInfo[] = [{ url: ACTIVE_WEBHOOK_URL, status: 'active' }];
+
+  listLedger(): ListedTransaction[] {
+    return this.ledger.map((t) => ({
+      transId: t.transId,
+      status: t.status,
+      outcome: classifyStatus(t.status),
+      invoiceNumber: t.invoiceNumber || null,
+      submittedAt: t.submittedAt ?? null,
+      amountCents: t.amountCents ?? null,
+      subscriptionId: t.subscriptionId ?? null,
+    }));
+  }
   /** Default: search the ledger. Throw here to simulate a failed lookup. */
   onLookup: Respond<string, FoundTransaction[]> = (invoiceNumber) =>
     this.ledger
@@ -82,6 +143,8 @@ export class FakeGateway implements PaymentGateway {
       this.ledger
         .filter((t) => t.invoiceNumber === invoiceNumber)
         .map(({ transId, status }) => ({ transId, status, outcome: classifyStatus(status) }));
+    this.onListTransactions = () => this.listLedger();
+    this.webhooks = [{ url: ACTIVE_WEBHOOK_URL, status: 'active' }];
   }
 
   approve(overrides: Partial<Extract<ChargeOutcome, { kind: 'approved' }>> = {}): ChargeOutcome {
@@ -111,6 +174,16 @@ export class FakeGateway implements PaymentGateway {
     return this.onCharge(input);
   }
 
+  async getPaymentProfile(profile: ProfileIds): Promise<StoredPaymentProfile | null> {
+    this.paymentProfileReads.push(profile);
+    return this.onGetPaymentProfile(profile);
+  }
+
+  async updatePaymentProfile(input: CardUpdateInput): Promise<CardUpdateOutcome> {
+    this.cardUpdates.push(input);
+    return this.onUpdatePaymentProfile(input);
+  }
+
   async chargeProfile(input: ProfileChargeInput): Promise<ChargeOutcome> {
     this.profileCharges.push(input);
     return this.onProfileCharge(input);
@@ -128,6 +201,8 @@ export class FakeGateway implements PaymentGateway {
             profile: t.profile,
             accountNumber: 'XXXX1111',
             accountType: 'Visa',
+            refTransId: t.refTransId ?? null,
+            amountCents: t.amountCents ?? null,
           }
         : null,
     );
@@ -157,6 +232,14 @@ export class FakeGateway implements PaymentGateway {
 
   async getSubscriptionStatus(subscriptionId: string): Promise<string | null> {
     return this.onSubscriptionStatus(subscriptionId);
+  }
+
+  async listTransactions(settledFrom: Date, now: Date): Promise<ListedTransaction[]> {
+    return this.onListTransactions({ settledFrom, now });
+  }
+
+  listWebhooks(): Promise<WebhookInfo[]> {
+    return Promise.resolve(this.webhooks.map((w) => ({ ...w })));
   }
 
   async findTransactionsByInvoice(invoiceNumber: string): Promise<FoundTransaction[]> {

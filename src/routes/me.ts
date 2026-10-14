@@ -10,6 +10,7 @@ import { readJson, readSessionCookie, type AppEnv } from '../http/index.js';
 import { ApiError } from '../lib/errors.js';
 import { PASSWORD_MAX_LENGTH } from '../lib/password.js';
 import { authDepsFrom } from './auth.js';
+import { subscriptionRoutes } from './subscription.js';
 
 const passwordChangeBody = z.object({
   currentPassword: z.string().min(1, 'is required').max(PASSWORD_MAX_LENGTH),
@@ -109,6 +110,9 @@ export function meRoutes(deps: AppDeps): Hono<AppEnv> {
     );
     return c.body(null, 204);
   });
+
+  // Subscription and card actions (M2.4), behind the same session check.
+  routes.route('/', subscriptionRoutes(deps));
 
   return routes;
 }

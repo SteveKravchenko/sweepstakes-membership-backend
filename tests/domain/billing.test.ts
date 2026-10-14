@@ -1145,7 +1145,12 @@ describe('cron route', () => {
         headers: { Authorization: `Bearer ${secret}` },
       });
       expect(ok.status).toBe(200);
-      expect(await ok.json()).toMatchObject({ ok: true, summary: { errors: 0 } });
+      // The run also works the entry jobs its charges re-armed (M2.2).
+      expect(await ok.json()).toMatchObject({
+        ok: true,
+        summary: { errors: 0 },
+        entries: { failed: 0, remaining: false },
+      });
     } finally {
       await withSecret.pg.close();
     }

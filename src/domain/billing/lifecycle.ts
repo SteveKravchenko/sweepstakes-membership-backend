@@ -4,20 +4,30 @@
  * mark and chargebacks. The account page (M3), the admin page (M4) and the webhooks (M2.3)
  * call these; none of them charges outside the renewal rules in renewals.ts.
  */
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
-import { findTier } from '../../db/queries/catalog.js';
+import { findTier, getCurrentSweepstakes } from '../../db/queries/catalog.js';
 import {
   BILLING_PERIODS,
   membershipChanges,
   memberships,
   outbox,
   payments,
+  renewalAttempts,
+  ruleSettings,
 } from '../../db/schema.js';
 import { ApiError } from '../../lib/errors.js';
 import { log } from '../../lib/log.js';
-import type { Clock } from '../../lib/time.js';
-import { chargeTry, type BillingDeps, type TryResult } from './renewals.js';
+import { ctDate, type Clock } from '../../lib/time.js';
+import { parseEntrySettings } from '../entries/settings.js';
+import { planVariant } from '../plans/index.js';
+import {
+  chargeTry,
+  voidRenewalCharge,
+  type BillingDeps,
+  type TryResult,
+  type VoidResult,
+} from './renewals.js';
 import type { Plan } from './schedule.js';
 
 interface Deps {
@@ -84,7 +94,8 @@ export async function turnRenewalOff(
       .values({
         type: 'email.cancellation',
         payload: { membershipId: m.id },
-        dedupeKey: `email.cancellation:${m.id}:${now.toISOString()}`,
+        // One email per membership and CT day: turning renewal off and on again doesn't spam.
+        dedupeKey: `email.cancellation:${m.id}:${ctDate(now)}`,
       })
       .onConflictDoNothing();
   });
@@ -133,13 +144,14 @@ export async function turnRenewalOn(
  * plan's price and earns at the new level. Annual members' next billing date is their yearly
  * renewal. It can be undone until then. Not while past due: a fix repeats the failed charge.
  */
-export async function requestPlanChange(
+type TierRow = NonNullable<Awaited<ReturnType<typeof findTier>>>;
+
+/** The checks a plan change must pass; shared by the preview and the change itself. */
+async function checkPlanChange(
   deps: Deps & { downgradesAllowed?: boolean },
-  membershipId: string,
+  m: Membership,
   plan: Plan,
-): Promise<{ effectiveOn: string }> {
-  const now = deps.clock.now();
-  const m = await load(deps.db, membershipId);
+): Promise<{ from: TierRow | undefined; to: TierRow; effectiveOn: string }> {
   if (m.status !== 'active') throw stateError('Please fix your payment before changing your plan.');
   if (m.cancelAtPeriodEnd) throw stateError('Turn renewal back on to change your plan.');
   if (m.billingOwner !== 'backend' || !m.nextBillingDate) {
@@ -159,28 +171,146 @@ export async function requestPlanChange(
   if (deps.downgradesAllowed === false && from && to.entriesPerMonth < from.entriesPerMonth) {
     throw stateError('Moving to a lower plan is not available.');
   }
-  await deps.db
-    .update(memberships)
-    .set({
-      pendingTierCode: plan.tierCode,
-      pendingBillingPeriod: plan.billingPeriod,
-      pendingChangeRequestedAt: now,
-    })
-    .where(and(eq(memberships.id, m.id), eq(memberships.status, 'active')));
-  return { effectiveOn: m.nextBillingDate };
+  return { from, to, effectiveOn: m.nextBillingDate };
+}
+
+export interface PlanChangePreview {
+  /** The next billing date: the first charge at the new plan's price. */
+  effectiveOn: string;
+  direction: 'upgrade' | 'downgrade' | 'switch';
+  from: { tierCode: string; tierName: string; billingPeriod: string; priceCents: number };
+  to: {
+    tierCode: string;
+    tierName: string;
+    billingPeriod: string;
+    priceCents: number;
+    priceLabel: string;
+    entriesPerMonth: number;
+    annualBonus: number;
+  };
+}
+
+/** What a plan change would do, without changing anything (the account page shows it first). */
+export async function previewPlanChange(
+  deps: Deps & { downgradesAllowed?: boolean },
+  membershipId: string,
+  plan: Plan,
+): Promise<PlanChangePreview> {
+  const m = await load(deps.db, membershipId);
+  const { from, to, effectiveOn } = await checkPlanChange(deps, m, plan);
+  const variant = planVariant(to, plan.billingPeriod);
+  return {
+    effectiveOn,
+    direction:
+      plan.tierCode === m.tierCode
+        ? 'switch'
+        : to.entriesPerMonth >= (from?.entriesPerMonth ?? 0)
+          ? 'upgrade'
+          : 'downgrade',
+    from: {
+      tierCode: m.tierCode,
+      tierName: from?.name ?? m.tierCode,
+      billingPeriod: m.billingPeriod,
+      priceCents: m.priceCents,
+    },
+    to: {
+      tierCode: to.code,
+      tierName: to.name,
+      billingPeriod: plan.billingPeriod,
+      // The renewal on that date charges the new plan's price at that time (04 §8).
+      priceCents: variant.priceCents,
+      priceLabel: variant.priceLabel,
+      entriesPerMonth: to.entriesPerMonth,
+      annualBonus: to.annualBonus,
+    },
+  };
+}
+
+/** The `downgrades_allowed` rule setting of the current sweepstakes (03 §4, A11). */
+export async function loadDowngradesAllowed(db: Db, now: Date): Promise<boolean> {
+  const current = await getCurrentSweepstakes(db, now);
+  const rows = await db
+    .select({ key: ruleSettings.key, value: ruleSettings.value })
+    .from(ruleSettings)
+    .where(eq(ruleSettings.sweepstakesId, current.id));
+  return parseEntrySettings(rows).downgrades_allowed;
+}
+
+export async function requestPlanChange(
+  deps: Deps & { downgradesAllowed?: boolean },
+  membershipId: string,
+  plan: Plan,
+): Promise<{ effectiveOn: string }> {
+  const now = deps.clock.now();
+  const m = await load(deps.db, membershipId);
+  const { effectiveOn } = await checkPlanChange(deps, m, plan);
+  await changePendingPlan(deps.db, m, {
+    pendingTierCode: plan.tierCode,
+    pendingBillingPeriod: plan.billingPeriod,
+    pendingChangeRequestedAt: now,
+  });
+  return { effectiveOn };
 }
 
 /** Undo a waiting plan change before the billing date. */
 export async function cancelPlanChange(deps: Deps, membershipId: string): Promise<void> {
   const m = await load(deps.db, membershipId);
   // While past due the waiting change is on hold with the failed charge (03 §2).
-  if (m.status !== 'active' || m.billingOwner !== 'backend') {
+  if (m.status !== 'active' || m.billingOwner !== 'backend' || !m.nextBillingDate) {
     throw stateError('Please fix your payment before changing your plan.');
   }
-  await deps.db
-    .update(memberships)
-    .set({ pendingTierCode: null, pendingBillingPeriod: null, pendingChangeRequestedAt: null })
-    .where(and(eq(memberships.id, membershipId), eq(memberships.status, 'active')));
+  if (!m.pendingTierCode && !m.pendingBillingPeriod) return; // nothing to undo
+  await changePendingPlan(deps.db, m, {
+    pendingTierCode: null,
+    pendingBillingPeriod: null,
+    pendingChangeRequestedAt: null,
+  });
+}
+
+/**
+ * Writes the waiting plan change under the renewal lock (the lock `openTry` takes), and only
+ * if the membership is still as checked. While the renewal for that billing date is being
+ * charged (or held), it is refused: the charge already uses the old terms, so a change now
+ * would silently apply a cycle late, or an undo would be ignored (review of D55).
+ */
+async function changePendingPlan(
+  db: Db,
+  m: Membership,
+  values: Pick<Membership, 'pendingTierCode' | 'pendingBillingPeriod' | 'pendingChangeRequestedAt'>,
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`renewal:${m.id}`}))`);
+    const [open] = await tx
+      .select({ id: renewalAttempts.id })
+      .from(renewalAttempts)
+      .where(
+        and(
+          eq(renewalAttempts.membershipId, m.id),
+          eq(renewalAttempts.dueDate, m.nextBillingDate!),
+          inArray(renewalAttempts.state, ['charging', 'held']),
+        ),
+      )
+      .limit(1);
+    if (open) {
+      throw stateError(
+        'Your renewal payment is being processed right now. Please try again in a few minutes.',
+      );
+    }
+    const [row] = await tx
+      .update(memberships)
+      .set(values)
+      .where(
+        and(
+          eq(memberships.id, m.id),
+          eq(memberships.status, 'active'),
+          eq(memberships.cancelAtPeriodEnd, false),
+          eq(memberships.billingOwner, 'backend'),
+          eq(memberships.nextBillingDate, m.nextBillingDate!),
+        ),
+      )
+      .returning({ id: memberships.id });
+    if (!row) throw stateError('Your membership just changed. Please reload and try again.');
+  });
 }
 
 /**
@@ -266,6 +396,103 @@ export async function markRefundBillingError(
     )
     .returning({ id: payments.id });
   if (!row) throw new ApiError(404, 'NOT_FOUND', 'Refund not found or already marked');
+}
+
+export type VoidOutcome =
+  | 'not_found'
+  | 'held'
+  | 'held_renewal'
+  | 'already'
+  | 'refund_voided'
+  | 'membership_ended'
+  | VoidResult;
+
+/**
+ * A transaction voided in Authorize.Net (webhook, M2.3). Idempotent.
+ * - refund → the money was never given back: the refund no longer removes entries;
+ * - first payment → the sale is cancelled: the membership ends at once (`terminated`), so its
+ *   stored card is never charged (ALERT for the admin); a HELD first payment is the fraud review
+ *   (`settleHeldCheckout`), reported as `held`;
+ * - renewal or fix charge that counted → a failed charge (`voidRenewalCharge`); a HELD one is the
+ *   fraud review (`held_renewal`, resolved by `resolveHeldTry`); a declined one changes nothing.
+ * The caller must have confirmed the void with Authorize.Net first (review of D51).
+ */
+export async function recordVoid(
+  deps: Deps,
+  /** `error`: the charge failed to settle (reconciliation, T38); same consequences as a void. */
+  input: { transId: string; at: Date; as?: 'voided' | 'error' },
+): Promise<{ outcome: VoidOutcome; memberId: string | null; paymentId: string | null }> {
+  const as = input.as ?? 'voided';
+  const [p] = await deps.db
+    .select({ payment: payments, memberId: memberships.memberId })
+    .from(payments)
+    .innerJoin(memberships, eq(memberships.id, payments.membershipId))
+    .where(eq(payments.anetTransactionId, input.transId));
+  if (!p) return { outcome: 'not_found', memberId: null, paymentId: null };
+  const { payment, memberId } = p;
+  const result = (outcome: VoidOutcome) => ({ outcome, memberId, paymentId: payment.id });
+
+  if (payment.status === 'voided' || payment.status === 'error') return result('already');
+  const counted = payment.status === 'captured' || payment.status === 'settled';
+  switch (payment.kind) {
+    case 'refund':
+      if (!counted) return result('already');
+      await deps.db.update(payments).set({ status: as }).where(eq(payments.id, payment.id));
+      return result('refund_voided');
+    case 'recurring':
+    case 'recovery':
+      if (payment.status === 'held_for_review') return result('held_renewal');
+      if (!counted) return result('already');
+      return result(await voidRenewalCharge(deps, payment.id, input.at, as));
+    case 'initial': {
+      if (payment.status === 'held_for_review') return result('held');
+      if (!counted) return result('already');
+      const ended = await deps.db.transaction(async (tx) => {
+        await tx
+          .update(payments)
+          .set({ status: as, voidedAt: input.at })
+          .where(eq(payments.id, payment.id));
+        const [moved] = await tx
+          .update(memberships)
+          .set({
+            status: 'terminated',
+            pastDueDate: null,
+            endedAt: input.at,
+            endKnownAt: input.at,
+            endReason: 'terminated',
+            cancelAtPeriodEnd: false,
+          })
+          .where(
+            and(
+              eq(memberships.id, payment.membershipId),
+              inArray(memberships.status, ['active', 'past_due', 'pending_review']),
+            ),
+          )
+          .returning({ id: memberships.id });
+        if (moved) {
+          await tx.insert(membershipChanges).values({
+            membershipId: payment.membershipId,
+            type: 'status',
+            toValue: { status: 'terminated', endReason: 'terminated' },
+            effectiveAt: input.at,
+            actor: 'system',
+            reason:
+              as === 'voided'
+                ? 'first payment voided in Authorize.Net'
+                : 'first payment failed to settle in Authorize.Net',
+          });
+        }
+        return Boolean(moved);
+      });
+      log.error('ALERT: a first payment was voided; the membership was ended', {
+        membershipId: payment.membershipId,
+        ended,
+      });
+      return result('membership_ended');
+    }
+    default:
+      return result('already');
+  }
 }
 
 /**

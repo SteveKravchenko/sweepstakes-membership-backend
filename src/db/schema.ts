@@ -112,6 +112,14 @@ export const WAITLIST_EVENT_TYPES = ['subscribe', 'unsubscribe', 'resubscribe'] 
 export const WAITLIST_SOURCES = ['website', 'csv_import', 'emailtool_webhook', 'admin'] as const;
 /** `forfeited` was dropped with the "paid months" rules (03 v2.1, D43): a total can simply be 0. */
 export const ENTRY_RUN_STATUSES = ['provisional', 'final', 'ineligible'] as const;
+/** Early Bird (VIP) state of a run (03 §3 step 6). */
+export const VIP_STATES = ['none', 'pending', 'kept', 'lost'] as const;
+export const VIP_LOST_REASONS = [
+  'unsubscribed',
+  'not_on_list',
+  'membership_ended',
+  'not_verified',
+] as const;
 export const ENTRY_LINE_SOURCES = [
   'monthly',
   'early_bird',
@@ -295,6 +303,11 @@ export const members = app
       check(
         'members_disqualified_consistent',
         sql`(${t.eligibilityStatus} = 'disqualified') = (${t.disqualifiedCode} is not null)`,
+      ),
+      // The entry ledger needs the time of a disqualification (D50).
+      check(
+        'members_disqualified_at',
+        sql`(${t.eligibilityStatus} = 'disqualified') = (${t.disqualifiedAt} is not null)`,
       ),
     ],
   )
@@ -677,10 +690,19 @@ export const billingEvents = app
       processedAt: tstz('processed_at'),
       attempts: integer('attempts').notNull().default(0),
       error: text('error'),
+      /** What processing did (e.g. `refund_recorded`, `ignored`): the audit line (M2.3). */
+      outcome: text('outcome'),
+      /** Retry with backoff when a fact can't apply yet (e.g. a refund before its charge). */
+      nextAttemptAt: tstz('next_attempt_at').notNull().defaultNow(),
+      /** A worker's claim; free again after it passes. */
+      lockedUntil: tstz('locked_until'),
       createdAt: createdAt(),
     },
     (t) => [
       uniqueIndex('billing_events_source_external_id').on(t.source, t.externalId),
+      index('billing_events_due')
+        .on(t.nextAttemptAt)
+        .where(sql`${t.processedAt} is null`),
       index('billing_events_unprocessed')
         .on(t.receivedAt)
         .where(sql`${t.processedAt} is null`),
@@ -806,6 +828,11 @@ export const entryRuns = app
       rulesVersion: text('rules_version').notNull(),
       status: text('status', { enum: ENTRY_RUN_STATUSES }).notNull(),
       total: integer('total').notNull(),
+      /** Part of "did the result change" (D45), so kept as columns. */
+      vipState: text('vip_state', { enum: VIP_STATES }).notNull().default('none'),
+      vipLostReason: text('vip_lost_reason', { enum: VIP_LOST_REASONS }),
+      /** For the dashboard (M3): upcoming and removed entries, VIP details, E and the close. */
+      summary: jsonb('summary').notNull().default({}),
       computedAt: tstz('computed_at').notNull(),
       createdAt: createdAt(),
     },
@@ -813,6 +840,11 @@ export const entryRuns = app
       index('entry_runs_member_latest').on(t.sweepstakesId, t.memberId, t.computedAt),
       check('entry_runs_status', oneOf(t.status, ENTRY_RUN_STATUSES)),
       check('entry_runs_total_non_negative', sql`${t.total} >= 0`),
+      check('entry_runs_vip_state', oneOf(t.vipState, VIP_STATES)),
+      check(
+        'entry_runs_vip_lost_reason',
+        sql`(${t.vipState} = 'lost') = (${t.vipLostReason} is not null)`,
+      ),
     ],
   )
   .enableRLS();
@@ -1029,5 +1061,30 @@ export const stagingMailbox = app
       index('staging_mailbox_created').on(t.createdAt),
       check('staging_mailbox_template', sql`${t.template} in ('password_set', 'password_reset')`),
     ],
+  )
+  .enableRLS();
+
+/**
+ * One nightly reconciliation with Authorize.Net (M2.5, D28): what was compared, what was fixed
+ * and what needs a person. Read by the admin page (M4). Holds ids and statuses, no card data.
+ */
+export const reconciliationRuns = app
+  .table(
+    'reconciliation_runs',
+    {
+      id: id(),
+      startedAt: tstz('started_at').notNull(),
+      finishedAt: tstz('finished_at'),
+      /** Settled batches from this time were compared (plus every unsettled transaction). */
+      settledFrom: tstz('settled_from').notNull(),
+      /** Counts: transactions seen, fixed, alerts. */
+      summary: jsonb('summary').notNull().default({}),
+      /** [{ kind, severity: 'fixed' | 'alert', transId?, paymentId?, detail? }] */
+      findings: jsonb('findings').notNull().default([]),
+      /** Set when the run could not read Authorize.Net (nothing was compared). */
+      error: text('error'),
+      createdAt: createdAt(),
+    },
+    (t) => [index('reconciliation_runs_started').on(t.startedAt)],
   )
   .enableRLS();

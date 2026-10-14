@@ -8,6 +8,7 @@ import {
 } from '../domain/auth/index.js';
 import { checkoutBody, IDEMPOTENCY_KEY } from '../domain/checkout/input.js';
 import { runCheckout } from '../domain/checkout/service.js';
+import { processEntryJobs } from '../domain/entries/ledger.js';
 import { enforce, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit.js';
 import {
   clientIp,
@@ -19,6 +20,7 @@ import {
 import { ApiError } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { authDepsFrom } from './auth.js';
+import { ledgerDepsFrom } from './deps.js';
 
 /**
  * POST /v1/checkout (04 §6). The form sends an `Idempotency-Key` created when it loads.
@@ -68,6 +70,11 @@ export function checkoutRoutes(deps: AppDeps): Hono<AppEnv> {
       });
       setSessionCookie(c, created.token, created.expiresAt);
     }
+    // Provisional entries right away (M2.2): the checkout re-armed this member's entry job.
+    // Never fails the purchase; the nightly pass catches up.
+    await processEntryJobs(ledgerDepsFrom(deps), { memberId }).catch((error: unknown) =>
+      log.error('Entry recompute after checkout failed', { memberId, error }),
+    );
     if (body.status === 'active') {
       // Held payments get nothing until approved (D27).
       await sendWelcomePasswordLink(authDepsFrom(deps), memberId, clock.now()).catch(

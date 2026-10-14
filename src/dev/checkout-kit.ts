@@ -1,7 +1,10 @@
 import { STAGING_BANNER } from './html.js';
 
 /**
- * Sandbox checkout kit (M1.9): a bare test page for running real sandbox checkouts.
+ * Sandbox checkout kit (M1.9, M2.7): a bare test page for running real sandbox checkouts, the
+ * account actions (card update, renewal off/on, plan change, pay now), the waitlist, and the
+ * staging test tools (inspect a member, entries preview, make a renewal due today, run the
+ * billing or reconciliation now).
  * Served ONLY with ANET_ENV=sandbox: locally with APP_ENV=development, and on staging behind the
  * staging login (STAGING_ACCESS_PASSWORD), with password emails in the test mailbox (routes/dev.ts).
  * Card data goes from this page straight to Authorize.Net (Accept.js); our API only ever
@@ -97,6 +100,59 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
 </fieldset>
 <pre id="loginOut">Use the email of a member you created above.</pre>
 
+<h2 id="account">Account actions (while logged in, M2.4)</h2>
+<fieldset><legend>Subscription</legend>
+  <p>
+    <button type="button" id="subscription">GET /v1/me/subscription</button>
+    <button type="button" id="cancelRenewal">Turn renewal off</button>
+    <button type="button" id="resumeRenewal">Turn renewal on</button>
+    <button type="button" id="payNow">Pay now (past due)</button>
+  </p>
+  <label>New tier <select id="newTier"><option>explorer</option><option>patron</option><option selected>ambassador</option></select></label>
+  <label>New period <select id="newPeriod"><option selected>monthly</option><option>annual</option></select></label>
+  <p>
+    <button type="button" id="previewChange">Preview plan change</button>
+    <button type="button" id="change">Change plan</button>
+    <button type="button" id="undoChange">Undo plan change</button>
+  </p>
+</fieldset>
+<fieldset><legend>Update card (goes to Authorize.Net only)</legend>
+  <label>Card number <input id="newCardNumber" value="5424000000000015" autocomplete="off"></label>
+  <label>Exp. month (MM) <input id="newExpMonth" value="11" maxlength="2"></label>
+  <label>Exp. year (YYYY) <input id="newExpYear" value="2031" maxlength="4"></label>
+  <label>CVV <input id="newCardCode" value="900" maxlength="4" autocomplete="off"></label>
+  <p><button type="button" id="updateCard">Update card</button></p>
+</fieldset>
+<pre id="accountOut">Log in first (section 2).</pre>
+
+<h2>Waitlist (M2.6)</h2>
+<fieldset><legend>Join the waitlist</legend>
+  <label>Email <input id="waitlistEmail" type="email"></label>
+  <label><input type="checkbox" id="waitlistBot"> Fill the hidden bot field (should store nothing)</label>
+  <p><button type="button" id="joinWaitlist">Join</button></p>
+</fieldset>
+<pre id="waitlistOut">The answer is always 202, whatever happened (it never says if the email was already there).</pre>
+
+<h2>Test tools (sandbox only, M2.7)</h2>
+<p class="warn"><b>Run billing now</b> charges the sandbox renewals that are due, and only exists when
+<code>BILLING_RUN_ENABLED=true</code>. <b>Make renewal due today</b> moves that member's billing date to today.</p>
+<fieldset><legend>One member</legend>
+  <label>Member email <input id="toolEmail" type="email"></label>
+  <label>Entries as of <input id="asOf" type="date" value="2027-07-08"></label>
+  <p>
+    <button type="button" id="inspect">Inspect</button>
+    <button type="button" id="preview">Entries preview</button>
+    <button type="button" id="makeDue">Make renewal due today</button>
+  </p>
+</fieldset>
+<fieldset><legend>Whole system</legend>
+  <p>
+    <button type="button" id="runBilling">Run billing now</button>
+    <button type="button" id="runReconcile">Run reconciliation now</button>
+  </p>
+</fieldset>
+<pre id="toolsOut">Results appear here.</pre>
+
 <script>
   const $ = (id) => document.getElementById(id);
   const out = (value) => { $('out').textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2); };
@@ -146,7 +202,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
   });
 
   // Login flow, exactly as the Framer LoginForm will call it.
-  const call = async (method, path, body) => {
+  const call = async (method, path, body, target = 'loginOut') => {
     const res = await fetch(path, {
       method, credentials: 'include',
       headers: method === 'GET' ? {} : { 'Content-Type': 'application/json', 'X-VFG-Client': 'framer' },
@@ -154,7 +210,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
     });
     const text = await res.text();
     let json = null; try { json = JSON.parse(text); } catch (_) {}
-    $('loginOut').textContent = JSON.stringify({ request: method + ' ' + path, httpStatus: res.status, body: json }, null, 2);
+    $(target).textContent = JSON.stringify({ request: method + ' ' + path, httpStatus: res.status, body: json }, null, 2);
   };
   $('savePassword').onclick = () => call('POST', '/v1/auth/password/reset', { token: $('resetToken').value.trim(), password: $('newPassword').value });
   $('login').onclick = () => call('POST', '/v1/auth/login', { email: $('loginEmail').value, password: $('loginPassword').value });
@@ -162,6 +218,43 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
   $('me').onclick = () => call('GET', '/v1/me');
   $('logout').onclick = () => call('POST', '/v1/auth/logout');
   $('changePassword').onclick = () => call('POST', '/v1/me/password', { currentPassword: $('currentPassword').value, newPassword: $('changedPassword').value });
+  // Account actions (as the Framer ManageSubscription component will call them).
+  const account = (method, path, body) => call(method, path, body, 'accountOut');
+  $('subscription').onclick = () => account('GET', '/v1/me/subscription');
+  $('cancelRenewal').onclick = () => account('POST', '/v1/me/subscription/cancel');
+  $('resumeRenewal').onclick = () => account('POST', '/v1/me/subscription/resume');
+  $('payNow').onclick = () => account('POST', '/v1/me/subscription/fix');
+  const plan = () => ({ tier: $('newTier').value, period: $('newPeriod').value });
+  $('previewChange').onclick = () => account('POST', '/v1/me/subscription/change/preview', plan());
+  $('change').onclick = () => account('POST', '/v1/me/subscription/change', plan());
+  $('undoChange').onclick = () => account('DELETE', '/v1/me/subscription/change');
+  $('updateCard').onclick = () => {
+    $('accountOut').textContent = 'Tokenizing the new card with Accept.js…';
+    Accept.dispatchData({
+      authData: { clientKey: config.authorizeNet.clientKey, apiLoginID: config.authorizeNet.apiLoginId },
+      cardData: { cardNumber: $('newCardNumber').value.replace(/\\s/g, ''), month: $('newExpMonth').value, year: $('newExpYear').value, cardCode: $('newCardCode').value },
+    }, (response) => {
+      if (response.messages.resultCode === 'Error') { $('accountOut').textContent = JSON.stringify({ acceptJsError: response.messages.message }, null, 2); return; }
+      account('PUT', '/v1/me/payment-method', { opaqueData: response.opaqueData });
+    });
+  };
+
+  // Waitlist, as the Framer WaitlistForm will call it (honeypot field vfg_hp).
+  $('waitlistEmail').value = 'waitlist.tester+' + Date.now() + '@example.com';
+  $('joinWaitlist').onclick = () => call('POST', '/v1/waitlist', {
+    email: $('waitlistEmail').value, sourcePage: '/dev/checkout-kit',
+    ...($('waitlistBot').checked ? { vfg_hp: 'bot' } : {}),
+  }, 'waitlistOut');
+
+  // Test tools.
+  const tool = (method, path, body) => call(method, path, body, 'toolsOut');
+  const toolEmail = () => $('toolEmail').value || $('loginEmail').value;
+  $('inspect').onclick = () => tool('GET', '/dev/tools/inspect?email=' + encodeURIComponent(toolEmail()));
+  $('preview').onclick = () => tool('GET', '/dev/tools/entries-preview?email=' + encodeURIComponent(toolEmail()) + '&asOf=' + $('asOf').value);
+  $('makeDue').onclick = () => tool('POST', '/dev/tools/make-due', { email: toolEmail() });
+  $('runBilling').onclick = () => { if (confirm('Charge the due sandbox renewals now?')) tool('POST', '/dev/tools/run-billing', {}); };
+  $('runReconcile').onclick = () => tool('POST', '/dev/tools/run-reconcile', {});
+
   // Opened from an emailed link: /reset-password redirects here and the browser keeps the
   // #token=… fragment. Read it, then clear it from the address bar (as the real page must).
   const linkToken = new URLSearchParams(location.hash.slice(1)).get('token');
