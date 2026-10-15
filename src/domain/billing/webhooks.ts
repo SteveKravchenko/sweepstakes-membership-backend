@@ -13,7 +13,8 @@ import { and, eq, isNull, lt, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { AppConfig } from '../../config/env.js';
 import type { Db } from '../../db/client.js';
-import { billingEvents, memberships, payments, renewalAttempts } from '../../db/schema.js';
+import { billingEvents, members, memberships, payments, renewalAttempts } from '../../db/schema.js';
+import { GatewayUnknownOutcomeError } from '../../integrations/authorizenet/client.js';
 import type {
   PaymentGateway,
   TransactionDetails,
@@ -389,6 +390,87 @@ async function onVoid(deps: EventDeps, n: AnetNotification, attempts: number): P
   }
 }
 
+const last4 = (accountNumber: string | null): string | null =>
+  accountNumber ? (/(\d{4})$/.exec(accountNumber)?.[1] ?? null) : null;
+
+const clearCard = (db: Db, memberIds: string[]) =>
+  Promise.all(
+    memberIds.map((id) =>
+      db
+        .update(members)
+        .set({ cardBrand: null, cardLast4: null, cardExp: null })
+        .where(eq(members.id, id)),
+    ),
+  );
+
+/**
+ * A stored card changed outside our account page (REQ-SUB-5, D59): an edit in the Merchant
+ * Interface, the Account Updater, or our own card update (harmless: the same card is read
+ * again). We show the card as Authorize.Net has it NOW, so the order the notices arrive in
+ * doesn't matter. Renewals always charge the stored profile, so nothing here charges.
+ */
+async function onPaymentProfile(
+  deps: EventDeps,
+  n: AnetNotification,
+  change: 'updated' | 'deleted',
+): Promise<Handled> {
+  const customerProfileId = text(n.payload.customerProfileId);
+  const paymentProfileId = text(n.payload.id);
+  if (!customerProfileId || !paymentProfileId) return done('ignored_no_profile');
+  const [member] = await deps.db
+    .select({ id: members.id })
+    .from(members)
+    .where(
+      and(
+        eq(members.anetCustomerProfileId, customerProfileId),
+        eq(members.anetPaymentProfileId, paymentProfileId),
+      ),
+    );
+  if (!member) return done('ignored_unknown_profile');
+
+  let stored = null;
+  if (change === 'updated') {
+    try {
+      stored = await deps.gateway.getPaymentProfile({ customerProfileId, paymentProfileId });
+    } catch (error) {
+      if (error instanceof GatewayUnknownOutcomeError) return later('profile_read_failed');
+      throw error;
+    }
+  }
+  if (!stored) {
+    // Deleted (or gone by the time we read it): renewals will fail until the member adds a card.
+    await clearCard(deps.db, [member.id]);
+    log.error('ALERT: stored card deleted at Authorize.Net; the member must add a card', {
+      memberId: member.id,
+    });
+    return done('alert_card_deleted', member.id);
+  }
+  await deps.db
+    .update(members)
+    .set({ cardBrand: stored.accountType, cardLast4: last4(stored.accountNumber), cardExp: null })
+    .where(eq(members.id, member.id));
+  return done('card_refreshed', member.id);
+}
+
+/** The whole customer profile was deleted at Authorize.Net: no stored card is left. */
+async function onCustomerDeleted(deps: EventDeps, n: AnetNotification): Promise<Handled> {
+  const customerProfileId = text(n.payload.id);
+  if (!customerProfileId) return done('ignored_no_profile');
+  const found = await deps.db
+    .select({ id: members.id })
+    .from(members)
+    .where(eq(members.anetCustomerProfileId, customerProfileId));
+  if (found.length === 0) return done('ignored_unknown_profile');
+  await clearCard(
+    deps.db,
+    found.map((m) => m.id),
+  );
+  log.error('ALERT: customer profile deleted at Authorize.Net; the member must add a card', {
+    memberId: found[0]!.id,
+  });
+  return done('alert_card_deleted', found[0]!.id);
+}
+
 async function handle(deps: EventDeps, n: AnetNotification, attempts: number): Promise<Handled> {
   const type = n.eventType.replace(/^net\.authorize\./, '');
   switch (type) {
@@ -406,6 +488,12 @@ async function handle(deps: EventDeps, n: AnetNotification, attempts: number): P
       return onRefund(deps, n);
     case 'payment.void.created':
       return onVoid(deps, n, attempts);
+    case 'customer.paymentProfile.updated':
+      return onPaymentProfile(deps, n, 'updated');
+    case 'customer.paymentProfile.deleted':
+      return onPaymentProfile(deps, n, 'deleted');
+    case 'customer.deleted':
+      return onCustomerDeleted(deps, n);
     default:
       if (type.startsWith('customer.subscription.')) {
         // Legacy ARB only (D46): we never create subscriptions any more.
@@ -415,7 +503,7 @@ async function handle(deps: EventDeps, n: AnetNotification, attempts: number): P
         });
         return done('alert_legacy_subscription');
       }
-      // Card changes come through our own account page (M2.4); the rest isn't used.
+      // Profile creations (our checkout makes them) and the rest aren't used.
       return done('ignored');
   }
 }

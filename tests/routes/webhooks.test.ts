@@ -149,7 +149,7 @@ describe('POST /v1/webhooks/authorize-net: signature and storage (REQ-SEC-4)', (
 
   it('a repeat delivery is answered 200 and stored once; an unknown event is stored as ignored', async () => {
     await app();
-    const body = notification('customer.paymentProfile.updated', { id: 'PP1' }, 'N-same');
+    const body = notification('customer.created', { id: 'CP1' }, 'N-same');
     expect((await send(body)).status).toBe(200);
     expect((await send(body)).status).toBe(200);
     const stored = await events();
@@ -176,7 +176,7 @@ describe('POST /v1/webhooks/authorize-net: signature and storage (REQ-SEC-4)', (
       `insert into app.billing_events (source, external_id, event_type, payload, received_at, next_attempt_at)
        values ('webhook', 'N-broken', 'x', '{"bad": true}', now(), now() - interval '1 hour')`,
     );
-    await send(notification('customer.paymentProfile.updated', { id: 'PP1' }, 'N-fine'));
+    await send(notification('customer.created', { id: 'CP1' }, 'N-fine'));
     const res = await t.app.request('/v1/cron/billing-events', {
       headers: { Authorization: `Bearer ${CRON}` },
     });
@@ -916,5 +916,84 @@ describe('charges and events that are not ours', () => {
     await send(notification('payment.refund.created', { id: 'RD-1' }));
     expect((await events())[0]).toMatchObject({ outcome: 'refund_not_completed' });
     expect(await t.db.select().from(payments).where(eq(payments.kind, 'refund'))).toEqual([]);
+  });
+});
+
+describe('stored-card notices (REQ-SUB-5, D59): never charge, show the card as stored now', () => {
+  async function withStoredCard() {
+    const m = await insertMember(t.db, t.config);
+    await t.db
+      .update(members)
+      .set({
+        anetCustomerProfileId: 'CP-500',
+        anetPaymentProfileId: 'PP-600',
+        cardBrand: 'Visa',
+        cardLast4: '1111',
+      })
+      .where(eq(members.id, m.id));
+    return m.id;
+  }
+  const card = async (memberId: string) => {
+    const [row] = await t.db
+      .select({ brand: members.cardBrand, last4: members.cardLast4 })
+      .from(members)
+      .where(eq(members.id, memberId));
+    return row;
+  };
+  const profileNotice = (type: string, id = 'N-card') =>
+    notification(
+      `customer.paymentProfile.${type}`,
+      { customerProfileId: 'CP-500', entityName: 'customerPaymentProfile', id: 'PP-600' },
+      id,
+    );
+
+  it('updated in the Merchant Interface: the card is read again; a repeat changes nothing', async () => {
+    await app();
+    const memberId = await withStoredCard();
+    t.gateway.storedCard = { accountNumber: 'XXXX0015', accountType: 'MasterCard' };
+    expect((await send(profileNotice('updated'))).status).toBe(200);
+    expect((await send(profileNotice('updated'))).status).toBe(200);
+    expect(await card(memberId)).toEqual({ brand: 'MasterCard', last4: '0015' });
+    const stored = await events();
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({ outcome: 'card_refreshed' });
+    expect(t.gateway.paymentProfileReads).toEqual([
+      { customerProfileId: 'CP-500', paymentProfileId: 'PP-600' },
+    ]);
+    expect(t.gateway.profileCharges).toEqual([]);
+  });
+
+  it('a card that is not ours is ignored; a failed read is tried again later', async () => {
+    await app();
+    await withStoredCard();
+    const other = notification(
+      'customer.paymentProfile.updated',
+      { customerProfileId: 'CP-999', id: 'PP-999' },
+      'N-other',
+    );
+    await send(other);
+    t.gateway.onGetPaymentProfile = () => {
+      throw new GatewayUnknownOutcomeError('getCustomerPaymentProfile', 'timeout');
+    };
+    await send(profileNotice('updated', 'N-later'));
+    const byId = new Map((await events()).map((e) => [e.externalId, e]));
+    expect(byId.get('N-other')).toMatchObject({ outcome: 'ignored_unknown_profile' });
+    expect(byId.get('N-later')).toMatchObject({ processedAt: null });
+  });
+
+  it('a deleted card or customer profile: the card shown is cleared (ALERT), nothing charged', async () => {
+    await app();
+    const memberId = await withStoredCard();
+    await send(profileNotice('deleted'));
+    expect(await card(memberId)).toEqual({ brand: null, last4: null });
+    expect((await events())[0]).toMatchObject({ outcome: 'alert_card_deleted' });
+
+    await t.db
+      .update(members)
+      .set({ cardBrand: 'Visa', cardLast4: '1111' })
+      .where(eq(members.id, memberId));
+    await send(notification('customer.deleted', { entityName: 'customerProfile', id: 'CP-500' }));
+    expect(await card(memberId)).toEqual({ brand: null, last4: null });
+    expect(t.gateway.profileCharges).toEqual([]);
   });
 });
