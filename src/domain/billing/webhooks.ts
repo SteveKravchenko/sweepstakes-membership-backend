@@ -413,6 +413,7 @@ async function onPaymentProfile(
   deps: EventDeps,
   n: AnetNotification,
   change: 'updated' | 'deleted',
+  attempts: number,
 ): Promise<Handled> {
   const customerProfileId = text(n.payload.customerProfileId);
   const paymentProfileId = text(n.payload.id);
@@ -427,6 +428,9 @@ async function onPaymentProfile(
       ),
     );
   if (!member) return done('ignored_unknown_profile');
+  // Stored profiles have been seen to lag right after a change (08 §2): read on the first retry
+  // (5 minutes or more later), so the notice of our own card update can't show the old card.
+  if (change === 'updated' && attempts === 0) return later('profile_settling');
 
   let stored = null;
   if (change === 'updated') {
@@ -489,9 +493,9 @@ async function handle(deps: EventDeps, n: AnetNotification, attempts: number): P
     case 'payment.void.created':
       return onVoid(deps, n, attempts);
     case 'customer.paymentProfile.updated':
-      return onPaymentProfile(deps, n, 'updated');
+      return onPaymentProfile(deps, n, 'updated', attempts);
     case 'customer.paymentProfile.deleted':
-      return onPaymentProfile(deps, n, 'deleted');
+      return onPaymentProfile(deps, n, 'deleted', attempts);
     case 'customer.deleted':
       return onCustomerDeleted(deps, n);
     default:

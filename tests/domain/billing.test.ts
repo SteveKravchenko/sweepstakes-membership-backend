@@ -22,6 +22,7 @@ import {
 import { firstPeriod } from '../../src/domain/billing/periods';
 import {
   chargeTry,
+  fixDeadline,
   fixWindowEnd,
   DEFAULT_BILLING_POLICY,
   resolveTry,
@@ -483,7 +484,7 @@ describe('failed payments: day-3 retry and the 7-day fix window (A10)', () => {
 
   it('not fixed by the end of May 8: the membership ends, effective May 1, and is never charged again (T19b)', async () => {
     const { membershipId, memberId } = await declinedOnMay1();
-    at('2027-05-08', '23:59:00');
+    at('2027-05-08', '23:57:00'); // a late retry, just outside the 2-minute margin
     await runBilling(deps);
     expect((await membership(membershipId)).status).toBe('past_due');
 
@@ -659,6 +660,29 @@ describe('failed payments: day-3 retry and the 7-day fix window (A10)', () => {
     at('2027-05-17', '00:00:01');
     await runBilling(deps);
     expect((await membership(membershipId)).status).toBe('expired');
+  });
+
+  it('a June charge whose window starts late can only be fixed until the close, Jul 8 (D62)', async () => {
+    const { membershipId } = await seed({ joined: '2027-05-30' });
+    t.gateway.onProfileCharge = () => t.gateway.decline();
+    at('2027-07-03'); // the cron was down from Jun 30 to Jul 2: the window starts Jul 3
+    expect(await runBilling(deps)).toMatchObject({ declined: 1 });
+    // Without the cap it would run to the end of Jul 10; a fix then would charge but earn nothing.
+    expect(await fixDeadline(t.db, membershipId, '2027-06-30', DEFAULT_BILLING_POLICY)).toEqual(
+      ct('2027-07-08'),
+    );
+    at('2027-07-08', '00:00:01');
+    await runBilling(deps);
+    expect((await membership(membershipId)).status).toBe('expired');
+    expect(t.gateway.profileCharges).toHaveLength(1); // never charged after the close
+  });
+
+  it('no fix starts in the last 2 minutes before the deadline (it could be approved after it)', async () => {
+    const { membershipId } = await declinedOnMay1();
+    const charges = t.gateway.profileCharges.length;
+    at('2027-05-08', '23:58:30'); // the deadline is May 9 00:00 CT
+    await expect(fixPastDue(deps, membershipId)).rejects.toThrow();
+    expect(t.gateway.profileCharges).toHaveLength(charges);
   });
 
   it('renewal can go back on while past due (the fix still pays the month)', async () => {

@@ -3,20 +3,25 @@
  * card update. Renewal off/on and plan changes are in lifecycle.ts; every charge goes through
  * renewals.ts (one try per billing date, D46/D47).
  */
+import { randomBytes } from 'node:crypto';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
 import { findTier } from '../../db/queries/catalog.js';
 import { members, memberships, outbox } from '../../db/schema.js';
 import { GatewayUnknownOutcomeError } from '../../integrations/authorizenet/client.js';
-import type { StoredPaymentProfile } from '../../integrations/authorizenet/gateway.js';
+import type {
+  NewStoredCard,
+  ProfileCreateOutcome,
+  ProfileIds,
+  StoredPaymentProfile,
+} from '../../integrations/authorizenet/gateway.js';
 import { ApiError } from '../../lib/errors.js';
 import { log } from '../../lib/log.js';
 import { formatUsd } from '../../lib/money.js';
 import {
   chargeTry,
   DEFAULT_BILLING_POLICY,
-  fixWindowEnd,
-  fixWindowStart,
+  fixDeadline,
   type BillingDeps,
   type BillingPolicy,
   type TryResult,
@@ -95,11 +100,13 @@ export async function subscriptionView(
   const renewing = m.status === 'active' && !m.cancelAtPeriodEnd;
   let pastDue: SubscriptionView['pastDue'] = null;
   if (m.status === 'past_due' && m.pastDueDate) {
-    const start = await fixWindowStart(db, m.id, m.pastDueDate);
-    pastDue = {
-      dueDate: m.pastDueDate,
-      fixBefore: fixWindowEnd(start, deps.policy ?? DEFAULT_BILLING_POLICY).toISOString(),
-    };
+    const deadline = await fixDeadline(
+      db,
+      m.id,
+      m.pastDueDate,
+      deps.policy ?? DEFAULT_BILLING_POLICY,
+    );
+    pastDue = { dueDate: m.pastDueDate, fixBefore: deadline.toISOString() };
   }
   return {
     status: m.status,
@@ -182,11 +189,95 @@ function last4(accountNumber: string | null): string | null {
   return match ? match[1]! : null;
 }
 
+type Refusal = { kind: 'declined'; code: string } | { kind: 'error'; code: string };
+
+/** Turns a refusal from Authorize.Net into the member's error (and the right log line). */
+function refuse(memberId: string, outcome: Refusal): never {
+  if (outcome.kind === 'declined') {
+    log.warn('Card update declined', { memberId, code: outcome.code });
+    throw new ApiError(
+      402,
+      'CARD_DECLINED',
+      'Your card was declined. Please check the details or use another card.',
+    );
+  }
+  if (NONCE_PROBLEMS.has(outcome.code)) {
+    log.warn('Card update: card details refused', { memberId, code: outcome.code });
+    throw new ApiError(
+      400,
+      'CARD_DATA_INVALID',
+      'We could not read the card details. Please enter them again.',
+    );
+  }
+  // Every card update would fail the same way, past-due fixes included: someone must look.
+  log.error(
+    REQUEST_PROBLEMS.has(outcome.code)
+      ? 'ALERT: card update request refused'
+      : 'Card update refused',
+    { memberId, code: outcome.code },
+  );
+  throw new ApiError(
+    502,
+    'PAYMENT_PROVIDER_ERROR',
+    'The card could not be updated. Please try again later.',
+  );
+}
+
+/** A lost answer while changing the stored card: the member simply tries again. */
+async function unconfirmedOnLoss<T>(memberId: string, call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    if (!(error instanceof GatewayUnknownOutcomeError)) throw error;
+    log.warn('Card update answer lost', { memberId });
+    throw new ApiError(
+      503,
+      'CARD_UPDATE_UNCONFIRMED',
+      'We could not confirm the card update. Please try again.',
+    );
+  }
+}
+
 /**
- * Puts the new card (Accept.js nonce) on the member's stored payment profile; the billing
- * address is the address of record (D48; a move goes through the profile, which re-checks the
- * state). While past due, the missed payment is charged right after, through the same
- * one-try-per-billing-date rule as the day-3 retry, so the two can never both charge.
+ * The stored card is missing (deleted at Authorize.Net, or never stored at checkout): store the
+ * new card as a new payment profile on the member's customer profile, or as a whole new customer
+ * profile if that is gone too. The bank checks the card first (`liveMode`). Review of D55 → D62.
+ */
+async function storeNewCard(
+  deps: CardDeps,
+  memberId: string,
+  member: { email: string; customerProfileId: string | null },
+  card: NewStoredCard,
+): Promise<ProfileIds> {
+  log.warn('Stored card missing: the new card is stored as a new payment profile', { memberId });
+  let outcome: ProfileCreateOutcome = { kind: 'gone' };
+  if (member.customerProfileId) {
+    const customerProfileId = member.customerProfileId;
+    outcome = await unconfirmedOnLoss(memberId, () =>
+      deps.gateway.addPaymentProfile(customerProfileId, card),
+    );
+  }
+  if (outcome.kind === 'gone') {
+    outcome = await unconfirmedOnLoss(memberId, () =>
+      deps.gateway.createCustomerProfile({
+        ...card,
+        // New each time (≤ 20 chars), so it can never be a duplicate of another profile.
+        merchantCustomerId: `VFC${randomBytes(8).toString('hex').toUpperCase()}`,
+        email: member.email,
+      }),
+    );
+  }
+  if (outcome.kind === 'created') return outcome.profile;
+  if (outcome.kind === 'gone') refuse(memberId, { kind: 'error', code: 'E00040' });
+  return refuse(memberId, outcome);
+}
+
+/**
+ * Puts the new card (Accept.js nonce) on the member's stored payment profile, or stores it as a
+ * new one when the stored card is missing; the billing address is the address of record (D48; a
+ * move goes through the profile, which re-checks the state). While past due, the missed payment
+ * is charged right after, through the same one-try-per-billing-date rule as the day-3 retry, so
+ * the two can never both charge.
  */
 export async function updateCard(
   deps: CardDeps,
@@ -199,6 +290,7 @@ export async function updateCard(
   }
   const [member] = await deps.db
     .select({
+      email: members.email,
       firstName: members.firstName,
       lastName: members.lastName,
       address: members.addressLine1,
@@ -210,104 +302,86 @@ export async function updateCard(
     })
     .from(members)
     .where(eq(members.id, memberId));
-  const noCard = () =>
-    new ApiError(409, 'NO_STORED_CARD', 'Please contact support to update your card.');
-  if (!member?.customerProfileId || !member.paymentProfileId) {
-    log.error('ALERT: card update without a stored payment profile', { memberId });
-    throw noCard();
-  }
-  const profile = {
-    customerProfileId: member.customerProfileId,
-    paymentProfileId: member.paymentProfileId,
+  if (!member) throw new ApiError(401, 'UNAUTHORIZED', 'Please log in.');
+  const billTo = {
+    firstName: member.firstName,
+    lastName: member.lastName,
+    address: member.address,
+    city: member.city,
+    state: member.state,
+    zip: member.zip,
   };
+  const ids =
+    member.customerProfileId && member.paymentProfileId
+      ? { customerProfileId: member.customerProfileId, paymentProfileId: member.paymentProfileId }
+      : null;
 
-  let previous: StoredPaymentProfile | null;
-  try {
-    previous = await deps.gateway.getPaymentProfile(profile);
-  } catch (error) {
-    if (!(error instanceof GatewayUnknownOutcomeError)) throw error;
-    throw new ApiError(
-      503,
-      'PAYMENT_PROVIDER_ERROR',
-      'We could not reach the payment service. Please try again in a few minutes.',
-    );
-  }
-  if (!previous) {
-    log.error('ALERT: stored payment profile not found at Authorize.Net', { memberId });
-    throw noCard();
-  }
-
-  let outcome;
-  try {
-    outcome = await deps.gateway.updatePaymentProfile({
-      profile,
-      previous,
-      billTo: {
-        firstName: member.firstName,
-        lastName: member.lastName,
-        address: member.address,
-        city: member.city,
-        state: member.state,
-        zip: member.zip,
-      },
-      opaqueData,
-    });
-  } catch (error) {
-    if (!(error instanceof GatewayUnknownOutcomeError)) throw error;
-    // Setting the card again is harmless, so the member can simply retry.
-    log.warn('Card update answer lost', { memberId });
-    throw new ApiError(
-      503,
-      'CARD_UPDATE_UNCONFIRMED',
-      'We could not confirm the card update. Please try again.',
-    );
-  }
-  if (outcome.kind === 'declined') {
-    log.warn('Card update declined', { memberId, code: outcome.code });
-    throw new ApiError(
-      402,
-      'CARD_DECLINED',
-      'Your card was declined. Please check the details or use another card.',
-    );
-  }
-  if (outcome.kind === 'error') {
-    if (outcome.code === 'E00040') {
-      log.error('ALERT: stored payment profile gone during a card update', { memberId });
-      throw noCard();
-    }
-    if (NONCE_PROBLEMS.has(outcome.code)) {
-      log.warn('Card update: card details refused', { memberId, code: outcome.code });
+  let previous: StoredPaymentProfile | null = null;
+  if (ids) {
+    try {
+      previous = await deps.gateway.getPaymentProfile(ids);
+    } catch (error) {
+      if (!(error instanceof GatewayUnknownOutcomeError)) throw error;
       throw new ApiError(
-        400,
-        'CARD_DATA_INVALID',
-        'We could not read the card details. Please enter them again.',
+        503,
+        'PAYMENT_PROVIDER_ERROR',
+        'We could not reach the payment service. Please try again in a few minutes.',
       );
     }
-    // Every card update would fail the same way, past-due fixes included: someone must look.
-    log.error(
-      REQUEST_PROBLEMS.has(outcome.code)
-        ? 'ALERT: card update request refused'
-        : 'Card update refused',
-      { memberId, code: outcome.code },
-    );
-    throw new ApiError(
-      502,
-      'PAYMENT_PROVIDER_ERROR',
-      'The card could not be updated. Please try again later.',
-    );
   }
 
-  // The new card as Authorize.Net shows it (masked). Stored profiles have been seen to lag
-  // right after a change (08 §2): read until the card differs from the one before, so the fix
-  // below charges the NEW card. Unchanged after the last read = the same card was entered
-  // again, or the change isn't visible yet. A failed read shows no card rather than the old one.
-  const { stored, changed } = await readUpdatedCard(deps, profile, previous);
+  type Result = {
+    profile: ProfileIds;
+    stored: StoredPaymentProfile | null;
+    changed: boolean;
+    replaced: boolean;
+  };
+  const fresh = async (): Promise<Result> => {
+    const created = await storeNewCard(deps, memberId, member, { billTo, opaqueData });
+    // A brand-new profile holds only the new card: no stale-card question, no wait.
+    const read = await deps.gateway.getPaymentProfile(created).catch(() => null);
+    // Not readable yet = Authorize.Net may still be catching up: a fix now could be refused as
+    // "profile gone" on a good card, so the member pays a minute later (retry_later).
+    return { profile: created, stored: read, changed: read !== null, replaced: true };
+  };
+  let result: Result;
+  if (ids && previous) {
+    const current = previous;
+    const outcome = await unconfirmedOnLoss(memberId, () =>
+      deps.gateway.updatePaymentProfile({ profile: ids, previous: current, billTo, opaqueData }),
+    );
+    if (outcome.kind === 'error' && outcome.code === 'E00040') {
+      result = await fresh(); // gone between the read and the update
+    } else if (outcome.kind !== 'updated') {
+      refuse(memberId, outcome);
+    } else {
+      // Stored profiles have been seen to lag right after a change (08 §2): read until the card
+      // differs from the one before, so the fix below charges the NEW card. Unchanged after the
+      // last read = the same card was entered again, or the change isn't visible yet.
+      const read = await readUpdatedCard(deps, ids, current);
+      result = { profile: ids, ...read, replaced: false };
+    }
+  } else {
+    result = await fresh();
+  }
+  const { profile, stored, changed, replaced } = result;
+
   const card = { brand: stored?.accountType ?? null, last4: last4(stored?.accountNumber ?? null) };
   const now = deps.clock.now();
   await deps.db.transaction(async (tx) => {
     await tx
       .update(members)
-      .set({ cardBrand: card.brand, cardLast4: card.last4, cardExp: null })
+      .set({
+        cardBrand: card.brand,
+        cardLast4: card.last4,
+        cardExp: null,
+        ...(replaced
+          ? {
+              anetCustomerProfileId: profile.customerProfileId,
+              anetPaymentProfileId: profile.paymentProfileId,
+            }
+          : {}),
+      })
       .where(eq(members.id, memberId));
     await tx
       .insert(outbox)
@@ -318,7 +392,7 @@ export async function updateCard(
       })
       .onConflictDoNothing();
   });
-  log.info('Card updated', { memberId, membershipId: m.id });
+  log.info('Card updated', { memberId, membershipId: m.id, newStoredCard: replaced });
 
   if (m.status !== 'past_due') return { card, fix: null };
   if (!deps.billingEnabled) {

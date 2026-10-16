@@ -388,7 +388,7 @@ describe('card update (REQ-SUB-3)', () => {
     expect(await outboxTypes()).not.toContain('email.card_updated');
   });
 
-  it('maps a bad nonce, a refusal, a lost answer and a missing profile to clear errors', async () => {
+  it('maps a bad nonce, a refusal and a lost answer to clear errors', async () => {
     await app();
     const { cookie } = await member();
     const cases: [() => void, number, string][] = [
@@ -410,7 +410,6 @@ describe('card update (REQ-SUB-3)', () => {
         503,
         'CARD_UPDATE_UNCONFIRMED',
       ],
-      [() => (t.gateway.onGetPaymentProfile = () => null), 409, 'NO_STORED_CARD'],
     ];
     for (const [arrange, status, code] of cases) {
       arrange();
@@ -620,5 +619,116 @@ describe('review of D55: races, card testing, clear statuses', () => {
     const cookie = /__Host-vfg_session=([^;]+)/.exec(res.headers.get('set-cookie') ?? '')![1]!;
     expect((await json(await putCard(cookie))).fix).toBe('window_over');
     expect(t.gateway.profileCharges).toHaveLength(1);
+  });
+});
+
+describe('the stored card is missing: the new card is stored instead (review of D55 → D62)', () => {
+  const ids = async (memberId: string) => {
+    const [row] = await t.db
+      .select({
+        customer: members.anetCustomerProfileId,
+        payment: members.anetPaymentProfileId,
+        last4: members.cardLast4,
+      })
+      .from(members)
+      .where(eq(members.id, memberId));
+    return row!;
+  };
+
+  it('deleted at Authorize.Net: a new card on the same customer profile, checked by the bank', async () => {
+    await app();
+    const { cookie, memberId } = await member();
+    const customer = `CP${memberId.slice(0, 8)}`;
+    t.gateway.onGetPaymentProfile = (p) =>
+      p.paymentProfileId.startsWith('NEWPP')
+        ? {
+            customerType: 'individual',
+            billTo: {},
+            defaultPaymentProfile: true,
+            ...t.gateway.storedCard,
+          }
+        : null;
+    const res = await putCard(cookie);
+    expect(res.status).toBe(200);
+    expect((await json(res)).subscription.card).toEqual({ brand: 'MasterCard', last4: '0027' });
+    expect(t.gateway.cardUpdates).toEqual([]);
+    expect(t.gateway.addedPaymentProfiles).toHaveLength(1);
+    const added = t.gateway.addedPaymentProfiles[0]!;
+    expect(added.customerProfileId).toBe(customer);
+    expect(added.card.opaqueData).toEqual(NONCE);
+    expect(added.card.billTo).toMatchObject({ address: '1 Test St', state: 'TX' }); // of record
+    expect(await ids(memberId)).toEqual({ customer, payment: 'NEWPP1', last4: '0027' });
+    expect(await outboxTypes()).toContain('email.card_updated');
+  });
+
+  it('the customer profile is gone too, or nothing was stored at checkout: a whole new profile', async () => {
+    await app();
+    const { cookie, memberId } = await member();
+    t.gateway.onGetPaymentProfile = () => null;
+    t.gateway.onAddPaymentProfile = () => ({ kind: 'gone' });
+    expect((await putCard(cookie)).status).toBe(200);
+    expect(await ids(memberId)).toMatchObject({ customer: 'NEWCP1', payment: 'NEWPP1' });
+    expect(t.gateway.createdCustomerProfiles[0]!.merchantCustomerId).toMatch(/^VFC[0-9A-F]{16}$/);
+
+    // Never stored at checkout (no ids at all): straight to a new customer profile.
+    await t.db
+      .update(members)
+      .set({ anetCustomerProfileId: null, anetPaymentProfileId: null })
+      .where(eq(members.id, memberId));
+    t.gateway.onAddPaymentProfile = () => {
+      throw new Error('must not be called');
+    };
+    expect((await putCard(cookie)).status).toBe(200);
+    expect(await ids(memberId)).toMatchObject({ customer: 'NEWCP2', payment: 'NEWPP2' });
+  });
+
+  it('gone between the read and the update (E00040): stored as a new card', async () => {
+    await app();
+    const { cookie, memberId } = await member();
+    t.gateway.onUpdatePaymentProfile = () => ({ kind: 'error', code: 'E00040' });
+    expect((await putCard(cookie)).status).toBe(200);
+    expect((await ids(memberId)).payment).toBe('NEWPP1');
+  });
+
+  it('the bank refuses the new card: nothing stored, the ids stay', async () => {
+    await app();
+    const { cookie, memberId } = await member();
+    t.gateway.onGetPaymentProfile = () => null;
+    t.gateway.onAddPaymentProfile = () => ({ kind: 'declined', code: 'E00027' });
+    const res = await putCard(cookie);
+    expect(res.status).toBe(402);
+    expect((await json(res)).error.code).toBe('CARD_DECLINED');
+    expect((await ids(memberId)).payment).toBe(`PP${memberId.slice(0, 8)}`);
+  });
+
+  it('past due with the stored card gone: the missed month is charged once, on the NEW card', async () => {
+    await app({ BILLING_RUN_ENABLED: 'true' });
+    const { membershipId, email } = await member();
+    const cookie = await pastDue(membershipId, email);
+    t.gateway.onGetPaymentProfile = (p) =>
+      p.paymentProfileId.startsWith('NEWPP')
+        ? {
+            customerType: 'individual',
+            billTo: {},
+            defaultPaymentProfile: true,
+            ...t.gateway.storedCard,
+          }
+        : null;
+    const body = await json(await putCard(cookie));
+    expect(body.fix).toBe('paid');
+    expect(t.gateway.profileCharges).toHaveLength(2); // the declined renewal + ONE fix
+    expect(t.gateway.profileCharges[1]!.profile.paymentProfileId).toBe('NEWPP1');
+  });
+  it('the new card is not readable yet: nothing charged at once (retry_later), then pay now works', async () => {
+    await app({ BILLING_RUN_ENABLED: 'true' });
+    const { membershipId, email } = await member();
+    const cookie = await pastDue(membershipId, email);
+    t.gateway.onGetPaymentProfile = () => null; // the old card is gone; the new one not readable yet
+    const body = await json(await putCard(cookie));
+    expect(body.fix).toBe('retry_later');
+    expect(t.gateway.profileCharges).toHaveLength(1); // only the declined renewal
+    const pay = await json(await call('POST', '/v1/me/subscription/fix', cookie));
+    expect(pay.fix).toBe('paid');
+    expect(t.gateway.profileCharges[1]!.profile.paymentProfileId).toBe('NEWPP1');
   });
 });
