@@ -178,7 +178,7 @@ describe('reference data matches the Official Rules', () => {
     expect(r).toEqual({ t15_in: true, t16_in: false, t28_utc_in: true });
   });
 
-  it('has every rule setting from 03 §4 (version 2.1) with its default', async () => {
+  it('has every rule setting from 03 §4 (version 2.2) with its default', async () => {
     const settings = await rows<{ key: string; value: unknown }>(
       `select key, value from app.rule_settings order by key`,
     );
@@ -193,6 +193,7 @@ describe('reference data matches the Official Rules', () => {
       chargeback_ends_membership: true,
       downgrades_allowed: true,
       eb_email_match: 'trim_lowercase',
+      eb_lost_doubling: 'keep_earned',
       eb_lost_if_membership_ends: true,
       eb_pre_window_signups_qualify: false,
       eb_rejoin_restores: false,
@@ -201,6 +202,7 @@ describe('reference data matches the Official Rules', () => {
       eb_resubscribe_restores: false,
       eb_sources: ['website'],
       eb_subscriber_list_check: 'july_1_upload',
+      eb_unlisted_lost_from: 'end',
       eb_verify_by: 'close',
       export_include_zero_entries: false,
       failed_payment_cure_days: 7,
