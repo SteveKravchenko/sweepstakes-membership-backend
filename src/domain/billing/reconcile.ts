@@ -331,17 +331,17 @@ async function stuckRenewals(deps: EventDeps, run: Run) {
   }
 }
 
-/** Two webhook addresses are the same endpoint: same host (any case), same path (no trailing /). */
+/**
+ * Two webhook addresses are the same endpoint when our router would serve both the same way:
+ * same scheme and host (the URL parser lowercases it and drops the default port) and exactly
+ * the same path. No slash is stripped: a trailing slash is a 404 here (check of 2026-10-19).
+ * The query string is ignored, as the router ignores it.
+ */
 function sameEndpoint(a: string, b: string): boolean {
   try {
     const x = new URL(a);
     const y = new URL(b);
-    const path = (u: URL) => u.pathname.replace(/\/+$/, '');
-    return (
-      x.protocol === y.protocol &&
-      x.host.toLowerCase() === y.host.toLowerCase() &&
-      path(x) === path(y)
-    );
+    return x.protocol === y.protocol && x.host === y.host && x.pathname === y.pathname;
   } catch {
     return false;
   }

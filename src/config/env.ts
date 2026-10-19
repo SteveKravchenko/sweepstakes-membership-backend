@@ -34,6 +34,9 @@ const origin = z.string().refine((value) => {
   }
 }, 'must be an exact https origin like https://voyageforgood.org');
 
+/** The Authorize.Net webhook route (src/routes/webhooks.ts, mounted under /v1). */
+export const ANET_WEBHOOK_PATH = '/v1/webhooks/authorize-net';
+
 /**
  * The database server's root CA (Supabase: Database Settings → SSL Configuration → Download
  * certificate) as PEM text. Vercel keeps line breaks; a value pasted with literal "\n" also works.
@@ -122,19 +125,28 @@ const envSchema = z
       .regex(/^[0-9A-Fa-f]{128}$/, 'must be the 128-character hex Signature Key')
       .optional(),
     /**
-     * This environment's own Authorize.Net webhook address (D64), e.g.
-     * https://<api host>/v1/webhooks/authorize-net. The nightly check expects exactly this
-     * endpoint, active, with every event we handle. Not a secret.
+     * This environment's own Authorize.Net webhook address (D64): https://<api host> +
+     * ANET_WEBHOOK_PATH, exactly (the router serves no other spelling, e.g. a trailing slash is a
+     * 404). The nightly check expects exactly this endpoint, active, with every event we handle.
+     * Not a secret.
      */
     ANET_WEBHOOK_URL: z
       .string()
       .refine((value) => {
         try {
-          return new URL(value).protocol === 'https:';
+          const url = new URL(value);
+          return (
+            url.protocol === 'https:' &&
+            url.pathname === ANET_WEBHOOK_PATH &&
+            !url.search &&
+            !url.hash &&
+            !url.username &&
+            !url.password
+          );
         } catch {
           return false;
         }
-      }, 'must be an https URL')
+      }, `must be https://<this API host>${ANET_WEBHOOK_PATH}, exactly (no trailing slash)`)
       .optional(),
     ALLOWED_ORIGINS: z
       .string()

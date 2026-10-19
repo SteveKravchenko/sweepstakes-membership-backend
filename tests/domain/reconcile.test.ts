@@ -468,17 +468,19 @@ describe("reconciliation: THIS environment's webhook (audit 2026-10-19, D64)", (
     expect(report.findings[0]?.detail).toBe('inactive');
   });
 
-  it('the address is matched without case or trailing-slash noise; another path or scheme is not ours', async () => {
+  it('the address is matched without host case; a trailing slash, another path or scheme is not ours', async () => {
     await app();
     t.gateway.webhooks = [
       {
-        url: 'https://STAGING.example.test/v1/webhooks/authorize-net/',
+        url: 'https://STAGING.example.test/v1/webhooks/authorize-net',
         status: 'active',
         eventTypes: ALL,
       },
     ];
     expect(kinds(await run())).toEqual([]);
     t.gateway.webhooks = [
+      { url: `${ACTIVE_WEBHOOK_URL}/`, status: 'active', eventTypes: ALL },
+      { url: 'https://staging.example.test/v1/webhooks/other', status: 'active', eventTypes: ALL },
       { url: 'https://staging.example.test/v1/webhooks/other', status: 'active', eventTypes: ALL },
       {
         url: 'http://staging.example.test/v1/webhooks/authorize-net',
@@ -487,6 +489,45 @@ describe("reconciliation: THIS environment's webhook (audit 2026-10-19, D64)", (
       },
     ];
     expect(kinds(await run())).toEqual(['alert:webhook_missing']);
+  });
+
+  it('the check accepts an address exactly when our router serves the webhook there (check 2026-10-19)', async () => {
+    await app();
+    const candidates = [
+      ACTIVE_WEBHOOK_URL,
+      `${ACTIVE_WEBHOOK_URL}/`,
+      `${ACTIVE_WEBHOOK_URL}//`,
+      'https://STAGING.EXAMPLE.TEST/v1/webhooks/authorize-net',
+      'https://staging.example.test:443/v1/webhooks/authorize-net',
+      'https://staging.example.test/V1/webhooks/authorize-net',
+      'https://staging.example.test/v1//webhooks/authorize-net',
+      'https://staging.example.test/v1/webhooks/authorize-net?x=1',
+      'https://staging.example.test/v1/webhooks/authorize-net/x',
+    ];
+    const accepted: string[] = [];
+    const routed: string[] = [];
+    for (const url of candidates) {
+      t.gateway.webhooks = [{ url, status: 'active', eventTypes: ALL }];
+      const ok = !kinds(await run()).includes('alert:webhook_missing');
+      // Unsigned: 401 where the webhook handler is, 404 where there is no route.
+      const u = new URL(url);
+      const res = await t.app.request(`${u.pathname}${u.search}`, { method: 'POST', body: '{}' });
+      if (res.status !== 404) routed.push(url);
+      // Accepted by the check ⇒ the handler is really there (never a "healthy" 404).
+      if (ok) expect(res.status, url).toBe(401);
+      if (ok) accepted.push(url);
+    }
+    expect(accepted).toEqual([
+      ACTIVE_WEBHOOK_URL,
+      'https://STAGING.EXAMPLE.TEST/v1/webhooks/authorize-net',
+      'https://staging.example.test:443/v1/webhooks/authorize-net',
+      'https://staging.example.test/v1/webhooks/authorize-net?x=1',
+    ]);
+    // The check may be stricter than the router, never looser: an odd spelling the router
+    // still serves (a doubled inner slash) is reported, so the registration gets the exact URL.
+    expect(routed.filter((url) => !accepted.includes(url))).toEqual([
+      'https://staging.example.test/v1//webhooks/authorize-net',
+    ]);
   });
 
   it('an event we handle is not registered: reported by name', async () => {
