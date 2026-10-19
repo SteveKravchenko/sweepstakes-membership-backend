@@ -1,5 +1,5 @@
 /**
- * The entry engine (03-entry-rules.md version 2.1, "paid months", D39, D43, D44, D45).
+ * The entry engine (03-entry-rules.md version 2.2, "paid months", D39, D43, D44, D45, D64).
  *
  * A pure, deterministic function of stored facts and a moment `asOf`: no clock, no database, no
  * I/O. The same facts, in any order, always give the same result (T27), so every entry run can
@@ -350,15 +350,16 @@ export function computeEntries(input: EntryInput): EntryResult {
     asOf >= end &&
     endedBeforeEnd(membershipOf(c.membershipId));
 
-  // 1. Month credits.
-  const credits = new Map<string, Set<string>>();
+  // 1. Month credits: per month, the plans that earned it and when each first did (a VIP lost
+  // later keeps the doubled part of the months earned before, D64).
+  const credits = new Map<string, Map<string, Date>>();
   const removed: RemovedEntry[] = [];
   const upcoming: Omit<UpcomingEntry, 'earlyBirdAmount'>[] = [];
 
   for (const c of charges) {
     const reason = notKept(c) ? 'not_kept' : removalReason(c);
     const tier = tierOf(c.tierCode);
-    for (const month of earnedMonths(c, reason === null)) {
+    for (const { month, at } of earnedMonths(c, reason === null)) {
       if (reason) {
         removed.push({
           source: 'monthly',
@@ -368,27 +369,38 @@ export function computeEntries(input: EntryInput): EntryResult {
           reason,
         });
       } else {
-        const set = credits.get(month) ?? new Set<string>();
-        set.add(c.tierCode);
-        credits.set(month, set);
+        const plans = credits.get(month) ?? new Map<string, Date>();
+        const earlier = plans.get(c.tierCode);
+        if (!earlier || at < earlier) plans.set(c.tierCode, at);
+        credits.set(month, plans);
       }
     }
   }
 
-  function earnedMonths(c: EntryCharge, good: boolean): string[] {
+  /**
+   * The months a charge earns and when it earned each: when it is credited, i.e. on approval
+   * (every month of a monthly charge, the join month and, with all_at_purchase, every month of
+   * an annual one), or on the 1st for a later annual month credited on its 1st.
+   */
+  function earnedMonths(c: EntryCharge, good: boolean): { month: string; at: Date }[] {
+    const approvedAt = c.approvedAt!;
+    const earned = (month: string) => ({ month, at: approvedAt });
     const first = ctMonth(c.periodStartAt);
     const firstCounts =
       c.kind !== 'initial' ||
       activeDaysIn(c.periodStartAt, c.periodEndAt, first) >= settings.partial_month_min_days;
 
     if (c.billingPeriod === 'monthly') {
-      if (settings.month_credit_rule === 'charge_start_month') return firstCounts ? [first] : [];
+      if (settings.month_credit_rule === 'charge_start_month') {
+        return firstCounts ? [earned(first)] : [];
+      }
       const touched = monthsTouched(c.periodStartAt, minDate(c.periodEndAt, end));
-      return firstCounts ? touched : touched.filter((m) => m !== first);
+      return (firstCounts ? touched : touched.filter((m) => m !== first)).map(earned);
     }
 
     // Annual (A6): the join month at purchase, each later month on its 1st while not ended.
-    const months = firstCounts ? [first] : [];
+    const atPurchase = settings.annual_month_accrual === 'all_at_purchase';
+    const months = firstCounts ? [earned(first)] : [];
     const membership = membershipOf(c.membershipId);
     for (let m = nextMonth(first); ; m = nextMonth(m)) {
       const f = ctMonthInterval(m).start;
@@ -408,7 +420,7 @@ export function computeEntries(input: EntryInput): EntryResult {
           continue;
         }
       }
-      months.push(m);
+      months.push(atPurchase || approvedAt > f ? earned(m) : { month: m, at: f });
     }
     return months;
   }
@@ -438,8 +450,8 @@ export function computeEntries(input: EntryInput): EntryResult {
 
   // 2. Monthly lines: each month once, at the highest credited tier (T48).
   const lines: EntryLine[] = [];
-  for (const [month, codes] of credits) {
-    const tier = [...codes].map(tierOf).reduce((best, t) => (higher(t, best) ? t : best));
+  for (const [month, plans] of credits) {
+    const tier = [...plans.keys()].map(tierOf).reduce((best, t) => (higher(t, best) ? t : best));
     lines.push({
       source: 'monthly',
       month,
@@ -496,9 +508,9 @@ export function computeEntries(input: EntryInput): EntryResult {
     known(facts.subscriberListUploadedAt);
   const needsUpload = settings.eb_subscriber_list_check === 'july_1_upload';
   const isFinal = asOf >= close && (!needsUpload || uploadIn);
-  const vip = vipState();
+  const { vip, lostAt } = vipState();
 
-  function vipState(): VipResult {
+  function vipState(): { vip: VipResult; lostAt: Date | null } {
     const events = facts.waitlistEvents
       .filter((e) => known(e.occurredAt))
       .sort(
@@ -513,23 +525,41 @@ export function computeEntries(input: EntryInput): EntryResult {
       settings.eb_sources.includes(first.source) &&
       first.occurredAt < s.emailPeriodEndAt &&
       (settings.eb_pre_window_signups_qualify || first.occurredAt >= s.emailPeriodStartAt);
-    if (!matched) return noVip();
+    if (!matched) return { vip: noVip(), lostAt: null };
 
     const verifyBy = settings.eb_verify_by === 'close' ? close : end;
     const verified =
       !settings.eb_requires_verified_email ||
       (known(facts.emailVerifiedAt) && facts.emailVerifiedAt < verifyBy);
 
-    let lostReason: VipResult['lostReason'] = null;
+    // Each way VIP is lost before the end, with the moment it happened. The earliest decides
+    // (same moment: in this order), and the doubled part earned before it stays (D64).
+    const losses: { reason: NonNullable<VipResult['lostReason']>; at: Date }[] = [];
     if (settings.eb_requires_continuous_email) {
       const afterFirst = events.slice(events.indexOf(first) + 1).filter((e) => e.occurredAt < end);
-      const unsubscribed = settings.eb_resubscribe_restores
-        ? afterFirst.at(-1)?.type === 'unsubscribe'
-        : afterFirst.some((e) => e.type === 'unsubscribe');
-      if (unsubscribed) lostReason = 'unsubscribed';
-      else if (needsUpload && uploadIn) {
+      // The first unsubscribe; with eb_resubscribe_restores, the start of the last unsubscribed
+      // stretch (none if the email ends subscribed).
+      let unsubscribedAt: Date | null = null;
+      for (const e of afterFirst) {
+        if (e.type === 'unsubscribe') unsubscribedAt ??= e.occurredAt;
+        else if (settings.eb_resubscribe_restores) unsubscribedAt = null;
+      }
+      if (unsubscribedAt) losses.push({ reason: 'unsubscribed', at: unsubscribedAt });
+      if (needsUpload && uploadIn) {
         const row = facts.subscriberListEntry;
-        if (!row || (row.unsubscribedAt && row.unsubscribedAt < end)) lostReason = 'not_on_list';
+        // From the list's unsubscribe date. Missing from the list (no date): when they left is
+        // unknown; by default nothing already earned is taken back (from the end), or from the
+        // last sign-up we know of (eb_unlisted_lost_from, Q31).
+        if (!row) {
+          const known = events.filter((e) => e.type !== 'unsubscribe' && e.occurredAt < end);
+          const lastSubscribe = known.at(-1)?.occurredAt ?? first.occurredAt;
+          losses.push({
+            reason: 'not_on_list',
+            at: settings.eb_unlisted_lost_from === 'end' ? end : lastSubscribe,
+          });
+        } else if (row.unsubscribedAt && row.unsubscribedAt < end) {
+          losses.push({ reason: 'not_on_list', at: row.unsubscribedAt });
+        }
       }
     }
 
@@ -537,12 +567,25 @@ export function computeEntries(input: EntryInput): EntryResult {
     const counted = facts.memberships.filter((m) =>
       charges.some((c) => c.membershipId === m.id && isGood(c)),
     );
-    if (!lostReason && settings.eb_lost_if_membership_ends && counted.length > 0) {
-      const ended = settings.eb_rejoin_restores
-        ? counted.every(endedBeforeEnd)
-        : counted.some(endedBeforeEnd);
-      if (ended) lostReason = 'membership_ended';
+    if (settings.eb_lost_if_membership_ends && counted.length > 0) {
+      // The first counted membership to end; with eb_rejoin_restores, the last one (all ended).
+      const ends = counted
+        .filter(endedBeforeEnd)
+        .map((m) => m.endedAt!)
+        .sort((a, b) => a.getTime() - b.getTime());
+      const ended = settings.eb_rejoin_restores ? ends.length === counted.length : ends.length > 0;
+      if (ended) {
+        losses.push({
+          reason: 'membership_ended',
+          at: settings.eb_rejoin_restores ? ends.at(-1)! : ends[0]!,
+        });
+      }
     }
+    const loss = losses.reduce<(typeof losses)[number] | null>(
+      (best, l) => (!best || l.at < best.at ? l : best),
+      null,
+    );
+    let lostReason: VipResult['lostReason'] = loss?.reason ?? null;
     if (!lostReason && asOf >= close && !verified) lostReason = 'not_verified';
 
     const atRisk =
@@ -552,13 +595,35 @@ export function computeEntries(input: EntryInput): EntryResult {
         return !endedBeforeEnd(m) && ends !== null && ends < end;
       });
     const state: VipState = lostReason ? 'lost' : isFinal && verified ? 'kept' : 'pending';
-    return { state, verified, atRisk, lostReason };
+    return { vip: { state, verified, atRisk, lostReason }, lostAt: loss?.at ?? null };
   }
 
+  // The doubled part, never on the bonus: every monthly line while VIP holds. Once VIP is lost,
+  // the months earned before that moment stay doubled (at the highest plan that had earned the
+  // month by then) and no later month is (eb_lost_doubling = keep_earned, D60 decision 4, D64).
+  // A confirmed email is still needed; the monthly lines are never touched.
   const vipLines = (vip.state === 'pending' || vip.state === 'kept') && vip.verified;
   if (vipLines) {
     for (const line of lines.filter((l) => l.source === 'monthly')) {
       lines.push({ ...line, source: 'early_bird' });
+    }
+  } else if (
+    vip.state === 'lost' &&
+    vip.verified &&
+    lostAt &&
+    settings.eb_lost_doubling === 'keep_earned'
+  ) {
+    for (const [month, plans] of credits) {
+      const before = [...plans].filter(([, at]) => at < lostAt).map(([code]) => tierOf(code));
+      if (before.length === 0) continue;
+      const tier = before.reduce((best, t) => (higher(t, best) ? t : best));
+      lines.push({
+        source: 'early_bird',
+        month,
+        tierCode: tier.code,
+        amount: tier.entriesPerMonth,
+        reason: 'earned_before_vip_lost',
+      });
     }
   }
 

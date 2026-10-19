@@ -155,7 +155,7 @@ describe('entry ledger: runs (REQ-ENT-8)', () => {
     expect(run.lines).toEqual([
       { source: 'monthly', month: '2027-04-01', tierCode: 'explorer', amount: 10 },
     ]);
-    expect(run.rulesVersion).toBe('official-rules-draft-9-final+entries-v2.1');
+    expect(run.rulesVersion).toBe('official-rules-draft-9-final+entries-v2.2');
     expect(run.settings).toMatchObject({ retention_model: 'paid_months' });
     const summary = run.summary as { upcoming: { month: string; amount: number }[] };
     expect(summary.upcoming[0]).toMatchObject({ month: '2027-05', amount: 10 });
@@ -367,6 +367,90 @@ describe('entry ledger: freeze, corrections, VIP, robustness', () => {
     expect(run.lines).toContainEqual(
       expect.objectContaining({ source: 'early_bird', month: '2027-04-01', amount: 10 }),
     );
+  });
+
+  it('VIP lost by an unsubscribe: the new run keeps the doubled months already earned, says why, and recomputing writes nothing (D64)', async () => {
+    const m = await seed();
+    const signup = ct('2027-02-10', '09:00:00');
+    const [sub] = await t.db
+      .insert(waitlistSubscribers)
+      .values({
+        emailHmac: emailLookupHmac(lookupKey, m.email),
+        emailEnc: 'enc',
+        firstSubscribedAt: signup,
+        status: 'subscribed',
+      })
+      .returning({ id: waitlistSubscribers.id });
+    await t.db
+      .insert(waitlistEvents)
+      .values({ subscriberId: sub!.id, type: 'subscribe', source: 'website', occurredAt: signup });
+    await t.db
+      .update(members)
+      .set({ emailVerifiedAt: ct('2027-04-01', '12:00:00') })
+      .where(eq(members.id, m.memberId));
+    const renewal = async (month: string) =>
+      t.db.insert(payments).values({
+        membershipId: m.membershipId,
+        anetTransactionId: `R${month}${m.memberId.slice(0, 8)}`,
+        kind: 'recurring',
+        status: 'captured',
+        amountCents: 1000,
+        periodStartAt: ct(`2027-${month}-01`),
+        periodEndAt: ct(`2027-${month === '05' ? '06' : '07'}-01`),
+        tierCode: 'explorer',
+        billingPeriod: 'monthly',
+        dueDate: `2027-${month}-01`,
+        approvedAt: ct(`2027-${month}-01`, '09:00:00'),
+        submittedAt: ct(`2027-${month}-01`, '09:00:00'),
+      });
+
+    clock.set(ct('2027-05-02', '09:00:00'));
+    await renewal('05');
+    await processEntryJobs(deps, {});
+    expect(await latest(m.memberId)).toMatchObject({ vipState: 'pending', total: 40 });
+
+    clock.set(ct('2027-05-12', '10:00:00'));
+    await t.db.insert(waitlistEvents).values({
+      subscriberId: sub!.id,
+      type: 'unsubscribe',
+      source: 'emailtool_webhook',
+      occurredAt: ct('2027-05-12', '09:00:00'),
+    });
+    await markEntriesDirty(t.db, m.memberId); // waitlist facts: the app marks (no trigger)
+    await processEntryJobs(deps, {});
+    const lost = await latestRun(t.db, q2.id, m.memberId);
+    expect(lost?.run).toMatchObject({
+      vipState: 'lost',
+      vipLostReason: 'unsubscribed',
+      total: 40,
+    });
+    expect(
+      lost?.lines
+        .filter((x) => x.source === 'early_bird')
+        .map((x) => ({ month: x.month, amount: x.amount, reason: x.reason }))
+        .sort((a, b) => String(a.month).localeCompare(String(b.month))),
+    ).toEqual([
+      { month: '2027-04-01', amount: 10, reason: 'earned_before_vip_lost' },
+      { month: '2027-05-01', amount: 10, reason: 'earned_before_vip_lost' },
+    ]);
+    expect(lost?.run.settings).toMatchObject({ eb_lost_doubling: 'keep_earned' });
+
+    clock.set(ct('2027-06-02', '09:00:00'));
+    await renewal('06');
+    await processEntryJobs(deps, {});
+    const june = await latest(m.memberId);
+    expect(june.total).toBe(50); // June earned after the unsubscribe: not doubled
+    expect(june.lines.filter((x) => x.source === 'early_bird')).toHaveLength(2);
+
+    // Recomputing the same facts writes nothing new; the earlier runs are kept as they were.
+    const before = (await runsOf(m.memberId)).length;
+    await markEntriesDirty(t.db, m.memberId);
+    await processEntryJobs(deps, {});
+    await rearmAllEntries(t.db);
+    await processEntryJobs(deps, {});
+    const runs = await runsOf(m.memberId);
+    expect(runs).toHaveLength(before);
+    expect(runs.map((r) => r.total).sort((a, b) => a - b)).toEqual([40, 40, 50]);
   });
 
   it('the inputs hash ignores the order facts were loaded in and the time', async () => {
