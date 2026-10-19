@@ -25,11 +25,29 @@ import { resolveCheckoutWithTransaction, settleHeldCheckout } from '../checkout/
 import { rowsOf } from '../security/rate-limit.js';
 import { recordRefund, recordVoid } from './lifecycle.js';
 import {
+  correctApprovalTime,
   resolveHeldTry,
+  trustedApprovalTime,
   resolveTryWithTransaction,
   reviveFailedTry,
   type BillingDeps,
 } from './renewals.js';
+
+/**
+ * The notices the webhook must be registered for (runbook §2): payments, fraud review, refunds,
+ * voids and the stored-card notices (D59). The nightly check flags a registration without one.
+ */
+export const WEBHOOK_EVENT_TYPES = [
+  'net.authorize.payment.authcapture.created',
+  'net.authorize.payment.fraud.held',
+  'net.authorize.payment.fraud.approved',
+  'net.authorize.payment.fraud.declined',
+  'net.authorize.payment.refund.created',
+  'net.authorize.payment.void.created',
+  'net.authorize.customer.paymentProfile.updated',
+  'net.authorize.customer.paymentProfile.deleted',
+  'net.authorize.customer.deleted',
+] as const;
 
 // ---------------------------------------------------------------------------
 // Signature and payload
@@ -294,16 +312,35 @@ async function onFraudDecision(deps: EventDeps, n: AnetNotification): Promise<Ha
   if (!transId) return done('ignored_no_transaction');
 
   const payment = await paymentByTransId(deps.db, transId);
+  const evidence = approvalEvidence(n);
   if (payment?.kind === 'initial') {
-    if (payment.status !== 'held_for_review') return done('checkout_already_settled');
-    return settleHeld(deps, payment.id, eventTime(n, deps.clock.now()));
+    if (payment.status !== 'held_for_review') {
+      // Settled already (e.g. by the hourly sweep, which knows no decision time).
+      const fixed =
+        evidence &&
+        (await correctApprovalTime(
+          deps.db,
+          payment.id,
+          evidence,
+          payment.submittedAt,
+          deps.clock.now(),
+        ));
+      return done(fixed ? 'checkout_approval_time_corrected' : 'checkout_already_settled');
+    }
+    // The decision time, never in the future or before the charge (D64).
+    const now = deps.clock.now();
+    return settleHeld(
+      deps,
+      payment.id,
+      trustedApprovalTime(eventTime(n, now), payment.submittedAt, now),
+    );
   }
 
   const [attempt] = await deps.db
     .select()
     .from(renewalAttempts)
     .where(eq(renewalAttempts.anetTransactionId, transId));
-  if (attempt) return settleHeldRenewal(deps, attempt);
+  if (attempt) return settleHeldRenewal(deps, attempt, evidence);
   // Our checkout may not have recorded the held charge yet.
   return later('payment_not_recorded');
 }
@@ -318,12 +355,39 @@ async function settleHeld(deps: EventDeps, paymentId: string, decidedAt?: Date):
   return done(`checkout_${result.outcome}`, result.memberId);
 }
 
+/**
+ * The signed time Authorize.Net approved a reviewed charge: the eventDate of a
+ * `payment.fraud.approved` notice (verified with the Signature Key). Anything else is no
+ * approval evidence, and no time is invented (audit 2026-10-19, D64).
+ */
+function approvalEvidence(n: AnetNotification): Date | undefined {
+  if (n.eventType.replace(/^net\.authorize\./, '') !== 'payment.fraud.approved') return undefined;
+  if (!n.eventDate) return undefined;
+  const at = eventTime(n, new Date(Number.NaN));
+  return Number.isNaN(at.getTime()) ? undefined : at;
+}
+
 async function settleHeldRenewal(
   deps: EventDeps,
   attempt: typeof renewalAttempts.$inferSelect,
+  evidence?: Date,
 ): Promise<Handled> {
+  if (attempt.state === 'approved' && evidence && attempt.paymentId) {
+    // Approved already by the daily run's lookup (no decision time): use the signed one.
+    const fixed = await correctApprovalTime(
+      deps.db,
+      attempt.paymentId,
+      evidence,
+      attempt.chargeAttemptedAt,
+      deps.clock.now(),
+    );
+    return done(
+      fixed ? 'renewal_approval_time_corrected' : 'renewal_already_approved',
+      await memberOf(deps.db, attempt.membershipId),
+    );
+  }
   if (attempt.state !== 'held') return done(`renewal_already_${attempt.state}`);
-  const result = await resolveHeldTry(billingDeps(deps), attempt.id);
+  const result = await resolveHeldTry(billingDeps(deps), attempt.id, evidence);
   if (result.kind === 'unknown' || result.kind === 'skipped') return later('review_not_final');
   return done(`renewal_${result.kind}`, await memberOf(deps.db, attempt.membershipId));
 }

@@ -699,6 +699,12 @@ describe('reconciliation reads (M2.5)', () => {
                   url: 'https://staging.example.test/v1/webhooks/authorize-net',
                   status: 'inactive',
                 },
+                {
+                  webhookId: 'W2',
+                  url: 'https://staging.example.test/v1/webhooks/authorize-net',
+                  status: 'active',
+                  eventTypes: ['net.authorize.payment.fraud.approved', ''],
+                },
               ],
               { status },
             ),
@@ -706,7 +712,16 @@ describe('reconciliation reads (M2.5)', () => {
         }),
       );
     expect(await rest(200).listWebhooks()).toEqual([
-      { url: 'https://staging.example.test/v1/webhooks/authorize-net', status: 'inactive' },
+      {
+        url: 'https://staging.example.test/v1/webhooks/authorize-net',
+        status: 'inactive',
+        eventTypes: null,
+      },
+      {
+        url: 'https://staging.example.test/v1/webhooks/authorize-net',
+        status: 'active',
+        eventTypes: ['net.authorize.payment.fraud.approved'],
+      },
     ]);
     expect(calls[0]).toEqual({
       url: 'https://apitest.authorize.net/rest/v1/webhooks',

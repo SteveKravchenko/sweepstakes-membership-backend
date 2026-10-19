@@ -1,5 +1,5 @@
 /**
- * Entry rule settings (03-entry-rules.md §4, version 2.1). One row per key in
+ * Entry rule settings (03-entry-rules.md §4, version 2.2). One row per key in
  * app.rule_settings; every entry run stores the parsed values it used (D33). Keys keep their
  * database names, so the code, the docs and the data use the same words.
  */
@@ -50,6 +50,21 @@ export const entrySettingsSchema = z.strictObject({
   eb_subscriber_list_check: z.enum(['july_1_upload', 'none']),
   eb_lost_if_membership_ends: z.boolean(),
   eb_rejoin_restores: z.boolean(),
+  /**
+   * D60 decision 4 (D64): once VIP is lost (unsubscribe, the July 1 list, the membership ends),
+   * the doubled part already earned for paid months stays and no later month is doubled
+   * (`keep_earned`); `remove_all` = the old rule (03 version 2.1). The only key with a default:
+   * it was added after the hosted databases were seeded, so the code runs before migration
+   * 20261019024234 adds the row (deploy the code first; the older code refuses the new row).
+   * Same for eb_unlisted_lost_from below.
+   */
+  eb_lost_doubling: z.enum(['keep_earned', 'remove_all']).default('keep_earned'),
+  /**
+   * Q31 (D64): a VIP missing from the July 1 list has no unsubscribe date. `end` = lost at the
+   * end, so the doubled part already earned stays; `last_known_subscribe` = lost from the last
+   * sign-up we know of (usually nothing stays doubled). Defaulted like eb_lost_doubling.
+   */
+  eb_unlisted_lost_from: z.enum(['end', 'last_known_subscribe']).default('end'),
   /** Export (M4). */
   export_include_zero_entries: z.boolean(),
   /** Ledger (M2.2): final runs are frozen once the NSC file is made. */
@@ -89,6 +104,8 @@ const defaults: EntrySettings = {
   eb_subscriber_list_check: 'july_1_upload',
   eb_lost_if_membership_ends: true,
   eb_rejoin_restores: false,
+  eb_lost_doubling: 'keep_earned',
+  eb_unlisted_lost_from: 'end',
   export_include_zero_entries: false,
   post_export_policy: 'freeze',
   cap_at_plan_max: true,
@@ -98,14 +115,16 @@ Object.freeze(defaults.eb_sources);
 Object.freeze(defaults.failed_payment_retry_days);
 
 /**
- * The defaults, the same values as migration `20261012170901_rule_settings_v2.sql`. Frozen,
+ * The defaults, the same values as migrations `20261012170901_rule_settings_v2.sql` and
+ * `20261019024234_eb_lost_doubling.sql`. Frozen,
  * arrays included: copy before changing (`{ ...DEFAULT_ENTRY_SETTINGS, eb_sources: [...] }`).
  */
 export const DEFAULT_ENTRY_SETTINGS: Readonly<EntrySettings> = Object.freeze(defaults);
 
 /**
  * Parses the rule_settings rows of one sweepstakes. A missing, unknown or malformed key is an
- * error: a typo must never silently fall back to a default.
+ * error: a typo must never silently fall back to a default (the two exceptions:
+ * `eb_lost_doubling` and `eb_unlisted_lost_from`, see above).
  */
 export function parseEntrySettings(
   rows: readonly { key: string; value: unknown }[],

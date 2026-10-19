@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { ConfigError, databaseCa, loadConfig } from '../../src/config/env';
+import { ANET_WEBHOOK_PATH, ConfigError, databaseCa, loadConfig } from '../../src/config/env';
 
 // A throwaway self-signed certificate (tests/fixtures), standing in for Supabase's root CA.
 const CA_FILE = fileURLToPath(new URL('../fixtures/test-ca.pem', import.meta.url));
@@ -218,6 +218,24 @@ describe('webhook signature key (M2.3)', () => {
     }
     expect(message).toMatch(/ANET_SIGNATURE_KEY must be the 128-character hex Signature Key/);
     expect(message).not.toContain('not-a-signature-key');
+  });
+
+  it("ANET_WEBHOOK_URL (this environment's endpoint, D64) is optional, https and exactly the webhook route", () => {
+    expect(loadConfig(valid()).ANET_WEBHOOK_URL).toBeUndefined();
+    const url = `https://api-staging.example.test${ANET_WEBHOOK_PATH}`;
+    expect(loadConfig({ ...valid(), ANET_WEBHOOK_URL: url }).ANET_WEBHOOK_URL).toBe(url);
+    for (const bad of [
+      `http://api-staging.example.test${ANET_WEBHOOK_PATH}`,
+      `${url}/`,
+      `${url}?x=1`,
+      'https://api-staging.example.test/v1/webhooks/other',
+      'https://api-staging.example.test/',
+      'not a url',
+    ]) {
+      expect(() => loadConfig({ ...valid(), ANET_WEBHOOK_URL: bad }), bad).toThrow(
+        /ANET_WEBHOOK_URL must be https:\/\/<this API host>\/v1\/webhooks\/authorize-net, exactly/,
+      );
+    }
   });
 });
 

@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { ANET_WEBHOOK_PATH } from '../config/env.js';
 import type { AppDeps } from '../create-app.js';
 import {
   anetNotification,
@@ -22,7 +23,8 @@ import { eventDepsFrom, ledgerDepsFrom } from './deps.js';
 export function webhookRoutes(deps: AppDeps): Hono {
   const routes = new Hono();
 
-  routes.post('/webhooks/authorize-net', async (c) => {
+  // Mounted under /v1: the path is ANET_WEBHOOK_PATH, which the nightly check expects.
+  routes.post(ANET_WEBHOOK_PATH.replace(/^\/v1/, ''), async (c) => {
     const key = deps.config.ANET_SIGNATURE_KEY;
     if (!key) throw new ApiError(404, 'NOT_FOUND', 'Not found');
     const raw = new Uint8Array(await c.req.arrayBuffer());

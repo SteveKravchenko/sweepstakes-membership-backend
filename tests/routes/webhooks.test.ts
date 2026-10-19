@@ -26,7 +26,10 @@ import { GatewayUnknownOutcomeError } from '../../src/integrations/authorizenet/
 import { ctDate } from '../../src/lib/time';
 import { createTestApp, postJson, type TestApp } from '../helpers/app';
 import { cloneTestDb, createTestDb, type TestDb } from '../helpers/db';
-import { ct } from '../helpers/entries';
+import { computeEntries } from '../../src/domain/entries/engine';
+import { loadBillingFacts } from '../../src/domain/entries/facts';
+import { DEFAULT_ENTRY_SETTINGS } from '../../src/domain/entries/settings';
+import { CLOSE, ct, Q2_2027, TIERS } from '../helpers/entries';
 import { insertMember } from '../helpers/factories';
 
 /** A throwaway Signature Key in Authorize.Net's format (128 hex characters). */
@@ -273,6 +276,40 @@ describe('held checkouts: the fraud review decides (D27, T33)', () => {
     profile: null,
     accountNumber: 'XXXX1111',
     accountType: 'Visa',
+  });
+
+  it('the decision time counts only between the charge and now; a later signed time corrects it (D64)', async () => {
+    await app('2027-04-10T17:00:00Z');
+    t.gateway.onCharge = held;
+    t.gateway.onProfileRecovery = () => ({ customerProfileId: 'CP-H', paymentProfileId: 'PP-H' });
+    expect((await checkout(checkoutBody())).status).toBe(202);
+    t.gateway.ledger.push({
+      invoiceNumber: 'x',
+      transId: 'H-1',
+      status: 'approvedReview',
+      profile: null,
+    });
+    t.clock.set(new Date('2027-04-10T19:00:00Z'));
+    const approved = (eventDate: string) => ({
+      ...notification('payment.fraud.approved', { id: 'H-1' }),
+      eventDate,
+    });
+
+    // Dated before the charge: not trusted, the time we learned it.
+    expect((await send(approved('2027-04-10T16:00:00.000'))).status).toBe(200);
+    const stored = async () => (await t.db.select().from(payments))[0]!;
+    expect(await stored()).toMatchObject({
+      status: 'captured',
+      approvedAt: new Date('2027-04-10T19:00:00Z'),
+    });
+    // Another signed approval between the charge and now: the time moves earlier, nothing else.
+    expect((await send(approved('2027-04-10T18:00:00.000'))).status).toBe(200);
+    expect((await stored()).approvedAt).toEqual(new Date('2027-04-10T18:00:00Z'));
+    expect((await events()).map((x) => x.outcome)).toEqual([
+      'checkout_approved',
+      'checkout_approval_time_corrected',
+    ]);
+    expect(await t.db.select().from(payments)).toHaveLength(1);
   });
 
   it('approved: the membership starts, the card profile is stored, the set-password link is sent', async () => {
@@ -1017,5 +1054,141 @@ describe('stored-card notices (REQ-SUB-5, D59, D62): never charge, show the card
     await send(notification('customer.deleted', { entityName: 'customerProfile', id: '500' }));
     expect(await card(memberId)).toEqual({ brand: null, last4: null });
     expect(t.gateway.profileCharges).toEqual([]);
+  });
+});
+
+describe('held renewal: the signed approval time is kept (audit 2026-10-19, D64)', () => {
+  const HELD = 'HELD-JUNE-30';
+  /** Patron monthly from May 30; the Jun 30 renewal is held for review. */
+  async function heldJuneRenewal() {
+    await app(ct('2027-05-30', '10:00:00').toISOString());
+    const res = await checkout(checkoutBody());
+    expect(res.status).toBe(201);
+    t.clock.set(ct('2027-06-30', '10:00:00'));
+    t.gateway.onProfileCharge = () => ({
+      kind: 'held_for_review',
+      transId: HELD,
+      profile: null,
+      accountNumber: 'XXXX1111',
+      accountType: 'Visa',
+    });
+    await runBilling({ db: t.db, clock: t.clock, gateway: t.gateway });
+    const [attempt] = await t.db.select().from(renewalAttempts);
+    expect(attempt?.state).toBe('held');
+  }
+  const approve = () =>
+    t.gateway.ledger.push({
+      invoiceNumber: 'x',
+      transId: HELD,
+      status: 'approvedReview',
+      profile: null,
+    });
+  const approval = (eventDate: Date, id?: string) => ({
+    ...notification('payment.fraud.approved', { id: HELD }, id),
+    eventDate: eventDate.toISOString(),
+  });
+  const heldPayment = async () =>
+    (await t.db.select().from(payments)).find((p) => p.anetTransactionId === HELD)!;
+  /** The member's entries at the close, from the stored payments (engine defaults). */
+  async function entriesAtClose() {
+    const [m] = await t.db.select().from(members);
+    const billing = await loadBillingFacts(t.db, m!.id);
+    return computeEntries({
+      sweepstakes: Q2_2027,
+      tiers: TIERS,
+      settings: DEFAULT_ENTRY_SETTINGS,
+      facts: {
+        emailVerifiedAt: null,
+        ineligibleAt: null,
+        waitlistEvents: [],
+        subscriberListUploadedAt: ct('2027-07-01', '12:00:00'),
+        subscriberListEntry: null,
+        corrections: [],
+        ...billing,
+      },
+      asOf: CLOSE,
+    }).total;
+  }
+
+  it('approved Jul 7 20:00 CT, delivered Jul 8 10:00 CT (after the close): June still counts, 50', async () => {
+    await heldJuneRenewal();
+    approve();
+    t.clock.set(ct('2027-07-08', '10:00:00'));
+    expect((await send(approval(ct('2027-07-07', '20:00:00')))).status).toBe(200);
+    expect((await heldPayment()).approvedAt).toEqual(new Date('2027-07-08T01:00:00Z'));
+    expect(await entriesAtClose()).toBe(50);
+    expect(t.gateway.profileCharges).toHaveLength(1); // never charged again
+  });
+
+  it('really approved after the close (Jul 8 08:00 CT): June does not count, 25', async () => {
+    await heldJuneRenewal();
+    approve();
+    t.clock.set(ct('2027-07-08', '10:00:00'));
+    await send(approval(ct('2027-07-08', '08:00:00')));
+    expect((await heldPayment()).approvedAt).toEqual(ct('2027-07-08', '08:00:00'));
+    expect(await entriesAtClose()).toBe(25);
+  });
+
+  it('the daily run approves first (no decision time); the signed time arriving later corrects it, earlier only', async () => {
+    await heldJuneRenewal();
+    approve();
+    t.clock.set(ct('2027-07-08', '09:00:00')); // the daily run's lookup, after the close
+    await runBilling({ db: t.db, clock: t.clock, gateway: t.gateway });
+    expect((await heldPayment()).approvedAt).toEqual(ct('2027-07-08', '09:00:00'));
+    expect(await entriesAtClose()).toBe(25);
+
+    t.clock.set(ct('2027-07-08', '10:00:00'));
+    // A notice dated AFTER what we have changes nothing (never later).
+    await send(approval(ct('2027-07-08', '09:30:00'), 'N-later'));
+    expect((await heldPayment()).approvedAt).toEqual(ct('2027-07-08', '09:00:00'));
+    // The real decision time, earlier: corrected; a duplicate of it changes nothing more.
+    await send(approval(ct('2027-07-07', '20:00:00'), 'N-real'));
+    await send(approval(ct('2027-07-07', '20:00:00'), 'N-real'));
+    await send(approval(ct('2027-07-07', '20:00:00'), 'N-again'));
+    expect((await heldPayment()).approvedAt).toEqual(ct('2027-07-07', '20:00:00'));
+    expect(await entriesAtClose()).toBe(50);
+    expect(
+      (await t.db.select().from(payments)).filter((p) => p.anetTransactionId === HELD),
+    ).toHaveLength(1);
+    const outcomes = (await events()).map((e) => e.outcome).sort();
+    expect(outcomes).toEqual([
+      'renewal_already_approved',
+      'renewal_already_approved',
+      'renewal_approval_time_corrected',
+    ]);
+    expect(t.gateway.profileCharges).toHaveLength(1);
+  });
+
+  it('notice while the review is still open: retried later by the hourly job with its own signed time', async () => {
+    await heldJuneRenewal();
+    t.gateway.ledger.push({
+      invoiceNumber: 'x',
+      transId: HELD,
+      status: 'FDSPendingReview',
+      profile: null,
+    });
+    t.clock.set(ct('2027-07-07', '21:00:00'));
+    await send(approval(ct('2027-07-07', '20:00:00')));
+    expect((await heldPayment()).status).toBe('held_for_review');
+    // Authorize.Net finishes; the stored notice is retried after the close.
+    t.gateway.ledger = t.gateway.ledger.map((e) =>
+      e.transId === HELD ? { ...e, status: 'approvedReview' } : e,
+    );
+    t.clock.set(ct('2027-07-08', '11:00:00'));
+    await t.pg.query(`update app.billing_events set next_attempt_at = now() - interval '1 second'`);
+    const cron = await t.app.request('/v1/cron/billing-events', {
+      headers: { Authorization: `Bearer ${CRON}` },
+    });
+    expect(cron.status).toBe(200);
+    expect((await heldPayment()).approvedAt).toEqual(ct('2027-07-07', '20:00:00'));
+    expect(await entriesAtClose()).toBe(50);
+  });
+
+  it('a decision time in the future is not trusted: the time we learned it is used', async () => {
+    await heldJuneRenewal();
+    approve();
+    t.clock.set(ct('2027-07-02', '10:00:00'));
+    await send(approval(ct('2027-07-09', '10:00:00')));
+    expect((await heldPayment()).approvedAt).toEqual(ct('2027-07-02', '10:00:00'));
   });
 });

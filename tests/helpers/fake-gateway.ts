@@ -16,6 +16,7 @@ import {
   type TransactionDetails,
   type WebhookInfo,
 } from '../../src/integrations/authorizenet/gateway';
+import { WEBHOOK_EVENT_TYPES } from '../../src/domain/billing/webhooks';
 
 type Respond<I, O> = (input: I) => O | Promise<O>;
 
@@ -132,7 +133,9 @@ export class FakeGateway implements PaymentGateway {
     };
   };
   /** Registered webhooks (REST API): one active by default. */
-  webhooks: WebhookInfo[] = [{ url: ACTIVE_WEBHOOK_URL, status: 'active' }];
+  webhooks: WebhookInfo[] = [
+    { url: ACTIVE_WEBHOOK_URL, status: 'active', eventTypes: [...WEBHOOK_EVENT_TYPES] },
+  ];
 
   listLedger(): ListedTransaction[] {
     return this.ledger.map((t) => ({
@@ -176,7 +179,9 @@ export class FakeGateway implements PaymentGateway {
         .filter((t) => t.invoiceNumber === invoiceNumber)
         .map(({ transId, status }) => ({ transId, status, outcome: classifyStatus(status) }));
     this.onListTransactions = () => this.listLedger();
-    this.webhooks = [{ url: ACTIVE_WEBHOOK_URL, status: 'active' }];
+    this.webhooks = [
+      { url: ACTIVE_WEBHOOK_URL, status: 'active', eventTypes: [...WEBHOOK_EVENT_TYPES] },
+    ];
   }
 
   approve(overrides: Partial<Extract<ChargeOutcome, { kind: 'approved' }>> = {}): ChargeOutcome {

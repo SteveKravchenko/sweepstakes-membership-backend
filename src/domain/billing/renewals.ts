@@ -1131,7 +1131,58 @@ async function lookUpTry(deps: BillingDeps, attemptId: string): Promise<TryResul
  * approval is when it counts, 03 §2); refused, voided or expired → declined, and the member can
  * fix it; still held → looked at again on the next run.
  */
-export async function resolveHeldTry(deps: BillingDeps, attemptId: string): Promise<TryResult> {
+/**
+ * The approval time to record for a reviewed charge: the provider's signed decision time when we
+ * have one (a fraud.approved webhook's eventDate), else the moment we learned it. Evidence later
+ * than now, or earlier than the charge itself, isn't trusted (audit 2026-10-19, D64).
+ */
+export function trustedApprovalTime(
+  decidedAt: Date | undefined,
+  chargedAt: Date | null,
+  now: Date,
+): Date {
+  if (!decidedAt || Number.isNaN(decidedAt.getTime()) || decidedAt > now) return now;
+  if (chargedAt && decidedAt < chargedAt) return now;
+  return decidedAt;
+}
+
+/**
+ * A charge already recorded as approved (e.g. by the daily run's lookup, which has no decision
+ * time) gets the signed decision time when that arrives later: only ever EARLIER, never before
+ * the charge, so the month it pays is judged by when it was really approved (the entries close,
+ * D45). Nothing is charged. Returns true if the time changed.
+ */
+export async function correctApprovalTime(
+  db: Db,
+  paymentId: string,
+  decidedAt: Date,
+  chargedAt: Date | null,
+  now: Date,
+): Promise<boolean> {
+  const at = trustedApprovalTime(decidedAt, chargedAt, now);
+  if (at === now) return false;
+  const rows = await db
+    .update(payments)
+    .set({ approvedAt: at })
+    .where(
+      and(
+        eq(payments.id, paymentId),
+        inArray(payments.status, ['captured', 'settled']),
+        isNotNull(payments.approvedAt),
+        sql`${payments.approvedAt} > ${at.toISOString()}::timestamptz`,
+      ),
+    )
+    .returning({ id: payments.id });
+  if (rows.length > 0) log.info('Approval time set from the signed decision', { paymentId });
+  return rows.length > 0;
+}
+
+export async function resolveHeldTry(
+  deps: BillingDeps,
+  attemptId: string,
+  /** The signed decision time (fraud.approved webhook); without it, the time we learn it. */
+  decidedAt?: Date,
+): Promise<TryResult> {
   try {
     const claimed = await claimTry(deps, attemptId, 'held');
     if (!claimed?.anetTransactionId) return { kind: 'skipped', reason: 'busy_or_done' };
@@ -1147,10 +1198,11 @@ export async function resolveHeldTry(deps: BillingDeps, attemptId: string): Prom
     const at = deps.clock.now();
 
     if (details.outcome === 'charged') {
+      const approvedAt = trustedApprovalTime(decidedAt, claimed.chargeAttemptedAt, at);
       await deps.db.transaction(async (tx) => {
         await tx
           .update(payments)
-          .set({ status: 'captured', approvedAt: at })
+          .set({ status: 'captured', approvedAt })
           .where(eq(payments.id, claimed.paymentId!));
         await guardedUpdate(
           tx,

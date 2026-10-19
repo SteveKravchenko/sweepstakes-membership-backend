@@ -52,7 +52,7 @@ import { loadBillingFacts } from './facts.js';
 import { parseEntrySettings, type EntrySettings } from './settings.js';
 
 /** The engine's rules version (03 version 2.1), stored on every run with the Official Rules'. */
-export const ENGINE_VERSION = 'entries-v2.1';
+export const ENGINE_VERSION = 'entries-v2.2';
 export const RECOMPUTE_JOB = 'entries.recompute';
 /** A failed recompute is tried again after attempts × this (capped at an hour). */
 const RETRY_STEP_SECONDS = 5 * 60;

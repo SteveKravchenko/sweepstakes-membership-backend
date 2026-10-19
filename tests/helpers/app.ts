@@ -6,7 +6,7 @@ import { CLIENT_HEADER, CLIENT_HEADER_VALUE } from '../../src/http';
 import { MemoryMailer } from '../../src/integrations/mail';
 import { FakeClock } from '../../src/lib/time';
 import { createTestDb, type TestDb } from './db';
-import { FakeGateway } from './fake-gateway';
+import { ACTIVE_WEBHOOK_URL, FakeGateway } from './fake-gateway';
 
 export const TEST_ORIGIN = 'https://voyageforgood.org';
 
@@ -31,6 +31,7 @@ export function testConfig(overrides: Record<string, string> = {}): AppConfig {
     ANET_TRANSACTION_KEY: 'test-transaction-key',
     ANET_PUBLIC_CLIENT_KEY: 'test-public-client-key',
     ALLOWED_ORIGINS: `${TEST_ORIGIN},https://www.voyageforgood.org`,
+    ANET_WEBHOOK_URL: ACTIVE_WEBHOOK_URL,
     ...overrides,
   });
 }

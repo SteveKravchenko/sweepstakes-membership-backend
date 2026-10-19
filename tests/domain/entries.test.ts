@@ -1,5 +1,5 @@
 /**
- * The entry engine against every scenario in 03-entry-rules.md §5 (version 2.1, D39/D43/D44).
+ * The entry engine against every scenario in 03-entry-rules.md §5 (version 2.2, D39/D43/D44/D64).
  * Test names start with the scenario id. Checkout-only scenarios (T23–T26) are in the checkout
  * and eligibility tests, email matching (T17, T18) in contact.test.ts, the frozen export run
  * (T57) in the ledger tests (M2.2) and the NSC file (T50) in the export tests (M4).
@@ -13,11 +13,19 @@ import {
   entrySettingsSchema,
   parseEntrySettings,
 } from '../../src/domain/entries/settings';
+import { addDays } from '../../src/lib/time';
 import { byMonth, CLOSE, ct, Person, Q2_2027, TIERS } from '../helpers/entries';
 
 const APR = '2027-04';
 const MAY = '2027-05';
 const JUN = '2027-06';
+
+/** Every CT date from `from` to `to`, both included. */
+function days(from: string, to: string): string[] {
+  const out: string[] = [];
+  for (let d = from; d <= to; d = addDays(d, 1)) out.push(d);
+  return out;
+}
 
 describe('windows (03 §2)', () => {
   it('closes on Jul 8, 2027 00:00 CT: the day after the last 7-day fix window', () => {
@@ -42,6 +50,33 @@ describe('settings (03 §4)', () => {
     expect(() =>
       parseEntrySettings(
         rows.map((r) => (r.key === 'failed_payment_cure_days' ? { ...r, value: '7' } : r)),
+      ),
+    ).toThrow();
+  });
+
+  it('eb_lost_doubling, eb_unlisted_lost_from: the defaults when the rows are missing (deploy order), a bad value refused (D64)', () => {
+    const rows = Object.entries(DEFAULT_ENTRY_SETTINGS).map(([key, value]) => ({ key, value }));
+    const without = rows.filter(
+      (r) => r.key !== 'eb_lost_doubling' && r.key !== 'eb_unlisted_lost_from',
+    );
+    expect(parseEntrySettings(without)).toMatchObject({
+      eb_lost_doubling: 'keep_earned',
+      eb_unlisted_lost_from: 'end',
+    });
+    expect(parseEntrySettings(without)).toEqual(DEFAULT_ENTRY_SETTINGS);
+    expect(() =>
+      parseEntrySettings(
+        rows.map((r) => (r.key === 'eb_unlisted_lost_from' ? { ...r, value: null } : r)),
+      ),
+    ).toThrow();
+    expect(
+      parseEntrySettings(
+        rows.map((r) => (r.key === 'eb_lost_doubling' ? { ...r, value: 'remove_all' } : r)),
+      ).eb_lost_doubling,
+    ).toBe('remove_all');
+    expect(() =>
+      parseEntrySettings(
+        rows.map((r) => (r.key === 'eb_lost_doubling' ? { ...r, value: 'keep' } : r)),
       ),
     ).toThrow();
   });
@@ -189,14 +224,24 @@ describe('plans and months', () => {
 });
 
 describe('VIP Early Bird', () => {
-  it('T13 VIP unsubscribes May 12: the doubled part goes, 30', () => {
+  it('T13 VIP unsubscribes May 12: April and May stay doubled, June is not, 50 (D64)', () => {
     const p = new Person();
     p.vip();
     p.monthly('explorer', '2027-04-01');
     p.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-05-12', '09:00:00'));
     const r = p.entries();
-    expect(r.total).toBe(30);
-    expect(r.vip.lostReason).toBe('unsubscribed');
+    expect(r.total).toBe(50);
+    expect(r.vip).toMatchObject({ state: 'lost', lostReason: 'unsubscribed' });
+    expect(byMonth(r, 'monthly')).toEqual({ [APR]: 10, [MAY]: 10, [JUN]: 10 });
+    expect(byMonth(r, 'early_bird')).toEqual({ [APR]: 10, [MAY]: 10 });
+    expect(r.lines.filter((l) => l.source === 'early_bird').map((l) => l.reason)).toEqual([
+      'earned_before_vip_lost',
+      'earned_before_vip_lost',
+    ]);
+
+    // The old rule (03 version 2.1) stays available as a setting.
+    p.settings.eb_lost_doubling = 'remove_all';
+    expect(p.entries().total).toBe(30);
   });
 
   it('T14 a Jan 20 sign-up is not VIP, also when the email is sent again on Feb 10 (A7)', () => {
@@ -258,7 +303,7 @@ describe('VIP Early Bird', () => {
     expect(late.entries().total).toBe(10);
   });
 
-  it('T39 VIP turns renewal off May 20 (paid to May 31): at risk until Jun 1, then lost', () => {
+  it('T39 VIP turns renewal off May 20 (paid to May 31): at risk until Jun 1, then lost; the doubled April and May stay, 40', () => {
     const p = new Person();
     p.vip();
     const m = p.monthly('explorer', '2027-04-01', { charges: 2 });
@@ -274,9 +319,16 @@ describe('VIP Early Bird', () => {
     expect(p.entries(ct('2027-05-31', '23:59:59')).vip.state).toBe('pending');
     expect(p.entries(ct('2027-06-01')).vip.lostReason).toBe('membership_ended');
 
+    expect(p.entries(ct('2027-06-01')).total).toBe(40); // nothing taken back (D64)
     const final = p.entries();
-    expect(final.total).toBe(20);
+    expect(final.total).toBe(40);
     expect(final.vip.lostReason).toBe('membership_ended');
+    expect(byMonth(final, 'early_bird')).toEqual({ [APR]: 10, [MAY]: 10 });
+    expect(final.upcoming).toEqual([]);
+
+    p.settings.eb_lost_doubling = 'remove_all';
+    expect(p.entries().total).toBe(20);
+    p.settings.eb_lost_doubling = 'keep_earned';
 
     // Turned back on before the paid time ran out: nothing is lost.
     Object.assign(m.membership, {
@@ -306,15 +358,27 @@ describe('VIP Early Bird', () => {
     expect(p.entries()).toMatchObject({ total: 70, vip: { state: 'kept', atRisk: false } });
   });
 
-  it('T41 VIP missing from the July 1 upload loses VIP; without the upload the run stays provisional', () => {
+  it('T41 VIP missing from the July 1 upload loses VIP; with no date nothing earned is taken back (Q31); without the upload the run stays provisional', () => {
     const p = new Person();
     p.vip({ onList: false });
     p.monthly('explorer', '2027-04-01');
     expect(p.entries()).toMatchObject({
-      total: 30,
+      total: 60,
       status: 'final',
-      vip: { lostReason: 'not_on_list' },
+      vip: { state: 'lost', lostReason: 'not_on_list' },
     });
+    p.settings.eb_lost_doubling = 'remove_all';
+    expect(p.entries().total).toBe(30);
+    p.settings.eb_lost_doubling = 'keep_earned';
+
+    // Q31 option: lost from the last sign-up we know of (Feb 15): nothing stays doubled; after a
+    // repeat sign-up on May 5, April and May (earned before it) stay doubled.
+    p.settings.eb_unlisted_lost_from = 'last_known_subscribe';
+    expect(p.entries().total).toBe(30);
+    p.waitlist('subscribe', 'website', ct('2027-05-05', '09:00:00'));
+    expect(p.entries().total).toBe(50);
+    p.facts.waitlistEvents.pop();
+    p.settings.eb_unlisted_lost_from = 'end';
     expect(p.entries(ct('2027-06-15'))).toMatchObject({
       total: 60,
       status: 'provisional',
@@ -329,13 +393,19 @@ describe('VIP Early Bird', () => {
     });
   });
 
-  it('T41 an unsubscribe date on the list counts only before the end', () => {
+  it('T41 an unsubscribe date on the list counts only before the end, and from that date', () => {
     const p = new Person();
     p.vip();
     p.monthly('explorer', '2027-04-01');
     p.facts.subscriberListEntry = { unsubscribedAt: ct('2027-07-01', '08:00:00') };
-    expect(p.entries().total).toBe(60);
+    expect(p.entries()).toMatchObject({ total: 60, vip: { state: 'kept' } });
+    // Jun 30: VIP lost, but every month was earned before it.
     p.facts.subscriberListEntry = { unsubscribedAt: ct('2027-06-30', '23:00:00') };
+    expect(p.entries()).toMatchObject({ total: 60, vip: { lostReason: 'not_on_list' } });
+    // May 12: June is no longer doubled.
+    p.facts.subscriberListEntry = { unsubscribedAt: ct('2027-05-12', '09:00:00') };
+    expect(p.entries().total).toBe(50);
+    p.settings.eb_lost_doubling = 'remove_all';
     expect(p.entries().total).toBe(30);
   });
 
@@ -351,19 +421,23 @@ describe('VIP Early Bird', () => {
     });
   });
 
-  it('T42 unsubscribe May 12, re-subscribe Jun 1: not restored (A8)', () => {
+  it('T42 unsubscribe May 12, re-subscribe Jun 1: not restored (A8), April and May stay doubled, 50', () => {
     const p = new Person();
     p.vip();
     p.monthly('explorer', '2027-04-01');
     p.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-05-12', '09:00:00'));
     p.waitlist('resubscribe', 'website', ct('2027-06-01', '09:00:00'));
-    expect(p.entries().total).toBe(30);
+    expect(p.entries()).toMatchObject({ total: 50, vip: { lostReason: 'unsubscribed' } });
 
     p.settings.eb_resubscribe_restores = true;
-    expect(p.entries().total).toBe(60);
+    expect(p.entries()).toMatchObject({ total: 60, vip: { state: 'kept' } });
+
+    // Restores on, but unsubscribed again Jun 10: lost from Jun 10, June was earned Jun 1.
+    p.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-06-10', '09:00:00'));
+    expect(p.entries()).toMatchObject({ total: 60, vip: { lostReason: 'unsubscribed' } });
   });
 
-  it('T43 VIP whose Jun 1 charge fails: not fixed → lost (20); fixed Jun 4 → 60', () => {
+  it('T43 VIP whose Jun 1 charge fails: not fixed → lost, April and May stay doubled (40); fixed Jun 4 → 60', () => {
     const notFixed = new Person();
     notFixed.vip();
     const a = notFixed.monthly('explorer', '2027-04-01', { charges: 2 });
@@ -372,10 +446,14 @@ describe('VIP Early Bird', () => {
     expect(notFixed.entries(ct('2027-06-05')).vip.state).toBe('pending'); // still inside the window
     expect(notFixed.entries(ct('2027-06-08', '23:59:59')).vip.state).toBe('pending');
     expect(notFixed.entries(ct('2027-06-09')).vip.lostReason).toBe('membership_ended');
+    expect(notFixed.entries(ct('2027-06-08', '23:59:59')).total).toBe(40);
+    expect(notFixed.entries(ct('2027-06-09')).total).toBe(40); // never goes down (D64)
     expect(notFixed.entries()).toMatchObject({
-      total: 20,
+      total: 40,
       vip: { lostReason: 'membership_ended' },
     });
+    notFixed.settings.eb_lost_doubling = 'remove_all';
+    expect(notFixed.entries().total).toBe(20);
 
     const fixed = new Person();
     fixed.vip();
@@ -385,13 +463,19 @@ describe('VIP Early Bird', () => {
     expect(fixed.entries().total).toBe(60);
   });
 
-  it('T44 VIP who cancels (paid to Apr 30) and rejoins May 10 loses VIP: 30 (Q24)', () => {
+  it('T44 VIP who cancels (paid to Apr 30) and rejoins May 10 loses VIP from May 1: April stays doubled, 40 (Q24)', () => {
     const p = new Person();
     p.vip();
     const first = p.monthly('explorer', '2027-04-01', { charges: 1 });
     p.renewalOff(first.membership, '2027-05-01');
     p.monthly('explorer', '2027-05-10', { charges: 2 });
-    expect(p.entries()).toMatchObject({ total: 30, vip: { lostReason: 'membership_ended' } });
+    const r = p.entries();
+    expect(r).toMatchObject({ total: 40, vip: { lostReason: 'membership_ended' } });
+    expect(byMonth(r, 'early_bird')).toEqual({ [APR]: 10 });
+
+    p.settings.eb_lost_doubling = 'remove_all';
+    expect(p.entries().total).toBe(30);
+    p.settings.eb_lost_doubling = 'keep_earned';
 
     p.settings.eb_rejoin_restores = true;
     expect(p.entries().total).toBe(60);
@@ -436,6 +520,254 @@ describe('VIP Early Bird', () => {
     const r = p.entries();
     expect(byMonth(r, 'monthly')).toEqual({ [APR]: 25, [MAY]: 25 });
     expect(r.vip.state).toBe('kept');
+  });
+});
+
+describe('VIP lost before Jun 30: the doubled part already earned stays (D60 decision 4, D64)', () => {
+  it('audit reproduction: Explorer VIP pays April and May, renewal ends Jun 1: 40', () => {
+    const p = new Person();
+    p.vip();
+    const m = p.monthly('explorer', '2027-04-01', { charges: 2 });
+    p.renewalOff(m.membership, '2027-06-01', ct('2027-05-20', '14:00:00'));
+    expect(p.entries().total).toBe(40);
+  });
+
+  it('timing: a month is doubled only if it was earned before VIP was lost', () => {
+    // The Jun 1 renewal is approved at 04:00 CT (helper). Unsubscribe just before / after it.
+    const before = new Person();
+    before.vip();
+    before.monthly('explorer', '2027-04-01');
+    before.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-06-01', '03:59:59'));
+    expect(byMonth(before.entries(), 'early_bird')).toEqual({ [APR]: 10, [MAY]: 10 });
+
+    const after = new Person();
+    after.vip();
+    after.monthly('explorer', '2027-04-01');
+    after.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-06-01', '04:00:01'));
+    expect(after.entries().total).toBe(60);
+
+    // At the same instant: not before, so not doubled.
+    const same = new Person();
+    same.vip();
+    same.monthly('explorer', '2027-04-01');
+    same.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-06-01', '04:00:00'));
+    expect(same.entries().total).toBe(50);
+  });
+
+  it('an unsubscribe before the membership starts keeps nothing (T53 stays 30)', () => {
+    const p = new Person();
+    p.vip();
+    p.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-03-20', '09:00:00'));
+    p.monthly('explorer', '2027-04-01');
+    expect(p.entries()).toMatchObject({ total: 30, vip: { lostReason: 'unsubscribed' } });
+    expect(byMonth(p.entries(), 'early_bird')).toEqual({});
+  });
+
+  it('a held renewal approved after the unsubscribe is not doubled; the fix of a failed month neither', () => {
+    const held = new Person();
+    held.vip();
+    const m = held.monthly('explorer', '2027-04-01');
+    m.charges[2]!.approvedAt = ct('2027-06-03', '10:00:00'); // June held, approved Jun 3
+    held.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-06-02', '09:00:00'));
+    expect(byMonth(held.entries(), 'early_bird')).toEqual({ [APR]: 10, [MAY]: 10 });
+
+    const fixed = new Person();
+    fixed.vip();
+    const b = fixed.monthly('explorer', '2027-04-01', { charges: 2 });
+    fixed.declined(b, '2027-06-01', 'explorer');
+    fixed.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-06-02', '09:00:00'));
+    fixed.fix(b, '2027-06-01', 'explorer', ct('2027-06-04', '15:00:00'));
+    expect(fixed.entries()).toMatchObject({ total: 50, vip: { lostReason: 'unsubscribed' } });
+  });
+
+  it('the earliest way of losing VIP decides when doubling stopped', () => {
+    // Membership ends Jun 1 (renewal off), unsubscribes later on Jun 15.
+    const ended = new Person();
+    ended.vip();
+    const a = ended.monthly('explorer', '2027-04-01', { charges: 2 });
+    ended.renewalOff(a.membership, '2027-06-01');
+    ended.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-06-15', '09:00:00'));
+    expect(ended.entries()).toMatchObject({ total: 40, vip: { lostReason: 'membership_ended' } });
+
+    // Our record says unsubscribed Jun 15, the July 1 list says Apr 20: April only.
+    const listed = new Person();
+    listed.vip();
+    listed.monthly('explorer', '2027-04-01');
+    listed.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-06-15', '09:00:00'));
+    listed.facts.subscriberListEntry = { unsubscribedAt: ct('2027-04-20', '09:00:00') };
+    const r = listed.entries();
+    expect(r).toMatchObject({ total: 40, vip: { lostReason: 'not_on_list' } });
+    expect(byMonth(r, 'early_bird')).toEqual({ [APR]: 10 });
+  });
+
+  it('annual VIP who unsubscribes May 12: April and May doubled, June not, the bonus never: 60', () => {
+    const p = new Person();
+    p.vip();
+    p.annual('explorer', '2027-04-01');
+    p.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-05-12', '09:00:00'));
+    const r = p.entries();
+    expect(r.total).toBe(30 + 10 + 20);
+    expect(byMonth(r, 'early_bird')).toEqual({ [APR]: 10, [MAY]: 10 });
+    expect(r.lines.filter((l) => l.source === 'annual_bonus')).toHaveLength(1);
+
+    // With all months credited at purchase, every month was earned before May 12.
+    p.settings.annual_month_accrual = 'all_at_purchase';
+    expect(p.entries().total).toBe(70);
+  });
+
+  it('the doubled part follows the plan that had earned the month by then', () => {
+    // Explorer, Patron from the May 1 charge (T11), unsubscribes May 12.
+    const up = new Person();
+    up.vip();
+    up.monthly(['explorer', 'patron', 'patron'], '2027-04-01');
+    up.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-05-12', '09:00:00'));
+    const r = up.entries();
+    expect(byMonth(r, 'early_bird')).toEqual({ [APR]: 10, [MAY]: 25 });
+    expect(r.total).toBe(10 + 25 + 25 + 10 + 25);
+
+    // April earned by Explorer (Apr 1) and by Patron (Apr 20, after a termination on Apr 15):
+    // lost Apr 15, so April's doubled part is Explorer's; the monthly line is Patron's.
+    const two = new Person();
+    two.vip();
+    const a = two.monthly('explorer', '2027-04-01', { charges: 1 });
+    Object.assign(a.membership, {
+      endedAt: ct('2027-04-15', '09:00:00'),
+      endKnownAt: ct('2027-04-15', '09:00:00'),
+      nextCharge: null,
+    });
+    two.monthly('patron', '2027-04-20');
+    const t2 = two.entries();
+    expect(t2.vip.lostReason).toBe('membership_ended');
+    expect(byMonth(t2, 'monthly')).toEqual({ [APR]: 25, [MAY]: 25, [JUN]: 25 });
+    expect(byMonth(t2, 'early_bird')).toEqual({ [APR]: 10 });
+    expect(t2.total).toBe(85);
+  });
+
+  it('refunds and chargebacks still take the month with its doubled part; a billing error restores it', () => {
+    const p = new Person();
+    p.vip();
+    const m = p.monthly('explorer', '2027-04-01');
+    p.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-05-12', '09:00:00'));
+    p.refund(m.charges[0]!, ct('2027-05-20', '09:00:00'));
+    expect(byMonth(p.entries(), 'early_bird')).toEqual({ [MAY]: 10 });
+    expect(p.entries().total).toBe(20 + 10);
+
+    p.facts.refunds[0]!.billingErrorAt = ct('2027-05-21', '09:00:00');
+    expect(p.entries().total).toBe(50);
+
+    const cb = new Person();
+    cb.vip();
+    const c = cb.monthly('explorer', '2027-04-01', { charges: 2 });
+    cb.chargeback(c.charges[1]!, ct('2027-05-20', '09:00:00')); // May charged back, ends May 20
+    const r = cb.entries();
+    expect(r.vip.lostReason).toBe('membership_ended');
+    expect(byMonth(r, 'monthly')).toEqual({ [APR]: 10 });
+    expect(byMonth(r, 'early_bird')).toEqual({ [APR]: 10 });
+  });
+
+  it('the email must still be confirmed: an unconfirmed VIP who unsubscribes keeps no doubled part', () => {
+    const p = new Person();
+    p.vip({ verifiedAt: null });
+    p.monthly('explorer', '2027-04-01');
+    p.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-05-12', '09:00:00'));
+    expect(p.entries()).toMatchObject({ total: 30, vip: { verified: false } });
+    p.facts.emailVerifiedAt = ct('2027-07-02', '09:00:00'); // confirmed by the close
+    expect(p.entries().total).toBe(50);
+  });
+
+  it('as of any date the total never goes down when VIP is lost; recomputing gives the same lines', () => {
+    const p = new Person();
+    p.vip();
+    p.monthly('explorer', '2027-04-01');
+    p.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-05-12', '09:00:00'));
+    const totals = [
+      '2027-04-15',
+      '2027-05-11',
+      '2027-05-12',
+      '2027-05-13',
+      '2027-06-02',
+      '2027-07-08',
+    ].map((d) => p.entries(ct(d, '12:00:00')).total);
+    expect(totals).toEqual([20, 40, 40, 40, 50, 50]);
+    expect(p.entries(ct('2027-05-11', '12:00:00')).vip.state).toBe('pending');
+    expect(p.entries(ct('2027-05-12', '12:00:00')).vip.state).toBe('lost');
+    expect(p.entries()).toEqual(p.entries());
+  });
+
+  it('every_paid_month_touched: a month paid ahead stays doubled after a later unsubscribe (review M1)', () => {
+    const p = new Person();
+    p.settings.month_credit_rule = 'every_paid_month_touched';
+    p.vip();
+    p.monthly('explorer', '2027-04-15'); // charges Apr 15, May 15 (pays May + June), Jun 15
+    p.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-05-20', '09:00:00'));
+    expect(p.entries(ct('2027-05-18')).total).toBe(60);
+    expect(p.entries(ct('2027-05-21')).total).toBe(60);
+    expect(p.entries()).toMatchObject({ total: 60, vip: { lostReason: 'unsubscribed' } });
+
+    // Unsubscribed before the May 15 charge: June (paid then) is not doubled.
+    p.facts.waitlistEvents.at(-1)!.occurredAt = ct('2027-05-10', '09:00:00');
+    expect(byMonth(p.entries(), 'early_bird')).toEqual({ [APR]: 10, [MAY]: 10 });
+  });
+
+  it('day by day, losing VIP never lowers a total (T13, T39, T42, T43, T44, annual, months touched)', () => {
+    const t13 = new Person();
+    t13.vip();
+    t13.monthly('explorer', '2027-04-01');
+    t13.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-05-12', '09:00:00'));
+
+    const t39 = new Person();
+    t39.vip();
+    const a = t39.monthly('explorer', '2027-04-01', { charges: 2 });
+    t39.renewalOff(a.membership, '2027-06-01', ct('2027-05-20', '14:00:00'));
+
+    const t42 = new Person();
+    t42.vip();
+    t42.monthly('patron', '2027-04-01');
+    t42.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-05-12', '09:00:00'));
+    t42.waitlist('resubscribe', 'website', ct('2027-06-01', '09:00:00'));
+
+    const t43 = new Person();
+    t43.vip();
+    const b = t43.monthly('explorer', '2027-04-01', { charges: 2 });
+    t43.declined(b, '2027-06-01', 'explorer');
+    t43.notFixed(b.membership, '2027-06-01');
+
+    const t44 = new Person();
+    t44.vip();
+    const c = t44.monthly('explorer', '2027-04-01', { charges: 1 });
+    t44.renewalOff(c.membership, '2027-05-01');
+    t44.monthly('explorer', '2027-05-10', { charges: 2 });
+
+    const annual = new Person();
+    annual.vip();
+    annual.annual('ambassador', '2027-04-10');
+    annual.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-05-25', '09:00:00'));
+
+    const touched = new Person();
+    touched.settings.month_credit_rule = 'every_paid_month_touched';
+    touched.vip();
+    touched.monthly('explorer', '2027-04-15');
+    touched.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-05-20', '09:00:00'));
+
+    for (const [name, p] of Object.entries({ t13, t39, t42, t43, t44, annual, touched })) {
+      let last = 0;
+      for (const d of days('2027-04-01', '2027-07-08')) {
+        const total = p.entries(ct(d, '12:00:00')).total;
+        expect(total, `${name} on ${d}`).toBeGreaterThanOrEqual(last);
+        last = total;
+      }
+    }
+  });
+
+  it('the cap still applies to kept doubled entries (Ambassador annual, unsubscribes Jun 15)', () => {
+    const p = new Person();
+    p.vip();
+    p.annual('ambassador', '2027-04-01');
+    p.waitlist('unsubscribe', 'emailtool_webhook', ct('2027-06-15', '09:00:00'));
+    p.correction(20);
+    const r = p.entries();
+    expect(r.total).toBe(350);
+    expect(r.lines.find((l) => l.source === 'cap_adjustment')?.amount).toBe(-20);
   });
 });
 

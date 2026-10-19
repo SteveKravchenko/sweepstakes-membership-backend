@@ -37,7 +37,7 @@ import {
   reviveFailedTry,
   type BillingDeps,
 } from './renewals.js';
-import type { EventDeps } from './webhooks.js';
+import { WEBHOOK_EVENT_TYPES, type EventDeps } from './webhooks.js';
 
 export interface Finding {
   kind: string;
@@ -331,16 +331,60 @@ async function stuckRenewals(deps: EventDeps, run: Run) {
   }
 }
 
-async function webhookActive(deps: EventDeps, run: Run) {
-  if (!deps.config.ANET_SIGNATURE_KEY) return; // webhooks not set up for this environment
+/**
+ * Two webhook addresses are the same endpoint when our router would serve both the same way:
+ * same scheme and host (the URL parser lowercases it and drops the default port) and exactly
+ * the same path. No slash is stripped: a trailing slash is a 404 here (check of 2026-10-19).
+ * The query string is ignored, as the router ignores it.
+ */
+function sameEndpoint(a: string, b: string): boolean {
   try {
-    const hooks = await deps.gateway.listWebhooks();
-    if (!hooks.some((h) => h.status === 'active')) {
-      run.alert('webhook_inactive', { detail: `${hooks.length} registered` });
-    }
+    const x = new URL(a);
+    const y = new URL(b);
+    return x.protocol === y.protocol && x.host === y.host && x.pathname === y.pathname;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The webhook of THIS environment (ANET_WEBHOOK_URL) must be registered, active, with every
+ * event we handle. Another account endpoint being active proves nothing (audit 2026-10-19, D64).
+ */
+async function webhookActive(deps: EventDeps, run: Run) {
+  const expected = deps.config.ANET_WEBHOOK_URL;
+  if (!deps.config.ANET_SIGNATURE_KEY) {
+    // Webhooks not set up here; but an address without the key means every notice gets a 401.
+    if (expected) run.alert('webhook_key_not_configured');
+    return;
+  }
+  if (!expected) {
+    run.alert('webhook_url_not_configured');
+    return;
+  }
+  let hooks;
+  try {
+    hooks = await deps.gateway.listWebhooks();
   } catch {
     run.alert('webhook_check_failed');
+    return;
   }
+  const ours = hooks.filter((h) => sameEndpoint(h.url, expected));
+  if (ours.length === 0) {
+    run.alert('webhook_missing', { detail: `${hooks.length} other endpoint(s) registered` });
+    return;
+  }
+  const active = ours.filter((h) => h.status === 'active');
+  if (active.length === 0) {
+    run.alert('webhook_inactive', { detail: ours.map((h) => h.status || 'unknown').join(', ') });
+    return;
+  }
+  // The events of every active registration of our address; a listing without them (or an
+  // empty list, which may mean "all events") can't be judged.
+  if (active.some((h) => !h.eventTypes || h.eventTypes.length === 0)) return;
+  const registered = new Set(active.flatMap((h) => h.eventTypes!));
+  const missing = WEBHOOK_EVENT_TYPES.filter((e) => !registered.has(e));
+  if (missing.length > 0) run.alert('webhook_events_missing', { detail: missing.join(', ') });
 }
 
 /**

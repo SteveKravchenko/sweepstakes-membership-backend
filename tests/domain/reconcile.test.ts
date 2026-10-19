@@ -18,7 +18,9 @@ import { recordVoid } from '../../src/domain/billing/lifecycle';
 import { fixWindowStart, loadBillingPolicy, runBilling } from '../../src/domain/billing/renewals';
 import { GatewayUnknownOutcomeError } from '../../src/integrations/authorizenet/client';
 import { eventDepsFrom } from '../../src/routes/deps';
+import { WEBHOOK_EVENT_TYPES } from '../../src/domain/billing/webhooks';
 import { createTestApp, postJson, type TestApp } from '../helpers/app';
+import { ACTIVE_WEBHOOK_URL } from '../helpers/fake-gateway';
 import { cloneTestDb, createTestDb, type TestDb } from '../helpers/db';
 import { ct } from '../helpers/entries';
 import { insertMember } from '../helpers/factories';
@@ -405,14 +407,6 @@ describe('reconciliation: what needs a person is reported (ALERT)', () => {
     ]);
   });
 
-  it('an inactive webhook', async () => {
-    await app();
-    t.gateway.webhooks = [
-      { url: 'https://staging.example.test/v1/webhooks/authorize-net', status: 'inactive' },
-    ];
-    expect(kinds(await run())).toEqual(['alert:webhook_inactive']);
-  });
-
   it('a failed read compares nothing and says so (never "all missing")', async () => {
     await app();
     await paidCheckout();
@@ -425,6 +419,171 @@ describe('reconciliation: what needs a person is reported (ALERT)', () => {
     expect(kinds(report)).toEqual([]);
     const [stored] = await t.db.select().from(reconciliationRuns);
     expect(stored?.error).toMatch(/listTransactions/);
+  });
+});
+
+describe("reconciliation: THIS environment's webhook (audit 2026-10-19, D64)", () => {
+  const ALL = [...WEBHOOK_EVENT_TYPES];
+  const OTHER = 'https://unrelated.example.test/webhook';
+  const runWith = (config: Partial<TestApp['config']>) =>
+    reconcile(
+      eventDepsFrom({
+        db: t.db,
+        clock: t.clock,
+        config: { ...t.config, ...config },
+        mailer: t.mailer,
+        gateway: t.gateway,
+      }),
+    );
+
+  it('the intended endpoint is active with every event: no finding', async () => {
+    await app();
+    t.gateway.webhooks = [
+      { url: OTHER, status: 'inactive', eventTypes: [] },
+      { url: ACTIVE_WEBHOOK_URL, status: 'active', eventTypes: ALL },
+    ];
+    expect(kinds(await run())).toEqual([]);
+  });
+
+  it('no endpoint registered at all: missing', async () => {
+    await app();
+    t.gateway.webhooks = [];
+    expect(kinds(await run())).toEqual(['alert:webhook_missing']);
+  });
+
+  it('only another (wrong) endpoint is active: missing, not "fine"', async () => {
+    await app();
+    t.gateway.webhooks = [{ url: OTHER, status: 'active', eventTypes: ALL }];
+    expect(kinds(await run())).toEqual(['alert:webhook_missing']);
+  });
+
+  it('the audit case: ours inactive while an unrelated endpoint is active', async () => {
+    await app();
+    t.gateway.webhooks = [
+      { url: ACTIVE_WEBHOOK_URL, status: 'inactive', eventTypes: ALL },
+      { url: OTHER, status: 'active', eventTypes: ALL },
+    ];
+    const report = await run();
+    expect(kinds(report)).toEqual(['alert:webhook_inactive']);
+    expect(report.findings[0]?.detail).toBe('inactive');
+  });
+
+  it('the address is matched without host case; a trailing slash, another path or scheme is not ours', async () => {
+    await app();
+    t.gateway.webhooks = [
+      {
+        url: 'https://STAGING.example.test/v1/webhooks/authorize-net',
+        status: 'active',
+        eventTypes: ALL,
+      },
+    ];
+    expect(kinds(await run())).toEqual([]);
+    t.gateway.webhooks = [
+      { url: `${ACTIVE_WEBHOOK_URL}/`, status: 'active', eventTypes: ALL },
+      { url: 'https://staging.example.test/v1/webhooks/other', status: 'active', eventTypes: ALL },
+      { url: 'https://staging.example.test/v1/webhooks/other', status: 'active', eventTypes: ALL },
+      {
+        url: 'http://staging.example.test/v1/webhooks/authorize-net',
+        status: 'active',
+        eventTypes: ALL,
+      },
+    ];
+    expect(kinds(await run())).toEqual(['alert:webhook_missing']);
+  });
+
+  it('the check accepts an address exactly when our router serves the webhook there (check 2026-10-19)', async () => {
+    await app();
+    const candidates = [
+      ACTIVE_WEBHOOK_URL,
+      `${ACTIVE_WEBHOOK_URL}/`,
+      `${ACTIVE_WEBHOOK_URL}//`,
+      'https://STAGING.EXAMPLE.TEST/v1/webhooks/authorize-net',
+      'https://staging.example.test:443/v1/webhooks/authorize-net',
+      'https://staging.example.test/V1/webhooks/authorize-net',
+      'https://staging.example.test/v1//webhooks/authorize-net',
+      'https://staging.example.test/v1/webhooks/authorize-net?x=1',
+      'https://staging.example.test/v1/webhooks/authorize-net/x',
+    ];
+    const accepted: string[] = [];
+    const routed: string[] = [];
+    for (const url of candidates) {
+      t.gateway.webhooks = [{ url, status: 'active', eventTypes: ALL }];
+      const ok = !kinds(await run()).includes('alert:webhook_missing');
+      // Unsigned: 401 where the webhook handler is, 404 where there is no route.
+      const u = new URL(url);
+      const res = await t.app.request(`${u.pathname}${u.search}`, { method: 'POST', body: '{}' });
+      if (res.status !== 404) routed.push(url);
+      // Accepted by the check ⇒ the handler is really there (never a "healthy" 404).
+      if (ok) expect(res.status, url).toBe(401);
+      if (ok) accepted.push(url);
+    }
+    expect(accepted).toEqual([
+      ACTIVE_WEBHOOK_URL,
+      'https://STAGING.EXAMPLE.TEST/v1/webhooks/authorize-net',
+      'https://staging.example.test:443/v1/webhooks/authorize-net',
+      'https://staging.example.test/v1/webhooks/authorize-net?x=1',
+    ]);
+    // The check may be stricter than the router, never looser: an odd spelling the router
+    // still serves (a doubled inner slash) is reported, so the registration gets the exact URL.
+    expect(routed.filter((url) => !accepted.includes(url))).toEqual([
+      'https://staging.example.test/v1//webhooks/authorize-net',
+    ]);
+  });
+
+  it('an event we handle is not registered: reported by name', async () => {
+    await app();
+    t.gateway.webhooks = [
+      {
+        url: ACTIVE_WEBHOOK_URL,
+        status: 'active',
+        eventTypes: ALL.filter((e) => e !== 'net.authorize.payment.fraud.approved'),
+      },
+    ];
+    const report = await run();
+    expect(kinds(report)).toEqual(['alert:webhook_events_missing']);
+    expect(report.findings[0]?.detail).toBe('net.authorize.payment.fraud.approved');
+  });
+
+  it('two active registrations of our address: their events together count (review L1)', async () => {
+    await app();
+    t.gateway.webhooks = [
+      { url: ACTIVE_WEBHOOK_URL, status: 'active', eventTypes: ALL.slice(0, 4) },
+      { url: ACTIVE_WEBHOOK_URL, status: 'active', eventTypes: ALL.slice(4) },
+    ];
+    expect(kinds(await run())).toEqual([]);
+  });
+
+  it('a listing with no event types (or an empty list) is not judged: no false alert', async () => {
+    await app();
+    t.gateway.webhooks = [{ url: ACTIVE_WEBHOOK_URL, status: 'active', eventTypes: [] }];
+    expect(kinds(await run())).toEqual([]);
+    t.gateway.webhooks = [{ url: ACTIVE_WEBHOOK_URL, status: 'active', eventTypes: null }];
+    expect(kinds(await run())).toEqual([]);
+  });
+
+  it('the listing fails: check failed (never "fine", never "missing")', async () => {
+    await app();
+    t.gateway.listWebhooks = () =>
+      Promise.reject(new GatewayUnknownOutcomeError('listWebhooks', 'timeout'));
+    expect(kinds(await run())).toEqual(['alert:webhook_check_failed']);
+  });
+
+  it('webhooks set up (Signature Key) but no ANET_WEBHOOK_URL: not configured', async () => {
+    await app();
+    expect(kinds(await runWith({ ANET_WEBHOOK_URL: undefined }))).toEqual([
+      'alert:webhook_url_not_configured',
+    ]);
+  });
+
+  it('no Signature Key: skipped if webhooks are not set up here; with an address, every notice would get a 401 (review L2)', async () => {
+    await app();
+    t.gateway.webhooks = [];
+    expect(
+      kinds(await runWith({ ANET_SIGNATURE_KEY: undefined, ANET_WEBHOOK_URL: undefined })),
+    ).toEqual([]);
+    expect(kinds(await runWith({ ANET_SIGNATURE_KEY: undefined }))).toEqual([
+      'alert:webhook_key_not_configured',
+    ]);
   });
 });
 
