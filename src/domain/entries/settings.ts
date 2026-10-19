@@ -23,7 +23,9 @@ export const entrySettingsSchema = z.strictObject({
   failed_payment_retry_days: z.array(days.min(1)),
   fix_after_end_counts: z.boolean(),
   /** Billing (M2.4). */
-  upgrade_effective: z.enum(['next_cycle', 'immediate_prorated']),
+  // Billing settings the code doesn't read yet (lifecycle.ts implements these values): any other
+  // value is refused instead of being silently ignored (review of D55 → D62).
+  upgrade_effective: z.literal('next_cycle'),
   downgrades_allowed: z.boolean(),
   annual_plan_change: z.enum(['at_renewal']),
   bonus_on_switch_to_annual: z.boolean(),
@@ -33,9 +35,9 @@ export const entrySettingsSchema = z.strictObject({
   billing_error_mark_restores: z.boolean(),
   partial_refund_counts: z.boolean(),
   /** Billing (M2.4). */
-  refund_ends_membership: z.boolean(),
+  refund_ends_membership: z.literal(false),
   /** Billing (M2.4). */
-  chargeback_ends_membership: z.boolean(),
+  chargeback_ends_membership: z.literal(true),
   eb_sources: z.array(z.enum(WAITLIST_SOURCES)).min(1),
   eb_pre_window_signups_qualify: z.boolean(),
   /** Applied by the fact loader when it looks up the person's waitlist record. */

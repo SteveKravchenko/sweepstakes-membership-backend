@@ -849,3 +849,102 @@ describe('card update calls (REQ-SUB-3, 08 §8)', () => {
     expect(body.validationMode).toBe('liveMode');
   });
 });
+
+describe('a new stored card when the old one is gone (D62, 08 §8)', () => {
+  const card = {
+    billTo: {
+      firstName: 'Test',
+      lastName: 'Member',
+      address: '1 Test St',
+      city: 'Austin',
+      state: 'TX',
+      zip: '78701',
+    },
+    opaqueData: { dataDescriptor: 'COMMON.ACCEPT.INAPP.PAYMENT', dataValue: 'nonce-value' },
+  };
+  interface Body {
+    customerProfileId?: string;
+    profile?: { merchantCustomerId: string; email: string; paymentProfiles: object };
+    paymentProfile?: object;
+    validationMode: string;
+  }
+  const bodyOf = (sent: string, method: string) =>
+    (JSON.parse(sent) as Record<string, Body>)[`${method}Request`]!;
+
+  it('adds a card to the customer profile: XSD order, liveMode; Ok / E00039 / E00040 / E00027', async () => {
+    const sent: string[] = [];
+    const answers = [
+      { messages: ok, customerPaymentProfileId: '700' },
+      {
+        messages: failed('E00039', 'A duplicate customer payment profile already exists.'),
+        customerPaymentProfileId: '701',
+      },
+      { messages: failed('E00040', 'The record cannot be found.') },
+      { messages: failed('E00027', 'The transaction was unsuccessful.') },
+    ];
+    const gateway = new AuthorizeNetGateway(
+      client(fakeFetch(() => jsonResponse(answers.shift()), sent)),
+    );
+    expect(await gateway.addPaymentProfile('500', card)).toEqual({
+      kind: 'created',
+      profile: { customerProfileId: '500', paymentProfileId: '700' },
+    });
+    expect(await gateway.addPaymentProfile('500', card)).toEqual({
+      kind: 'created',
+      profile: { customerProfileId: '500', paymentProfileId: '701' },
+    });
+    expect(await gateway.addPaymentProfile('500', card)).toEqual({ kind: 'gone' });
+    expect(await gateway.addPaymentProfile('500', card)).toEqual({
+      kind: 'declined',
+      code: 'E00027',
+    });
+
+    const body = bodyOf(sent[0]!, 'createCustomerPaymentProfile');
+    expect(Object.keys(body)).toEqual([
+      'merchantAuthentication',
+      'customerProfileId',
+      'paymentProfile',
+      'validationMode',
+    ]);
+    expect(Object.keys(body.paymentProfile!)).toEqual([
+      'customerType',
+      'billTo',
+      'payment',
+      'defaultPaymentProfile',
+    ]);
+    expect(body.validationMode).toBe('liveMode');
+  });
+
+  it('creates a whole customer profile with the card; ids from the answer', async () => {
+    const sent: string[] = [];
+    const answers = [
+      {
+        messages: ok,
+        customerProfileId: '800',
+        customerPaymentProfileIdList: { numericString: ['801'] },
+      },
+      { messages: failed('E00027', 'The transaction was unsuccessful.') },
+    ];
+    const gateway = new AuthorizeNetGateway(
+      client(fakeFetch(() => jsonResponse(answers.shift()), sent)),
+    );
+    const input = {
+      ...card,
+      merchantCustomerId: 'VFC0123456789ABCDEF',
+      email: 'test.member@example.com',
+    };
+    expect(await gateway.createCustomerProfile(input)).toEqual({
+      kind: 'created',
+      profile: { customerProfileId: '800', paymentProfileId: '801' },
+    });
+    expect(await gateway.createCustomerProfile(input)).toEqual({
+      kind: 'declined',
+      code: 'E00027',
+    });
+
+    const body = bodyOf(sent[0]!, 'createCustomerProfile');
+    expect(Object.keys(body)).toEqual(['merchantAuthentication', 'profile', 'validationMode']);
+    expect(Object.keys(body.profile!)).toEqual(['merchantCustomerId', 'email', 'paymentProfiles']);
+    expect(body.validationMode).toBe('liveMode');
+  });
+});

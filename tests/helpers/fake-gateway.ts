@@ -3,6 +3,8 @@ import {
   type CardSummary,
   type CardUpdateInput,
   type CardUpdateOutcome,
+  type NewStoredCard,
+  type ProfileCreateOutcome,
   type ChargeInput,
   type ChargeOutcome,
   type FoundTransaction,
@@ -47,6 +49,13 @@ export class FakeGateway implements PaymentGateway {
   /** Card update (REQ-SUB-3): profile reads and updates. */
   readonly paymentProfileReads: ProfileIds[] = [];
   readonly cardUpdates: CardUpdateInput[] = [];
+  /** New stored cards (the old one was gone, D62). */
+  readonly addedPaymentProfiles: { customerProfileId: string; card: NewStoredCard }[] = [];
+  readonly createdCustomerProfiles: (NewStoredCard & {
+    merchantCustomerId: string;
+    email: string;
+  })[] = [];
+  #newProfileSeq = 0;
   /** The card on the stored profile (masked); a successful update puts `nextCard` there. */
   storedCard: CardSummary = { accountNumber: 'XXXX1111', accountType: 'Visa' };
   nextCard: CardSummary = { accountNumber: 'XXXX0027', accountType: 'MasterCard' };
@@ -98,6 +107,29 @@ export class FakeGateway implements PaymentGateway {
     const next = Number(this.nextCard.accountNumber?.slice(-4) ?? '27') + 1;
     this.nextCard = { ...this.nextCard, accountNumber: `XXXX${String(next).padStart(4, '0')}` };
     return { kind: 'updated' };
+  };
+  /** createCustomerPaymentProfile: default = a new card id; the new card becomes the stored one. */
+  onAddPaymentProfile: Respond<
+    { customerProfileId: string; card: NewStoredCard },
+    ProfileCreateOutcome
+  > = ({ customerProfileId }) => {
+    this.storedCard = this.nextCard;
+    return {
+      kind: 'created',
+      profile: { customerProfileId, paymentProfileId: `NEWPP${++this.#newProfileSeq}` },
+    };
+  };
+  /** createCustomerProfile: default = new customer + card ids. */
+  onCreateCustomerProfile: Respond<
+    NewStoredCard & { merchantCustomerId: string; email: string },
+    ProfileCreateOutcome
+  > = () => {
+    this.storedCard = this.nextCard;
+    const n = ++this.#newProfileSeq;
+    return {
+      kind: 'created',
+      profile: { customerProfileId: `NEWCP${n}`, paymentProfileId: `NEWPP${n}` },
+    };
   };
   /** Registered webhooks (REST API): one active by default. */
   webhooks: WebhookInfo[] = [{ url: ACTIVE_WEBHOOK_URL, status: 'active' }];
@@ -177,6 +209,21 @@ export class FakeGateway implements PaymentGateway {
   async getPaymentProfile(profile: ProfileIds): Promise<StoredPaymentProfile | null> {
     this.paymentProfileReads.push(profile);
     return this.onGetPaymentProfile(profile);
+  }
+
+  async addPaymentProfile(
+    customerProfileId: string,
+    card: NewStoredCard,
+  ): Promise<ProfileCreateOutcome> {
+    this.addedPaymentProfiles.push({ customerProfileId, card });
+    return this.onAddPaymentProfile({ customerProfileId, card });
+  }
+
+  async createCustomerProfile(
+    input: NewStoredCard & { merchantCustomerId: string; email: string },
+  ): Promise<ProfileCreateOutcome> {
+    this.createdCustomerProfiles.push(input);
+    return this.onCreateCustomerProfile(input);
   }
 
   async updatePaymentProfile(input: CardUpdateInput): Promise<CardUpdateOutcome> {

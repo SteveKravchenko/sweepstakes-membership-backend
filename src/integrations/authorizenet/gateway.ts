@@ -190,8 +190,37 @@ export type CardUpdateOutcome =
   /** The request was refused (bad or expired nonce, profile gone…): nothing changed. */
   | { kind: 'error'; code: string };
 
+/** A new card for a new stored payment profile (the old one is gone, or there never was one). */
+export interface NewStoredCard {
+  /** Name and address of record (D48). */
+  billTo: BillTo;
+  opaqueData: { dataDescriptor: string; dataValue: string };
+}
+
+export type ProfileCreateOutcome =
+  | { kind: 'created'; profile: ProfileIds }
+  /** The bank refused the card in the $0 check (`liveMode`): nothing stored. */
+  | { kind: 'declined'; code: string }
+  /** The customer profile itself doesn't exist (E00040): create a whole new one. */
+  | { kind: 'gone' }
+  | { kind: 'error'; code: string };
+
 export interface PaymentGateway {
   chargeWithNewProfile(input: ChargeInput): Promise<ChargeOutcome>;
+  /**
+   * Adds a new stored card to an existing customer profile (its old card is gone). A duplicate
+   * of a card already stored there (E00039) returns that card's id. Throws
+   * GatewayUnknownOutcomeError if the answer is lost.
+   */
+  addPaymentProfile(customerProfileId: string, card: NewStoredCard): Promise<ProfileCreateOutcome>;
+  /**
+   * A whole new customer profile with the card (no customer profile left, or never stored at
+   * checkout). `merchantCustomerId` (≤ 20 chars) must be new each time, so it can't be a
+   * duplicate. Throws GatewayUnknownOutcomeError if the answer is lost.
+   */
+  createCustomerProfile(
+    input: NewStoredCard & { merchantCustomerId: string; email: string },
+  ): Promise<ProfileCreateOutcome>;
   /**
    * The stored payment profile; null if Authorize.Net no longer has it (E00040). Throws
    * GatewayUnknownOutcomeError if the call fails.
@@ -364,6 +393,57 @@ export function paymentProfileUpdateRequest(input: CardUpdateInput): Record<stri
   };
 }
 
+/** `billTo` from our address of record, in XSD order (no phone: optional, kept encrypted). */
+function recordBillTo(b: BillTo): Record<string, string> {
+  return {
+    firstName: b.firstName.slice(0, 50),
+    lastName: b.lastName.slice(0, 50),
+    address: b.address.slice(0, 60),
+    city: b.city.slice(0, 40),
+    state: b.state,
+    zip: b.zip,
+    country: 'US',
+  };
+}
+
+const newPaymentProfile = (card: NewStoredCard) => ({
+  customerType: 'individual',
+  billTo: recordBillTo(card.billTo),
+  payment: {
+    opaqueData: {
+      dataDescriptor: card.opaqueData.dataDescriptor,
+      dataValue: card.opaqueData.dataValue,
+    },
+  },
+  defaultPaymentProfile: true,
+});
+
+/** createCustomerPaymentProfile (08 §8): the bank checks the card first (`liveMode`). */
+export function addPaymentProfileRequest(
+  customerProfileId: string,
+  card: NewStoredCard,
+): Record<string, unknown> {
+  return {
+    customerProfileId,
+    paymentProfile: newPaymentProfile(card),
+    validationMode: 'liveMode',
+  };
+}
+
+/** createCustomerProfile with one stored card (08 §8), checked by the bank (`liveMode`). */
+export function createCustomerProfileRequest(
+  input: NewStoredCard & { merchantCustomerId: string; email: string },
+): Record<string, unknown> {
+  return {
+    profile: {
+      merchantCustomerId: input.merchantCustomerId.slice(0, 20),
+      email: input.email.slice(0, 255),
+      paymentProfiles: newPaymentProfile(input),
+    },
+    validationMode: 'liveMode',
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Response mapping
 // ---------------------------------------------------------------------------
@@ -499,6 +579,45 @@ export class AuthorizeNetGateway implements PaymentGateway {
       accountNumber: nullable(card.cardNumber),
       accountType: nullable(card.cardType),
     };
+  }
+
+  async addPaymentProfile(
+    customerProfileId: string,
+    card: NewStoredCard,
+  ): Promise<ProfileCreateOutcome> {
+    const res = await this.#client.call(
+      'createCustomerPaymentProfile',
+      addPaymentProfileRequest(customerProfileId, card),
+    );
+    const code = res.messages[0]?.code ?? 'unknown';
+    const paymentProfileId = str(res.body.customerPaymentProfileId);
+    // E00039: that card is already stored on this customer; Authorize.Net returns its id.
+    if ((res.resultCode === 'Ok' || code === 'E00039') && paymentProfileId) {
+      return { kind: 'created', profile: { customerProfileId, paymentProfileId } };
+    }
+    if (res.resultCode === 'Ok') return { kind: 'error', code: 'NO_ID' };
+    if (code === 'E00040') return { kind: 'gone' };
+    return code === 'E00027' ? { kind: 'declined', code } : { kind: 'error', code };
+  }
+
+  async createCustomerProfile(
+    input: NewStoredCard & { merchantCustomerId: string; email: string },
+  ): Promise<ProfileCreateOutcome> {
+    const res = await this.#client.call(
+      'createCustomerProfile',
+      createCustomerProfileRequest(input),
+    );
+    if (res.resultCode === 'Ok') {
+      const customerProfileId = str(res.body.customerProfileId);
+      const paymentProfileId = str(
+        listOf(res.body.customerPaymentProfileIdList, 'numericString')[0],
+      );
+      return customerProfileId && paymentProfileId
+        ? { kind: 'created', profile: { customerProfileId, paymentProfileId } }
+        : { kind: 'error', code: 'NO_ID' };
+    }
+    const code = res.messages[0]?.code ?? 'unknown';
+    return code === 'E00027' ? { kind: 'declined', code } : { kind: 'error', code };
   }
 
   async updatePaymentProfile(input: CardUpdateInput): Promise<CardUpdateOutcome> {

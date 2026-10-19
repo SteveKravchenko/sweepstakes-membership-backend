@@ -31,6 +31,7 @@ import {
   payments,
   renewalAttempts,
   ruleSettings,
+  sweepstakes,
   tiers,
 } from '../../db/schema.js';
 import { GatewayUnknownOutcomeError } from '../../integrations/authorizenet/client.js';
@@ -50,6 +51,12 @@ import { billingDay, nextRenewal, planName, type Plan } from './schedule.js';
 export const RENEWAL_LEASE_MS = 120_000;
 /** Look up a lost answer only this long after the call STARTED (R3, 08 §13). */
 export const RENEWAL_LOOKUP_DELAY_MS = 10 * 60_000;
+/**
+ * No retry or fix starts this close to its deadline: the approval is stamped when the answer
+ * comes, so a charge started at 23:59:59 could be approved after the close and earn nothing
+ * (review of D62).
+ */
+export const FIX_DEADLINE_MARGIN_MS = 2 * 60_000;
 /**
  * Gateway refusals that mean the stored card/profile can't be charged any more: the member has
  * to update the card, so they count as a decline (past due), not as a system error.
@@ -222,7 +229,7 @@ export async function runBilling(deps: BillingDeps): Promise<BillingRunSummary> 
   for (const m of pastDue) {
     await guarded('past-due step', m.id, async () => {
       const start = await fixWindowStart(deps.db, m.id, m.pastDueDate!);
-      if (now >= fixWindowEnd(start, policy)) {
+      if (now >= (await fixDeadline(deps.db, m.id, m.pastDueDate!, policy))) {
         if (await endNotFixed(deps, m.id)) summary.ended += 1;
         return;
       }
@@ -238,6 +245,38 @@ export async function runBilling(deps: BillingDeps): Promise<BillingRunSummary> 
 /** The first moment after the fix window: 00:00 CT the day after the window's start + cure days. */
 export function fixWindowEnd(windowStartDate: string, policy: BillingPolicy): Date {
   return ctToInstant(addDays(windowStartDate, policy.cureDays + 1));
+}
+
+/**
+ * When a missed charge can no longer be fixed: the end of its fix window, but never after the
+ * close of the sweepstakes the charge belongs to (00:00 CT the day after its last day + cure
+ * days, as the entry engine's close). Normally they are the same moment; only a window that
+ * started late (a void learned in July, an outage) is cut, so nobody is charged after the close
+ * for a month that could no longer earn entries (decision 5, review of D55 → D62).
+ */
+export async function fixDeadline(
+  db: Db | Tx,
+  membershipId: string,
+  dueDate: string,
+  policy: BillingPolicy,
+): Promise<Date> {
+  const windowEnd = fixWindowEnd(await fixWindowStart(db, membershipId, dueDate), policy);
+  const due = ctToInstant(dueDate);
+  const ends = await db
+    .select({
+      start: sweepstakes.periodStartAt,
+      end: sweepstakes.periodEndAt,
+      early: sweepstakes.effectiveEndAt,
+    })
+    .from(sweepstakes);
+  for (const s of ends) {
+    const end = s.early && s.early < s.end ? s.early : s.end;
+    if (due < s.start || due >= end) continue;
+    const lastDay = ctDate(new Date(end.getTime() - 1));
+    const close = ctToInstant(addDays(lastDay, policy.cureDays + 1));
+    return close < windowEnd ? close : windowEnd;
+  }
+  return windowEnd;
 }
 
 /**
@@ -500,7 +539,8 @@ async function trySpec(
 
   // A retry or fix repeats the failed charge: same due date, plan, price and period (03 §2).
   if (m.status !== 'past_due' || !m.pastDueDate) return { skip: 'not_past_due' };
-  if (now >= fixWindowEnd(await fixWindowStart(tx, m.id, m.pastDueDate), policy)) {
+  const deadline = await fixDeadline(tx, m.id, m.pastDueDate, policy);
+  if (now.getTime() >= deadline.getTime() - FIX_DEADLINE_MARGIN_MS) {
     return { skip: 'fix_window_over' };
   }
   if (kind === 'retry' && m.cancelAtPeriodEnd) return { skip: 'renewal_off' };
@@ -1290,7 +1330,7 @@ export async function endNotFixed(deps: BillingDeps, membershipId: string): Prom
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`renewal:${membershipId}`}))`);
     const [m] = await tx.select().from(memberships).where(eq(memberships.id, membershipId));
     if (!m || m.status !== 'past_due' || !m.pastDueDate) return false;
-    const windowEnd = fixWindowEnd(await fixWindowStart(tx, m.id, m.pastDueDate), policy);
+    const windowEnd = await fixDeadline(tx, m.id, m.pastDueDate, policy);
     if (now < windowEnd) return false;
     if (await hasOpenTry(tx, m.id)) {
       // A charge may have gone through or may still be approved: never end meanwhile.
