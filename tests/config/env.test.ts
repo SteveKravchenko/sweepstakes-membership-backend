@@ -219,6 +219,17 @@ describe('webhook signature key (M2.3)', () => {
     expect(message).toMatch(/ANET_SIGNATURE_KEY must be the 128-character hex Signature Key/);
     expect(message).not.toContain('not-a-signature-key');
   });
+
+  it("ANET_WEBHOOK_URL (this environment's endpoint, D64) is optional and must be https", () => {
+    expect(loadConfig(valid()).ANET_WEBHOOK_URL).toBeUndefined();
+    const url = 'https://api-staging.example.test/v1/webhooks/authorize-net';
+    expect(loadConfig({ ...valid(), ANET_WEBHOOK_URL: url }).ANET_WEBHOOK_URL).toBe(url);
+    for (const bad of ['http://api-staging.example.test/v1/webhooks/authorize-net', 'not a url']) {
+      expect(() => loadConfig({ ...valid(), ANET_WEBHOOK_URL: bad })).toThrow(
+        /ANET_WEBHOOK_URL must be an https URL/,
+      );
+    }
+  });
 });
 
 describe('email tool (M2.6, E1)', () => {

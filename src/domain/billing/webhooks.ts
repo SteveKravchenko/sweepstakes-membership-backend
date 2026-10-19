@@ -33,6 +33,22 @@ import {
   type BillingDeps,
 } from './renewals.js';
 
+/**
+ * The notices the webhook must be registered for (runbook §2): payments, fraud review, refunds,
+ * voids and the stored-card notices (D59). The nightly check flags a registration without one.
+ */
+export const WEBHOOK_EVENT_TYPES = [
+  'net.authorize.payment.authcapture.created',
+  'net.authorize.payment.fraud.held',
+  'net.authorize.payment.fraud.approved',
+  'net.authorize.payment.fraud.declined',
+  'net.authorize.payment.refund.created',
+  'net.authorize.payment.void.created',
+  'net.authorize.customer.paymentProfile.updated',
+  'net.authorize.customer.paymentProfile.deleted',
+  'net.authorize.customer.deleted',
+] as const;
+
 // ---------------------------------------------------------------------------
 // Signature and payload
 // ---------------------------------------------------------------------------

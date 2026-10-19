@@ -121,6 +121,21 @@ const envSchema = z
       .string()
       .regex(/^[0-9A-Fa-f]{128}$/, 'must be the 128-character hex Signature Key')
       .optional(),
+    /**
+     * This environment's own Authorize.Net webhook address (D64), e.g.
+     * https://<api host>/v1/webhooks/authorize-net. The nightly check expects exactly this
+     * endpoint, active, with every event we handle. Not a secret.
+     */
+    ANET_WEBHOOK_URL: z
+      .string()
+      .refine((value) => {
+        try {
+          return new URL(value).protocol === 'https:';
+        } catch {
+          return false;
+        }
+      }, 'must be an https URL')
+      .optional(),
     ALLOWED_ORIGINS: z
       .string()
       .transform((value) =>

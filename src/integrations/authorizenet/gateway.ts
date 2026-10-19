@@ -152,6 +152,8 @@ export interface ListedTransaction {
 export interface WebhookInfo {
   url: string;
   status: string;
+  /** The events it is registered for; null if the listing doesn't say. */
+  eventTypes: string[] | null;
 }
 
 export interface TransactionDetails extends CardSummary {
@@ -762,6 +764,7 @@ export class AuthorizeNetGateway implements PaymentGateway {
     return (Array.isArray(body) ? body : []).filter(isObject).map((w) => ({
       url: str(w.url),
       status: str(w.status),
+      eventTypes: Array.isArray(w.eventTypes) ? w.eventTypes.map(str).filter(Boolean) : null,
     }));
   }
 }
