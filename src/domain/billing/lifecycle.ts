@@ -249,13 +249,14 @@ export async function requestPlanChange(
     pendingBillingPeriod: plan.billingPeriod,
     pendingChangeRequestedAt: now,
   });
-  // REQ-MAIL-7: "your plan change is scheduled" (skipped by the worker if undone first).
+  // REQ-MAIL-7: "your plan change is scheduled" (skipped by the worker if undone first). One
+  // email per waiting plan and billing date: undoing and redoing the same change sends no more.
   await deps.db
     .insert(outbox)
     .values({
       type: 'email.plan_changed',
       payload: { membershipId },
-      dedupeKey: `email.plan_changed:${membershipId}:${now.toISOString()}`,
+      dedupeKey: `email.plan_changed:${membershipId}:${plan.tierCode}:${plan.billingPeriod}:${effectiveOn}`,
     })
     .onConflictDoNothing({ target: outbox.dedupeKey });
   return { effectiveOn };

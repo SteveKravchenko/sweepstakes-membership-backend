@@ -4,19 +4,10 @@
  * the brand and last 4 digits, no date of birth, links never logged. Dates are CT calendar
  * dates already formatted by the caller ("May 15, 2027").
  */
+import { EMAIL_TEMPLATES } from '../../db/schema.js';
 
-export const EMAIL_TEMPLATES = [
-  'password_set',
-  'password_reset',
-  'receipt',
-  'payment_failed',
-  'renewal_reminder',
-  'cancellation',
-  'card_updated',
-  'plan_changed',
-  'vip_confirmed',
-  'waitlist_notice',
-] as const;
+/** The names, kept in the schema: the staging mailbox table checks them (D66). */
+export { EMAIL_TEMPLATES };
 export type EmailTemplate = (typeof EMAIL_TEMPLATES)[number];
 
 export interface RenderedEmail {

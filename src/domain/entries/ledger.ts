@@ -391,6 +391,7 @@ export async function recomputeEntries(
     if (
       result.vip.verified &&
       (result.vip.state === 'pending' || result.vip.state === 'kept') &&
+      result.lines.some((l) => l.source === 'early_bird') && // doubling really applies
       asOf < result.end
     ) {
       await tx

@@ -107,6 +107,19 @@ export const CHECKOUT_STATES = [
 export const BILLING_EVENT_SOURCES = ['webhook', 'api', 'reconcile', 'admin'] as const;
 export const CONSENT_KINDS = ['terms_rules_refund', 'age_residency', 'recurring_auth'] as const;
 export const WAITLIST_STATUSES = ['subscribed', 'unsubscribed'] as const;
+/** Every member email (M3.2, REQ-MAIL); the templates live in integrations/mail/templates.ts. */
+export const EMAIL_TEMPLATES = [
+  'password_set',
+  'password_reset',
+  'receipt',
+  'payment_failed',
+  'renewal_reminder',
+  'cancellation',
+  'card_updated',
+  'plan_changed',
+  'vip_confirmed',
+  'waitlist_notice',
+] as const;
 export const WAITLIST_EVENT_TYPES = ['subscribe', 'unsubscribe', 'resubscribe'] as const;
 /** Only `website` (our POST /waitlist) can create Early Bird eligibility (D23). */
 export const WAITLIST_SOURCES = ['website', 'csv_import', 'emailtool_webhook', 'admin'] as const;
@@ -1059,7 +1072,8 @@ export const stagingMailbox = app
     },
     (t) => [
       index('staging_mailbox_created').on(t.createdAt),
-      check('staging_mailbox_template', sql`${t.template} in ('password_set', 'password_reset')`),
+      // Every member email since M3.2 (D66), not only the password links.
+      check('staging_mailbox_template', oneOf(t.template, EMAIL_TEMPLATES)),
     ],
   )
   .enableRLS();

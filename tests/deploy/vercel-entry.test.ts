@@ -140,18 +140,15 @@ describe('password emails per environment (runtime.ts)', () => {
       mailerFor(testConfig({ ...staging, STAGING_ACCESS_PASSWORD: 'x'.repeat(32) }), db, clock),
     ).toBeInstanceOf(StagingMailbox);
     expect(mailerFor(testConfig(staging), db, clock)).toBeInstanceOf(LogMailer);
-    expect(
-      mailerFor(
-        testConfig({
-          ...staging,
-          APP_ENV: 'production',
-          ANET_ENV: 'production',
-          SITE_URL: 'https://voyageforgood.org',
-        }),
-        db,
-        clock,
-      ),
-    ).toBeInstanceOf(LogMailer);
+    // Production never runs without Postmark: emails would be dropped while looking sent.
+    expect(() =>
+      testConfig({
+        ...staging,
+        APP_ENV: 'production',
+        ANET_ENV: 'production',
+        SITE_URL: 'https://voyageforgood.org',
+      }),
+    ).toThrow(/POSTMARK_SERVER_TOKEN is required in production/);
   });
 
   it('with a Postmark token (M3.2, D66): Postmark; on staging with test pages also the mailbox', () => {

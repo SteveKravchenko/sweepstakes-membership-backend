@@ -20,6 +20,8 @@ import {
   setSessionCookie,
   type AppEnv,
 } from '../http/index.js';
+import { EmailSendError } from '../integrations/mail/index.js';
+import { log } from '../lib/log.js';
 import { DEFAULT_PASSWORD_COST, PASSWORD_MAX_LENGTH, TEST_PASSWORD_COST } from '../lib/password.js';
 
 /** Login settings from the app config (D40). Tests hash with a fast cost. */
@@ -78,7 +80,13 @@ export function authRoutes(deps: AppDeps): Hono<AppEnv> {
       RATE_LIMITS.passwordEmailPerEmail,
       now,
     );
-    await requestPasswordReset(auth, email, now);
+    // A failed email (Postmark down) must not change the answer: an error only for real members
+    // would tell who is one. Its link was cancelled; the member can ask again (M3.2).
+    await requestPasswordReset(auth, email, now).catch((error: unknown) => {
+      log.error('Password reset email not sent', {
+        code: error instanceof EmailSendError ? error.code : 'error',
+      });
+    });
     return c.json({ ok: true }, 202);
   });
 

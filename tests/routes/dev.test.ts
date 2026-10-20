@@ -83,7 +83,16 @@ describe('sandbox checkout kit (M1.9), local development', () => {
   it.each([
     ['test', 'sandbox', {}],
     ['staging', 'sandbox', { DATABASE_CA_CERT: CA_PEM }], // staging without STAGING_ACCESS_PASSWORD
-    ['production', 'production', { DATABASE_CA_CERT: CA_PEM }],
+    [
+      'production',
+      'production',
+      // Production needs Postmark (D66); nothing is sent here.
+      {
+        DATABASE_CA_CERT: CA_PEM,
+        POSTMARK_SERVER_TOKEN: 'fake-token',
+        POSTMARK_FROM: 'support@voyageforgood.org',
+      },
+    ],
   ])('does not exist with APP_ENV=%s, ANET_ENV=%s', async (APP_ENV, ANET_ENV, extra) => {
     const app = appWith({ APP_ENV, ANET_ENV, ...extra });
     expect((await app.request('/dev/checkout-kit')).status).toBe(404);

@@ -844,6 +844,9 @@ async function record(deps: CheckoutDeps, attempt: Attempt): Promise<Attempt> {
             type: 'email.welcome',
             payload: { memberId, membershipId },
             dedupeKey: `email.welcome:${membershipId}`,
+            // The route sends the set-password link now; this is the fallback (M3.2). Waiting
+            // lets a send still in progress finish (or fail and cancel its link) first.
+            nextAttemptAt: sql`now() + interval '10 minutes'`,
           },
           {
             type: 'email.receipt',
@@ -1081,6 +1084,8 @@ export async function settleHeldCheckout(
           type: 'email.welcome',
           payload: { memberId, membershipId: membership.id },
           dedupeKey: `email.welcome:${membership.id}`,
+          // Sent now by the webhook's activation; this is the fallback (M3.2).
+          nextAttemptAt: sql`now() + interval '10 minutes'`,
         },
         {
           type: 'email.receipt',

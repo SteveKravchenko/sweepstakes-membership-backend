@@ -30,6 +30,11 @@ export interface PasswordLinkMessage {
 export interface SendResult {
   /** The provider's message id; null when the email was only captured or logged. */
   messageId: string | null;
+  /**
+   * What really happened: `sent` to a provider, `captured` (staging test mailbox, dev file) or
+   * only `logged` (no provider). Stored in email_log, so a log never claims a send.
+   */
+  delivery: 'sent' | 'captured' | 'logged';
 }
 
 /**
@@ -41,6 +46,8 @@ export class EmailSendError extends Error {
     readonly permanent: boolean,
     readonly code: string,
     message: string,
+    /** Our setup is wrong (token, sender domain, account approval): ALERT at once, keep retrying. */
+    readonly config = false,
   ) {
     super(message);
     this.name = 'EmailSendError';
@@ -67,7 +74,7 @@ export abstract class BaseMailer implements Mailer {
 export class LogMailer extends BaseMailer {
   send(to: string, email: RenderedEmail): Promise<SendResult> {
     log.info('Email not sent (no mail provider)', { template: email.template, to });
-    return Promise.resolve({ messageId: null });
+    return Promise.resolve({ messageId: null, delivery: 'logged' });
   }
 }
 
@@ -90,7 +97,7 @@ export class DevFileMailer extends BaseMailer {
       'utf8',
     );
     log.info('Dev email written', { template: email.template, file });
-    return { messageId: null };
+    return { messageId: null, delivery: 'captured' };
   }
 }
 
@@ -137,7 +144,7 @@ export class StagingMailbox extends BaseMailer {
       createdAt: now,
     });
     log.info('Staging email captured (not sent)', { template: email.template, to });
-    return { messageId: null };
+    return { messageId: null, delivery: 'captured' };
   }
 
   /** Newest first, only from the last day (older ones are deleted first). */
@@ -168,11 +175,14 @@ export class CompositeMailer extends BaseMailer {
 
   async send(to: string, email: RenderedEmail): Promise<SendResult> {
     let messageId: string | null = null;
+    let delivery: SendResult['delivery'] = 'logged';
+    const rank = { logged: 0, captured: 1, sent: 2 } as const;
     for (const mailer of this.mailers) {
       const result = await mailer.send(to, email);
       messageId ??= result.messageId;
+      if (rank[result.delivery] > rank[delivery]) delivery = result.delivery;
     }
-    return { messageId };
+    return { messageId, delivery };
   }
 }
 
@@ -188,7 +198,7 @@ export class MemoryMailer extends BaseMailer {
     if (failure) return Promise.reject(failure);
     this.sent.push({ to, email });
     this.#seq += 1;
-    return Promise.resolve({ messageId: `mem-${this.#seq}` });
+    return Promise.resolve({ messageId: `mem-${this.#seq}`, delivery: 'sent' });
   }
 
   override async sendPasswordLink(message: PasswordLinkMessage): Promise<void> {

@@ -194,6 +194,14 @@ const envSchema = z
     WAITLIST_NOTICE_TO: z.string().trim().pipe(z.email('must be an email address')).optional(),
   })
   .superRefine((env, ctx) => {
+    if (env.APP_ENV === 'production' && !env.POSTMARK_SERVER_TOKEN) {
+      // Without it every member email would be dropped while looking sent (M3.2 review).
+      ctx.addIssue({
+        code: 'custom',
+        path: ['POSTMARK_SERVER_TOKEN'],
+        message: 'is required in production (member emails)',
+      });
+    }
     if (env.POSTMARK_SERVER_TOKEN && !env.POSTMARK_FROM) {
       ctx.addIssue({
         code: 'custom',

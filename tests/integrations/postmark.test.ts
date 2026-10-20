@@ -64,7 +64,7 @@ describe('PostmarkMailer', () => {
     const { mailer, calls } = postmark(() =>
       json(200, { To: TO, MessageID: 'pm-123', ErrorCode: 0, Message: 'OK' }),
     );
-    expect(await mailer.send(TO, EMAIL)).toEqual({ messageId: 'pm-123' });
+    expect(await mailer.send(TO, EMAIL)).toEqual({ messageId: 'pm-123', delivery: 'sent' });
     expect(calls).toHaveLength(1);
     const { url, init } = calls[0]!;
     expect(url).toBe(POSTMARK_URL);

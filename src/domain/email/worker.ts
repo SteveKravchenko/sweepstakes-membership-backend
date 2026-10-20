@@ -6,7 +6,7 @@
  * reason is gone (renewal back on before the email, the missed payment already fixed, a plan
  * change undone) is skipped, never sent late. Nothing here charges or changes billing.
  */
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { AppConfig } from '../../config/env.js';
 import type { Db } from '../../db/client.js';
 import { findTier } from '../../db/queries/catalog.js';
@@ -65,9 +65,21 @@ export interface EmailDeps {
   sendWelcome: (memberId: string, now: Date) => Promise<boolean>;
 }
 
-/** Tries before a job is given up (with an ALERT): about a day and a half with the backoff. */
-export const MAX_EMAIL_ATTEMPTS = 10;
+/**
+ * Tries before a job is given up (with an ALERT). With the backoff (2, 4, 8 … minutes, at most
+ * 6 hours apart) that is about a day and a half, so a fixed token or a verified sender domain
+ * still delivers the emails queued meanwhile.
+ */
+export const MAX_EMAIL_ATTEMPTS = 14;
+/** How long a claimed job is ours. A job takes seconds (Postmark times out at 15 s). */
 const CLAIM_SECONDS = 120;
+/** Waitlist notices to the client per hour: a bot can't flood the inbox (one email per sign-up). */
+const WAITLIST_NOTICES_PER_HOUR = 30;
+
+/** The wait before try `attempts + 1`, in seconds. */
+export function retryDelaySeconds(attempts: number): number {
+  return Math.min(120 * 2 ** (attempts - 1), 6 * 3600);
+}
 
 type Built =
   | { kind: 'send'; to: string; memberId: string | null; email: RenderedEmail }
@@ -157,6 +169,19 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
       if (!p || p.voidedAt || (p.status !== 'captured' && p.status !== 'settled')) {
         return { kind: 'skip', reason: 'not_paid' };
       }
+      // Refunded or charged back (not reversed) before the email went out: no receipt.
+      const [reversal] = await db
+        .select({ id: payments.id })
+        .from(payments)
+        .where(
+          and(
+            eq(payments.refersToPaymentId, p.id),
+            inArray(payments.kind, ['refund', 'chargeback']),
+            isNull(payments.reversedAt),
+          ),
+        )
+        .limit(1);
+      if (reversal) return { kind: 'skip', reason: 'reversed' };
       const ms = await membershipOf(db, p.membershipId);
       const m = ms && (await memberOf(db, ms.memberId));
       if (!ms || !m) return { kind: 'skip', reason: 'no_member' };
@@ -185,7 +210,10 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
       const dueDate = str(payload.dueDate);
       if (!membershipId || !dueDate) return { kind: 'skip', reason: 'bad_payload' };
       const ms = await membershipOf(db, membershipId);
-      if (!ms || ms.status !== 'past_due') return { kind: 'skip', reason: 'resolved' };
+      // Still past due for THIS due date (fixed meanwhile, or a later failure has its own email).
+      if (!ms || ms.status !== 'past_due' || ms.pastDueDate !== dueDate) {
+        return { kind: 'skip', reason: 'resolved' };
+      }
       const m = await memberOf(db, ms.memberId);
       if (!m) return { kind: 'skip', reason: 'no_member' };
       const [failed] = await db
@@ -214,6 +242,8 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
       const membershipId = str(payload.membershipId);
       const dueDate = str(payload.dueDate);
       if (!membershipId || !dueDate) return { kind: 'skip', reason: 'bad_payload' };
+      // No charge, no reminder: renewal charges switched off since it was queued.
+      if (!config.BILLING_RUN_ENABLED) return { kind: 'skip', reason: 'billing_off' };
       const ms = await membershipOf(db, membershipId);
       if (
         !ms ||
@@ -227,9 +257,12 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
       }
       const m = await memberOf(db, ms.memberId);
       if (!m) return { kind: 'skip', reason: 'no_member' };
-      // From the due date the waiting plan change applies (A11), at its own price.
+      // The amount the renewal will charge (renewals.ts): a member keeps their own price; a
+      // waiting plan change (A11) takes the new plan's current price.
       const code = ms.pendingTierCode ?? ms.tierCode;
       const period = ms.pendingBillingPeriod ?? ms.billingPeriod;
+      const samePlan = code === ms.tierCode && period === ms.billingPeriod;
+      const amountCents = samePlan ? ms.priceCents : await planPrice(db, code, period);
       return {
         kind: 'send',
         to: m.email,
@@ -238,7 +271,7 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
           firstName: m.firstName,
           planName: await tierName(db, code),
           period,
-          amount: formatUsd(await planPrice(db, code, period)),
+          amount: formatUsd(amountCents),
           renewsOn: longDate(dueDate),
           accountUrl: account,
         }),
@@ -251,6 +284,11 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
       const ms = await membershipOf(db, membershipId);
       if (!ms?.cancelAtPeriodEnd || !ms.currentPeriodEndAt) {
         return { kind: 'skip', reason: 'renewal_back_on' };
+      }
+      // Only a running membership: past due (the failed-payment email already explains it, and
+      // the payment can still be fixed) or already ended gets no "active through" date.
+      if (ms.status !== 'active' || ms.currentPeriodEndAt <= now) {
+        return { kind: 'skip', reason: 'not_active' };
       }
       const m = await memberOf(db, ms.memberId);
       if (!m) return { kind: 'skip', reason: 'no_member' };
@@ -335,6 +373,19 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
     case 'email.waitlist_notice': {
       const to = config.WAITLIST_NOTICE_TO;
       if (!to) return { kind: 'skip', reason: 'no_recipient' };
+      const [recent] = await db
+        .select({ n: sql<number>`count(*)::int` })
+        .from(emailLog)
+        .where(
+          and(
+            eq(emailLog.template, 'waitlist_notice'),
+            sql`${emailLog.createdAt} > now() - interval '1 hour'`,
+          ),
+        );
+      if ((recent?.n ?? 0) >= WAITLIST_NOTICES_PER_HOUR) {
+        log.warn('Waitlist notices paused: too many sign-ups this hour');
+        return { kind: 'skip', reason: 'too_many_this_hour' };
+      }
       const subscriberId = str(payload.subscriberId);
       const eventId = str(payload.eventId);
       const [sub] = subscriberId
@@ -385,6 +436,8 @@ interface ClaimedEmailJob {
   type: string;
   payload: Payload;
   attempts: number;
+  /** Our claim: the lease time we set, compared at full precision (like the entry jobs). */
+  armed: string;
 }
 
 async function claim(db: Db, batch: number): Promise<ClaimedEmailJob[]> {
@@ -399,15 +452,34 @@ async function claim(db: Db, batch: number): Promise<ClaimedEmailJob[]> {
         limit ${batch}
         for update skip locked
       )
-      returning o.id, o.type, o.payload, o.attempts`),
+      returning o.id, o.type, o.payload, o.attempts, o.next_attempt_at::text as armed`),
   );
 }
 
-const done = (db: Db, id: string, attempts: number, note: string | null) =>
+/**
+ * Renews our claim right before the job is worked, so a long batch never works a job whose
+ * claim ran out (another worker may have it now). Null = it isn't ours any more.
+ */
+async function renew(db: Db, job: ClaimedEmailJob): Promise<string | null> {
+  const [row] = rowsOf<{ armed: string }>(
+    await db.execute(sql`
+      update app.outbox
+      set next_attempt_at = now() + make_interval(secs => ${CLAIM_SECONDS})
+      where id = ${job.id} and done_at is null and next_attempt_at = ${job.armed}::timestamptz
+      returning next_attempt_at::text as armed`),
+  );
+  return row?.armed ?? null;
+}
+
+/** Updates the job only while the claim is still ours. */
+const ours = (id: string, armed: string) =>
+  and(eq(outbox.id, id), sql`${outbox.nextAttemptAt} = ${armed}::timestamptz`);
+
+const done = (db: Db, id: string, armed: string, attempts: number, note: string | null) =>
   db
     .update(outbox)
     .set({ doneAt: sql`now()`, attempts, lastError: note })
-    .where(eq(outbox.id, id));
+    .where(ours(id, armed));
 
 export interface EmailRunSummary {
   sent: number;
@@ -417,7 +489,13 @@ export interface EmailRunSummary {
   remaining: boolean;
 }
 
-/** Sends the due email jobs until none are left or the time budget is used. */
+/**
+ * Sends the due email jobs until none are left or the time budget is used (checked before every
+ * job). An email is sent at most once by this code: the claim is renewed before each job, and
+ * once `send` returned it is never sent again, even if recording it fails. Known limit: a crash
+ * right after Postmark accepted an email (before it is recorded) sends it again on the next try;
+ * Postmark has no idempotency key.
+ */
 export async function processEmailJobs(
   deps: EmailDeps,
   options: { budgetMs?: number; batch?: number } = {},
@@ -425,76 +503,108 @@ export async function processEmailJobs(
   const started = Date.now();
   const budget = options.budgetMs ?? 40_000;
   const summary: EmailRunSummary = { sent: 0, skipped: 0, retry: 0, failed: 0, remaining: false };
+  const overBudget = () => Date.now() - started > budget;
 
   for (;;) {
-    if (Date.now() - started > budget) {
+    if (overBudget()) {
       summary.remaining = true;
       return summary;
     }
-    const jobs = await claim(deps.db, options.batch ?? 20);
+    const jobs = await claim(deps.db, options.batch ?? 5);
     if (jobs.length === 0) return summary;
 
     for (const job of jobs) {
+      // Unworked jobs simply wait for their claim to run out (2 minutes) and are taken again.
+      if (overBudget()) {
+        summary.remaining = true;
+        return summary;
+      }
+      const armed = await renew(deps.db, job);
+      if (!armed) continue; // another worker has it
       const attempts = job.attempts + 1;
-      let built: Built;
+      let sent = false;
       try {
-        built = await build(deps, job.type, job.payload ?? {});
+        const built = await build(deps, job.type, job.payload ?? {});
         if (built.kind === 'skip') {
-          await done(deps.db, job.id, attempts, `skipped:${built.reason}`);
+          await done(deps.db, job.id, armed, attempts, `skipped:${built.reason}`);
           summary.skipped += 1;
           continue;
         }
-        const now = deps.clock.now();
+        let entry: typeof emailLog.$inferInsert;
         if (built.kind === 'sent_elsewhere') {
-          await deps.db.insert(emailLog).values({
-            memberId: built.memberId,
-            template: built.template,
-            status: 'sent',
-            sentAt: now,
-          });
+          sent = true;
+          entry = { memberId: built.memberId, template: built.template, status: 'sent' };
         } else {
-          const { messageId } = await deps.mailer.send(built.to, built.email);
-          await deps.db.insert(emailLog).values({
+          const result = await deps.mailer.send(built.to, built.email);
+          sent = true;
+          entry = {
             memberId: built.memberId,
             template: built.email.template,
-            postmarkMessageId: messageId,
-            status: 'sent',
-            sentAt: now,
-          });
+            postmarkMessageId: result.messageId,
+            status: result.delivery,
+          };
         }
-        await done(deps.db, job.id, attempts, null);
+        await deps.db.insert(emailLog).values({ ...entry, sentAt: deps.clock.now() });
+        await done(deps.db, job.id, armed, attempts, null);
         summary.sent += 1;
       } catch (error) {
-        const send = error instanceof EmailSendError ? error : null;
-        const code = send?.code ?? (error instanceof Error ? error.name : 'error');
-        const memberId = str(job.payload?.memberId);
-        if (send?.permanent || attempts >= MAX_EMAIL_ATTEMPTS) {
-          log.error('ALERT: email given up', { jobId: job.id, type: job.type, code, attempts });
-          await deps.db.insert(emailLog).values({
-            memberId,
-            template: job.type.replace(/^email\./, ''),
-            status: 'failed',
-            error: code,
-          });
-          await done(deps.db, job.id, attempts, `failed:${code}`);
-          summary.failed += 1;
-        } else {
-          log.warn('Email not sent yet; retried later', { jobId: job.id, type: job.type, code });
-          // 1, 2, 4 … minutes, at most 6 hours apart.
-          const waitSeconds = Math.min(60 * 2 ** (attempts - 1), 6 * 3600);
-          await deps.db
-            .update(outbox)
-            .set({
-              attempts,
-              lastError: code,
-              nextAttemptAt: sql`now() + make_interval(secs => ${waitSeconds})`,
-            })
-            .where(eq(outbox.id, job.id));
-          summary.retry += 1;
+        const code =
+          error instanceof EmailSendError
+            ? error.code
+            : error instanceof Error
+              ? error.name
+              : 'error';
+        if (sent) {
+          // Out already: never send it twice. Close the job as well as we can.
+          log.error('ALERT: email sent but not recorded', { jobId: job.id, type: job.type, code });
+          await done(deps.db, job.id, armed, attempts, `sent_unrecorded:${code}`).catch(
+            () => undefined,
+          );
+          summary.sent += 1;
+          continue;
         }
+        await failed(deps, job, armed, attempts, error, code, summary);
       }
     }
   }
+}
+
+async function failed(
+  deps: EmailDeps,
+  job: ClaimedEmailJob,
+  armed: string,
+  attempts: number,
+  error: unknown,
+  code: string,
+  summary: EmailRunSummary,
+): Promise<void> {
+  const send = error instanceof EmailSendError ? error : null;
+  if (send?.config && attempts === 1) {
+    // Our setup (token, sender domain, approval): every email fails until a person fixes it.
+    log.error('ALERT: email setup problem; emails wait and are retried', { type: job.type, code });
+  }
+  if (send?.permanent || attempts >= MAX_EMAIL_ATTEMPTS) {
+    log.error('ALERT: email given up', { jobId: job.id, type: job.type, code, attempts });
+    await deps.db.insert(emailLog).values({
+      memberId: str(job.payload?.memberId),
+      template: job.type.replace(/^email\./, ''),
+      status: 'failed',
+      error: code,
+    });
+    await done(deps.db, job.id, armed, attempts, `failed:${code}`);
+    summary.failed += 1;
+    return;
+  }
+  log.warn('Email not sent yet; retried later', { jobId: job.id, type: job.type, code });
+  await deps.db
+    .update(outbox)
+    .set({
+      attempts,
+      lastError: code,
+      nextAttemptAt: sql`now() + make_interval(secs => ${retryDelaySeconds(attempts)})`,
+    })
+    .where(ours(job.id, armed));
+  summary.retry += 1;
 }
 
 /**
@@ -516,6 +626,10 @@ export async function queueRenewalReminders(db: Db, now: Date, daysBefore = 5): 
         eq(memberships.cancelAtPeriodEnd, false),
         sql`${memberships.nextBillingDate} > ${today}::date`,
         sql`${memberships.nextBillingDate} <= ${until}::date`,
+        sql`not exists (
+          select 1 from app.outbox o
+          where o.dedupe_key = 'email.renewal_reminder:' || ${memberships.id} || ':' || ${memberships.nextBillingDate}
+        )`,
       ),
     );
   let queued = 0;

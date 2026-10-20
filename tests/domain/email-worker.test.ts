@@ -6,8 +6,8 @@
  * Synthetic members only; nothing is ever sent for real.
  */
 import { randomBytes } from 'node:crypto';
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { and, desc, eq, isNull, ne, sql } from 'drizzle-orm';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   authTokens,
   emailLog,
@@ -15,12 +15,14 @@ import {
   memberships,
   outbox,
   payments,
+  sweepstakes,
   waitlistEvents,
   waitlistSubscribers,
 } from '../../src/db/schema';
 import { sendWelcomePasswordLink } from '../../src/domain/auth';
 import {
   cancelPlanChange,
+  recordRefund,
   requestPlanChange,
   turnRenewalOff,
   turnRenewalOn,
@@ -29,13 +31,14 @@ import {
   MAX_EMAIL_ATTEMPTS,
   processEmailJobs,
   queueRenewalReminders,
+  retryDelaySeconds,
 } from '../../src/domain/email/worker';
 import {
   emailLookupHmac,
   markEntriesDirty,
   processEntryJobs,
 } from '../../src/domain/entries/ledger';
-import { EmailSendError } from '../../src/integrations/mail';
+import { EmailSendError, StagingMailbox } from '../../src/integrations/mail';
 import { authDepsFrom } from '../../src/routes/auth';
 import { emailDepsFrom, ledgerDepsFrom } from '../../src/routes/deps';
 import { createTestApp, postJson, type TestApp } from '../helpers/app';
@@ -55,6 +58,7 @@ afterAll(async () => {
   await template.pg.close();
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
   await t?.pg.close();
 });
 
@@ -129,8 +133,15 @@ describe('checkout emails (REQ-MAIL-1, MAIL-2)', () => {
     const b = await checkout();
     expect(t.mailer.passwordLinks).toHaveLength(1); // sent by the checkout route itself
 
+    // The queued welcome (the fallback) waits 10 minutes: a send still in progress finishes
+    // first (review of 86c180d). The receipt goes out now.
     const first = await run();
-    expect(first).toMatchObject({ sent: 1, skipped: 1, retry: 0, failed: 0 });
+    expect(first).toMatchObject({ sent: 1, skipped: 0, retry: 0, failed: 0 });
+    const welcome = await job('email.welcome');
+    expect(welcome!.doneAt).toBeNull();
+    expect(welcome!.nextAttemptAt.getTime() - Date.now()).toBeGreaterThan(9 * 60_000);
+    await dueNow();
+    expect(await run()).toMatchObject({ sent: 0, skipped: 1 }); // the link is open: nothing
     const receipts = t.mailer.ofTemplate('receipt');
     expect(receipts).toHaveLength(1);
     expect(receipts[0]!.to).toBe(b.email);
@@ -319,7 +330,7 @@ describe('account emails: sent with current facts, skipped when no longer true',
 
 describe('renewal reminders (REQ-MAIL-3, A14)', () => {
   it('5 days before the charge, once; not while renewal is off; skipped if the date moved', async () => {
-    await app();
+    await app({ BILLING_RUN_ENABLED: 'true' });
     const a = await checkout();
     const off = await checkout();
     await turnRenewalOff({ db: t.db, clock: t.clock }, off.membershipId);
@@ -452,5 +463,220 @@ describe('job types', () => {
       .from(outbox)
       .where(and(eq(outbox.dedupeKey, 'emailtool.add:test'), isNull(outbox.doneAt)));
     expect(untouched).toHaveLength(1);
+  });
+});
+
+/** Review of 86c180d (M3.2): the cases it asked to cover. */
+describe('email worker: edge cases from the review', () => {
+  it('two runs at once send each email once', async () => {
+    await app();
+    await checkout();
+    await checkout();
+    const [a, b] = await Promise.all([run(), run()]);
+    expect(a.sent + b.sent).toBe(2);
+    expect(t.mailer.ofTemplate('receipt')).toHaveLength(2);
+    expect(new Set(t.mailer.ofTemplate('receipt').map((m) => m.to)).size).toBe(2);
+  });
+
+  it('a job another worker took meanwhile is not sent by this one', async () => {
+    await app();
+    await checkout();
+    await checkout();
+    const realSend = t.mailer.send.bind(t.mailer);
+    let first = true;
+    vi.spyOn(t.mailer, 'send').mockImplementation(async (to, email) => {
+      if (first) {
+        first = false;
+        // While the first receipt is sent, another worker claims the OTHER one.
+        const [inFlight] = await t.db
+          .select({ id: payments.id })
+          .from(payments)
+          .innerJoin(memberships, eq(memberships.id, payments.membershipId))
+          .innerJoin(members, eq(members.id, memberships.memberId))
+          .where(eq(members.email, to));
+        await t.db
+          .update(outbox)
+          .set({ nextAttemptAt: sql`now() + interval '1 hour'` })
+          .where(
+            and(
+              eq(outbox.type, 'email.receipt'),
+              isNull(outbox.doneAt),
+              ne(outbox.dedupeKey, `email.receipt:${inFlight!.id}`),
+            ),
+          );
+      }
+      return realSend(to, email);
+    });
+    const summary = await run();
+    expect(summary.sent).toBe(1);
+    const pending = await t.db
+      .select()
+      .from(outbox)
+      .where(and(eq(outbox.type, 'email.receipt'), isNull(outbox.doneAt)));
+    expect(pending).toHaveLength(1); // left to the worker that holds it
+  });
+
+  it('retries span about a day and a half; a setup problem ALERTs on its first failure', async () => {
+    const total = Array.from({ length: MAX_EMAIL_ATTEMPTS - 1 }, (_, i) =>
+      retryDelaySeconds(i + 1),
+    ).reduce((a, b) => a + b, 0);
+    expect(total / 3600).toBeGreaterThan(30);
+    expect(total / 3600).toBeLessThan(48);
+
+    await app();
+    await checkout();
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((line: unknown) => {
+      errors.push(String(line));
+    });
+    t.mailer.failNext.push(new EmailSendError(false, 'postmark_401_10', 'bad token', true));
+    expect(await run()).toMatchObject({ retry: 1 });
+    expect(errors.join('\n')).toContain('email setup problem');
+    expect(errors.join('\n')).not.toContain('given up');
+  });
+
+  it('no receipt for a payment refunded before the email went out', async () => {
+    await app();
+    const a = await checkout();
+    const [p] = await t.db
+      .select()
+      .from(payments)
+      .innerJoin(memberships, eq(memberships.id, payments.membershipId))
+      .where(eq(memberships.id, a.membershipId));
+    await recordRefund(
+      { db: t.db, clock: t.clock },
+      {
+        chargeTransId: p!.payments.anetTransactionId!,
+        refundTransId: `F${seq}`,
+        amountCents: p!.payments.amountCents,
+        at: t.clock.now(),
+      },
+    );
+    expect(await run()).toMatchObject({ sent: 0, skipped: 1 });
+    expect((await job('email.receipt'))?.lastError).toBe('skipped:reversed');
+  });
+
+  it('the reminder states what the renewal charges: the kept price, or the new plan price', async () => {
+    await app({ BILLING_RUN_ENABLED: 'true' });
+    const a = await checkout(); // kept an older price
+    const b = await checkout(); // a change to Ambassador is waiting
+    await run();
+    await t.db
+      .update(memberships)
+      .set({ priceCents: 2000 })
+      .where(eq(memberships.id, a.membershipId));
+    await requestPlanChange({ db: t.db, clock: t.clock, downgradesAllowed: true }, b.membershipId, {
+      tierCode: 'ambassador',
+      billingPeriod: 'monthly',
+    });
+    expect(await queueRenewalReminders(t.db, ct('2027-05-05', '12:00:00'))).toBe(2);
+    t.clock.set(ct('2027-05-05', '12:05:00'));
+    await run();
+    const reminders = t.mailer.ofTemplate('renewal_reminder');
+    const to = (email: string) => reminders.find((r) => r.to === email)!.email.text;
+    expect(to(a.email)).toContain('Patron (monthly) membership renews');
+    expect(to(a.email)).toContain('we will charge $20.00');
+    expect(to(b.email)).toContain('Ambassador (monthly) membership renews');
+    expect(to(b.email)).toContain('we will charge $50.00');
+  });
+
+  it('cancelling while a payment is past due sends no "active through" email', async () => {
+    await app();
+    const a = await checkout();
+    await run();
+    await turnRenewalOff({ db: t.db, clock: t.clock }, a.membershipId);
+    await t.db
+      .update(memberships)
+      .set({ status: 'past_due', pastDueDate: '2027-05-10' })
+      .where(eq(memberships.id, a.membershipId));
+    expect(await run()).toMatchObject({ sent: 0, skipped: 1 });
+    expect((await job('email.cancellation'))?.lastError).toBe('skipped:not_active');
+  });
+
+  it('the same plan change asked twice (undone in between) sends one email', async () => {
+    await app();
+    const a = await checkout();
+    await run();
+    const deps = { db: t.db, clock: t.clock, downgradesAllowed: true };
+    const plan = { tierCode: 'ambassador', billingPeriod: 'monthly' as const };
+    await requestPlanChange(deps, a.membershipId, plan);
+    await cancelPlanChange(deps, a.membershipId);
+    t.clock.set(ct('2027-04-10', '12:30:00'));
+    await requestPlanChange(deps, a.membershipId, plan);
+    const jobs = await t.db.select().from(outbox).where(eq(outbox.type, 'email.plan_changed'));
+    expect(jobs).toHaveLength(1);
+  });
+
+  it('a VIP confirmation still queued after the end is not sent', async () => {
+    await app();
+    const a = await checkout();
+    await run();
+    const [q2] = await t.db.select().from(sweepstakes).where(eq(sweepstakes.code, 'q2-2027'));
+    await t.db.insert(outbox).values({
+      type: 'email.vip_confirmed',
+      payload: { memberId: a.memberId, sweepstakesId: q2!.id },
+      dedupeKey: 'email.vip_confirmed:test',
+    });
+    t.clock.set(ct('2027-07-02', '12:00:00'));
+    expect(await run()).toMatchObject({ sent: 0, skipped: 1 });
+    expect((await job('email.vip_confirmed'))?.lastError).toBe('skipped:after_the_end');
+  });
+
+  it('a reset email that fails: the same 202 for anyone, the link cancelled, the password still works', async () => {
+    await app();
+    const a = await checkout();
+    // Set a password from the checkout's link first.
+    const link = t.mailer.lastPasswordLink()!;
+    const token = new URLSearchParams(new URL(link.url).hash.slice(1)).get('token')!;
+    const password = 'correct horse battery staple 42';
+    expect(
+      (await postJson(t.app, '/v1/auth/password/reset', { token, password }, fresh())).status,
+    ).toBe(200);
+
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    t.mailer.failNext.push(new EmailSendError(false, 'postmark_unreachable', 'down'));
+    const member = await postJson(t.app, '/v1/auth/password/forgot', { email: a.email }, fresh());
+    const stranger = await postJson(
+      t.app,
+      '/v1/auth/password/forgot',
+      { email: 'nobody.here@example.com' },
+      fresh(),
+    );
+    expect([member.status, stranger.status]).toEqual([202, 202]);
+    const open = await t.db
+      .select()
+      .from(authTokens)
+      .where(and(eq(authTokens.memberId, a.memberId), isNull(authTokens.consumedAt)));
+    expect(open).toEqual([]);
+    const login = await postJson(t.app, '/v1/auth/login', { email: a.email, password }, fresh());
+    expect(login.status).toBe(200);
+  });
+
+  it('waitlist notices pause after 30 in an hour (a bot cannot flood the inbox)', async () => {
+    await app({ WAITLIST_NOTICE_TO: 'notices@example.com' });
+    await t.db
+      .insert(emailLog)
+      .values(Array.from({ length: 30 }, () => ({ template: 'waitlist_notice', status: 'sent' })));
+    const res = await postJson(
+      t.app,
+      '/v1/waitlist',
+      { email: 'one.more@example.com', sourcePage: '/join', vfg_hp: '' },
+      fresh(),
+    );
+    expect(res.status).toBe(202);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(await run()).toMatchObject({ sent: 0, skipped: 1 });
+    expect((await job('email.waitlist_notice'))?.lastError).toBe('skipped:too_many_this_hour');
+  });
+
+  it('email_log never claims a send that only went to the staging mailbox or the log', async () => {
+    await app();
+    await checkout();
+    const mailbox = new StagingMailbox(t.db, t.clock);
+    const deps = { ...emailDepsFrom(t), mailer: mailbox };
+    expect(await processEmailJobs(deps)).toMatchObject({ sent: 1 });
+    expect(await logs()).toEqual([
+      expect.objectContaining({ template: 'receipt', status: 'captured' }),
+    ]);
   });
 });

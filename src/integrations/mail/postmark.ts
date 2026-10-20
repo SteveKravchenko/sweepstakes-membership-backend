@@ -62,11 +62,17 @@ export class PostmarkMailer extends BaseMailer {
     }
     const answer = (await res.json().catch(() => null)) as PostmarkAnswer | null;
     const code = answer?.ErrorCode;
-    if (res.ok && (code ?? 0) === 0 && answer?.MessageID) return { messageId: answer.MessageID };
+    if (res.ok && (code ?? 0) === 0 && answer?.MessageID) {
+      return { messageId: answer.MessageID, delivery: 'sent' };
+    }
     const tag = `postmark_${res.status}_${code ?? 'none'}`;
     if (res.status === 422 && code === 406) {
       throw new EmailSendError(true, tag, 'Postmark: inactive recipient (bounced or complained)');
     }
-    throw new EmailSendError(false, tag, `Postmark refused the email (${tag})`);
+    // Our setup, not the email: a bad token (401/403, code 10), the sender not verified (300),
+    // the account not approved yet (413), a wrong message stream (1235/1236).
+    const config =
+      res.status === 401 || res.status === 403 || [10, 300, 413, 1235, 1236].includes(code ?? -1);
+    throw new EmailSendError(false, tag, `Postmark refused the email (${tag})`, config);
   }
 }
