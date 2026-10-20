@@ -11,7 +11,13 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import { DevFileMailer, LogMailer, StagingMailbox } from '../../src/integrations/mail';
+import {
+  CompositeMailer,
+  DevFileMailer,
+  LogMailer,
+  StagingMailbox,
+} from '../../src/integrations/mail';
+import { PostmarkMailer } from '../../src/integrations/mail/postmark';
 import type { Db } from '../../src/db/client';
 import { FakeClock } from '../../src/lib/time';
 import { mailerFor } from '../../src/runtime';
@@ -146,5 +152,52 @@ describe('password emails per environment (runtime.ts)', () => {
         clock,
       ),
     ).toBeInstanceOf(LogMailer);
+  });
+
+  it('with a Postmark token (M3.2, D66): Postmark; on staging with test pages also the mailbox', () => {
+    const postmark = {
+      POSTMARK_SERVER_TOKEN: 'fake-token',
+      POSTMARK_FROM: 'Voyage for Good <support@voyageforgood.org>',
+    };
+    expect(
+      mailerFor(
+        testConfig({ ...staging, ...postmark, STAGING_ACCESS_PASSWORD: 'x'.repeat(32) }),
+        db,
+        clock,
+      ),
+    ).toBeInstanceOf(CompositeMailer);
+    expect(mailerFor(testConfig({ ...staging, ...postmark }), db, clock)).toBeInstanceOf(
+      PostmarkMailer,
+    );
+    expect(
+      mailerFor(
+        testConfig({
+          ...staging,
+          ...postmark,
+          APP_ENV: 'production',
+          ANET_ENV: 'production',
+          SITE_URL: 'https://voyageforgood.org',
+        }),
+        db,
+        clock,
+      ),
+    ).toBeInstanceOf(PostmarkMailer);
+    // Development never sends, even with a token.
+    expect(
+      mailerFor(testConfig({ APP_ENV: 'development', ...postmark }), db, clock),
+    ).toBeInstanceOf(DevFileMailer);
+  });
+
+  it('a token without a sender, or a malformed sender, is refused at start', () => {
+    expect(() => testConfig({ POSTMARK_SERVER_TOKEN: 'fake-token' })).toThrow(/POSTMARK_FROM/);
+    expect(() =>
+      testConfig({ POSTMARK_SERVER_TOKEN: 'fake-token', POSTMARK_FROM: 'Voyage for Good' }),
+    ).toThrow(/POSTMARK_FROM/);
+    expect(testConfig({ POSTMARK_FROM: 'support@voyageforgood.org' }).POSTMARK_MESSAGE_STREAM).toBe(
+      'outbound',
+    );
+    expect(() => testConfig({ WAITLIST_NOTICE_TO: 'not an address' })).toThrow(
+      /WAITLIST_NOTICE_TO/,
+    );
   });
 });

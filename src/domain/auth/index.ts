@@ -137,13 +137,23 @@ async function issuePasswordLink(
   // other sites (D40 review). The page reads it and clears it from the address bar.
   const url = new URL('/reset-password', deps.siteUrl);
   url.hash = `token=${id}.${verifier}`;
-  await deps.mailer.sendPasswordLink({
-    to: member.email,
-    firstName: member.firstName,
-    kind,
-    url: url.toString(),
-    expiresIn: PASSWORD_LINK_TTL[kind].words,
-  });
+  try {
+    await deps.mailer.sendPasswordLink({
+      to: member.email,
+      firstName: member.firstName,
+      kind,
+      url: url.toString(),
+      expiresIn: PASSWORD_LINK_TTL[kind].words,
+    });
+  } catch (error) {
+    // Never delivered: cancel it, so it doesn't block a new link (the queued welcome email
+    // retries with a fresh one, M3.2) and can't be used if it ever surfaced.
+    await deps.db
+      .update(authTokens)
+      .set({ consumedAt: now })
+      .where(and(eq(authTokens.id, id), isNull(authTokens.consumedAt)));
+    throw error;
+  }
 }
 
 /**

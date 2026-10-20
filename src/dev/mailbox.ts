@@ -1,5 +1,5 @@
 /**
- * Staging test mailbox (M1 staging demo): the password emails captured by StagingMailbox,
+ * Staging test mailbox (M1 staging demo, all emails since M3.2): captured by StagingMailbox,
  * newest first. Served only behind the staging login (routes/dev.ts). Synthetic accounts only.
  * Every value is HTML-escaped: the address and body come from what a tester typed.
  */
@@ -49,7 +49,7 @@ export function mailboxHtml(mails: readonly CapturedMail[], siteUrl: string): st
 <body>
 <p class="staging">${STAGING_BANNER}</p>
 <h1>Test mailbox</h1>
-<p>Password emails are <b>not sent</b> on staging. They appear here for 24 hours; each link works once.
+<p>Emails are <b>not delivered</b> from staging. They appear here for 24 hours; each password link works once.
 <a href="/dev/checkout-kit">Back to the test page</a> · <a href="/dev/mailbox">Reload</a></p>
 ${items}
 </body>

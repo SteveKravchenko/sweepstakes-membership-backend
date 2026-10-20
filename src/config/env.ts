@@ -175,10 +175,32 @@ const envSchema = z
     VERCEL: z.string().optional(),
     /** The marketing email tool (E1). Only `noop` is built until the tool is chosen. */
     EMAILTOOL_PROVIDER: z.enum(EMAIL_TOOL_PROVIDERS).default('noop'),
+    /** Postmark server token (M3.2, D66): a secret. Unset = emails are only logged or captured. */
     POSTMARK_SERVER_TOKEN: z.string().min(1).optional(),
-    POSTMARK_FROM: z.string().min(1).optional(),
+    /** The sender, e.g. `Voyage for Good <support@voyageforgood.org>` (a verified domain). */
+    POSTMARK_FROM: z
+      .string()
+      .regex(
+        /^(?:[^<>@\r\n]+ <[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+>|[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+)$/,
+        'must be an address, or a name and <address>',
+      )
+      .optional(),
+    /** Postmark's transactional stream; `outbound` is the server's default one. */
+    POSTMARK_MESSAGE_STREAM: z
+      .string()
+      .regex(/^[a-z0-9-]{1,30}$/)
+      .default('outbound'),
+    /** Who gets the notice of each waitlist sign-up (M3 decision 8). Unset = no notices. */
+    WAITLIST_NOTICE_TO: z.string().trim().pipe(z.email('must be an email address')).optional(),
   })
   .superRefine((env, ctx) => {
+    if (env.POSTMARK_SERVER_TOKEN && !env.POSTMARK_FROM) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['POSTMARK_FROM'],
+        message: 'is required with POSTMARK_SERVER_TOKEN (the sender address)',
+      });
+    }
     if (
       env.ENROLLMENT_FORCE_OPEN &&
       (env.APP_ENV === 'production' || env.ANET_ENV === 'production')

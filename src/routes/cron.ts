@@ -16,10 +16,11 @@ import type { AppDeps } from '../create-app.js';
 import { reconcile } from '../domain/billing/reconcile.js';
 import { loadBillingPolicy, runBilling } from '../domain/billing/renewals.js';
 import { processDueBillingEvents, sweepHeldCheckouts } from '../domain/billing/webhooks.js';
+import { processEmailJobs, queueRenewalReminders } from '../domain/email/worker.js';
 import { processEntryJobs, rearmAllEntries } from '../domain/entries/ledger.js';
 import { ApiError } from '../lib/errors.js';
 import { log } from '../lib/log.js';
-import { eventDepsFrom, ledgerDepsFrom } from './deps.js';
+import { emailDepsFrom, eventDepsFrom, ledgerDepsFrom } from './deps.js';
 
 /** Constant-time comparison of the whole header (hashes make the lengths equal). */
 function authorized(header: string | undefined, secret: string): boolean {
@@ -57,7 +58,26 @@ export function cronRoutes(deps: AppDeps): Hono {
         return null;
       },
     );
-    return c.json({ ok: true, summary, entries });
+    // The receipts and failed-payment emails it queued go out now (the email cron catches up).
+    const emails = await processEmailJobs(emailDepsFrom(deps), { budgetMs: 15_000 }).catch(
+      (error: unknown) => {
+        log.error('Email sending after the billing run failed', { error });
+        return null;
+      },
+    );
+    return c.json({ ok: true, summary, entries, emails });
+  });
+
+  // Every 5 minutes (M3.2): queued emails (receipts, failed payments, cancellations, card and
+  // plan changes, VIP confirmations, waitlist notices, the welcome fallback). Renewal reminders
+  // are queued only while renewal charges are on: no charge, no reminder.
+  app.get('/cron/emails', async (c) => {
+    guard(c, deps.config.CRON_SECRET);
+    const reminders = deps.config.BILLING_RUN_ENABLED
+      ? await queueRenewalReminders(deps.db, deps.clock.now())
+      : 0;
+    const emails = await processEmailJobs(emailDepsFrom(deps), { budgetMs: 40_000 });
+    return c.json({ ok: true, reminders, emails });
   });
 
   // Hourly: whatever is due (failed retries, anything a request left behind, the nightly backlog).
