@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { AppConfig } from '../config/env.js';
 import type { AppDeps } from '../create-app.js';
 import { checkoutKitHtml } from '../dev/checkout-kit.js';
+import { createDemoMember } from '../dev/demo-member.js';
 import { mailboxHtml } from '../dev/mailbox.js';
 import { inspectMember, makeRenewalDueToday, previewEntries } from '../dev/tools.js';
 import { reconcile } from '../domain/billing/reconcile.js';
@@ -114,6 +115,19 @@ export function devRoutes(deps: AppDeps, mode: TestPagesMode): Hono {
   routes.post('/dev/tools/make-due', async (c) => {
     const { email } = await readJson(c, emailBody);
     return c.json(await makeRenewalDueToday(deps, email));
+  });
+
+  // M3: a member with paid April–June 2027 months, so the member pages show real numbers.
+  const demoBody = z.object({
+    email: z.string().trim().max(254).pipe(z.email('must be a valid email address')),
+    tier: z.string().min(1).max(40),
+    period: z.enum(['monthly', 'annual']),
+    vip: z.boolean().default(false),
+    asOf: z.string().refine(isValidDate, 'must be YYYY-MM-DD'),
+  });
+  routes.post('/dev/tools/demo-member', async (c) => {
+    const input = await readJson(c, demoBody);
+    return c.json(await createDemoMember(deps, input), 201);
   });
 
   // The same runs as the cron routes, without handing out CRON_SECRET. The billing run charges

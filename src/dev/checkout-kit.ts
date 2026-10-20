@@ -145,6 +145,14 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
     <button type="button" id="makeDue">Make renewal due today</button>
   </p>
 </fieldset>
+<fieldset><legend>Demo member for the member pages (M3)</legend>
+  <p>Creates a fictional member paid from Apr 1, 2027 up to the "Entries as of" date above (no card, no email), so the dashboard shows real numbers. Then log in with "Forgot password" and the test mailbox.</p>
+  <label>Email <input id="demoEmail" type="email"></label>
+  <label>Plan <select id="demoTier"><option>explorer</option><option selected>patron</option><option>ambassador</option></select></label>
+  <label>Billing <select id="demoPeriod"><option selected>monthly</option><option>annual</option></select></label>
+  <label><input id="demoVip" type="checkbox" checked> Early Bird VIP</label>
+  <p><button type="button" id="demoCreate">Create demo member</button></p>
+</fieldset>
 <fieldset><legend>Whole system</legend>
   <p>
     <button type="button" id="runBilling">Run billing now</button>
@@ -254,6 +262,11 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
   $('makeDue').onclick = () => tool('POST', '/dev/tools/make-due', { email: toolEmail() });
   $('runBilling').onclick = () => { if (confirm('Charge the due sandbox renewals now?')) tool('POST', '/dev/tools/run-billing', {}); };
   $('runReconcile').onclick = () => tool('POST', '/dev/tools/run-reconcile', {});
+  $('demoEmail').value = 'demo.member+' + Date.now() + '@example.com';
+  $('demoCreate').onclick = () => tool('POST', '/dev/tools/demo-member', {
+    email: $('demoEmail').value, tier: $('demoTier').value, period: $('demoPeriod').value,
+    vip: $('demoVip').checked, asOf: $('asOf').value,
+  });
 
   // Opened from an emailed link: /reset-password redirects here and the browser keeps the
   // #token=… fragment. Read it, then clear it from the address bar (as the real page must).

@@ -5,16 +5,18 @@
  */
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { eq } from 'drizzle-orm';
+import { desc, eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { findTier } from '../../src/db/queries/catalog';
-import { members, memberships, payments } from '../../src/db/schema';
+import { entryRuns, members, memberships, outbox, payments } from '../../src/db/schema';
 import { firstPeriod } from '../../src/domain/billing/periods';
 import { dueDate } from '../../src/domain/billing/schedule';
 import { makeRenewalDueToday } from '../../src/dev/tools';
 import { planVariant } from '../../src/domain/plans';
 import { ctDate } from '../../src/lib/time';
-import { BROWSER_HEADERS, createTestApp, type TestApp } from '../helpers/app';
+import { processEntryJobs, rearmAllEntries } from '../../src/domain/entries/ledger';
+import { ledgerDepsFrom } from '../../src/routes/deps';
+import { BROWSER_HEADERS, createTestApp, postJson, type TestApp } from '../helpers/app';
 import { cloneTestDb, createTestDb, type TestDb } from '../helpers/db';
 import { ct } from '../helpers/entries';
 import { insertMember } from '../helpers/factories';
@@ -194,5 +196,105 @@ describe('entries preview and reconciliation', () => {
     expect(res.status).toBe(200);
     expect(((await json(res)) as { report: { runId: string } }).report.runId).toBeTruthy();
     expect(t.gateway.profileCharges).toEqual([]);
+  });
+});
+
+describe('demo member for the member pages (M3)', () => {
+  const login = async (email: string): Promise<string> => {
+    const ip = { 'x-real-ip': '198.51.100.77' };
+    await postJson(t.app, '/v1/auth/password/forgot', { email }, ip);
+    const link = t.mailer.lastPasswordLink()!;
+    const token = new URLSearchParams(new URL(link.url).hash.slice(1)).get('token')!;
+    const res = await postJson(
+      t.app,
+      '/v1/auth/password/reset',
+      { token, password: 'correct horse battery staple 42' },
+      ip,
+    );
+    expect(res.status).toBe(200);
+    return /__Host-vfg_session=([^;]+)/.exec(res.headers.get('set-cookie') ?? '')![1]!;
+  };
+
+  it('today (Oct 2026), a VIP Patron paid Apr–Jun 2027 shows real numbers that stay', async () => {
+    await app({}, new Date('2026-10-20T15:00:00Z'));
+    const email = 'demo.one@example.com';
+    const res = await post('/dev/tools/demo-member', {
+      email,
+      tier: 'patron',
+      period: 'monthly',
+      vip: true,
+      asOf: '2027-06-15',
+    });
+    expect(res.status).toBe(201);
+    expect(await json(res)).toMatchObject({
+      sweepstakes: 'q2-2027',
+      charges: 3,
+      entries: { status: 'provisional', total: 150, vip: 'pending' },
+    });
+
+    // The member pages after logging in (no card, no charge, no member email queued).
+    const cookie = await login(email);
+    const entries = await t.app.request('/v1/me/entries', {
+      headers: { ...BROWSER_HEADERS, Cookie: `__Host-vfg_session=${cookie}` },
+    });
+    const e = ((await entries.json()) as { entries: { total: number; months: unknown[] } }).entries;
+    expect(e.total).toBe(150);
+    expect(e.months).toHaveLength(3);
+    const queued = await t.db.select({ type: outbox.type }).from(outbox);
+    expect(queued.map((q) => q.type).filter((x) => x.startsWith('email.'))).toEqual([
+      'email.vip_confirmed',
+    ]);
+    expect(t.gateway.profileCharges).toEqual([]);
+
+    // The nightly pass with today's clock keeps the 2027 view (the ledger never goes back).
+    await rearmAllEntries(t.db);
+    await processEntryJobs(ledgerDepsFrom(t), {});
+    const [run] = await t.db
+      .select({ total: entryRuns.total, computedAt: entryRuns.computedAt })
+      .from(entryRuns)
+      .orderBy(desc(entryRuns.createdAt))
+      .limit(1);
+    expect(run).toMatchObject({ total: 150 });
+    expect(run!.computedAt.toISOString()).toBe(ct('2027-06-15', '12:00:00').toISOString());
+  });
+
+  it('annual without VIP: the join month and the bonus up to the date; refusals', async () => {
+    await app({}, new Date('2026-10-20T15:00:00Z'));
+    const body = {
+      email: 'demo.two@example.com',
+      tier: 'explorer',
+      period: 'annual',
+      vip: false,
+      asOf: '2027-05-15',
+    };
+    let res = await post('/dev/tools/demo-member', body);
+    expect(await json(res)).toMatchObject({ charges: 1, entries: { total: 30, vip: 'none' } });
+
+    expect((await post('/dev/tools/demo-member', body)).status).toBe(409); // same email
+    res = await post('/dev/tools/demo-member', {
+      ...body,
+      email: 'demo.three@example.com',
+      asOf: '2026-12-01',
+    });
+    expect(res.status).toBe(400); // before enrollment opens
+    res = await post('/dev/tools/demo-member', {
+      ...body,
+      email: 'demo.three@example.com',
+      tier: 'gold',
+    });
+    expect(res.status).toBe(400);
+    // Behind the staging login, and only from the site itself.
+    const noLogin = await t.app.request('/dev/tools/demo-member', {
+      method: 'POST',
+      headers: BROWSER_HEADERS,
+      body: JSON.stringify({ ...body, email: 'demo.four@example.com' }),
+    });
+    expect(noLogin.status).toBe(401);
+    const crossSite = await post(
+      '/dev/tools/demo-member',
+      { ...body, email: 'demo.four@example.com' },
+      { Origin: 'https://evil.example' },
+    );
+    expect(crossSite.status).toBe(403);
   });
 });
