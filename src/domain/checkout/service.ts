@@ -151,6 +151,16 @@ class LeaseLostError extends Error {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/** True when this Idempotency-Key already belongs to a checkout attempt (a repeat, T26). */
+export async function attemptExists(db: Db, idempotencyKey: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: checkoutAttempts.id })
+    .from(checkoutAttempts)
+    .where(eq(checkoutAttempts.idempotencyKey, idempotencyKey))
+    .limit(1);
+  return row !== undefined;
+}
+
 export async function runCheckout(
   deps: CheckoutDeps,
   input: CheckoutInput,

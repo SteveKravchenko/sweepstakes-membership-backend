@@ -7,7 +7,7 @@
  * change undone) is skipped, never sent late. Nothing here charges or changes billing.
  */
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
-import type { AppConfig } from '../../config/env.js';
+import { sitePage, type AppConfig } from '../../config/env.js';
 import type { Db } from '../../db/client.js';
 import { findTier } from '../../db/queries/catalog.js';
 import {
@@ -104,7 +104,7 @@ export function longDate(date: string): string {
 const lastDayBefore = (end: Date): string => ctDate(new Date(end.getTime() - 1));
 
 function accountUrl(config: AppConfig): string {
-  return new URL('/account', config.SITE_URL ?? config.ALLOWED_ORIGINS[0]!).toString();
+  return sitePage(config, 'account');
 }
 
 async function memberOf(db: Db, memberId: string) {
@@ -365,7 +365,7 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
         email: renderVipConfirmed({
           firstName: m.firstName,
           keepThrough: longDate(lastDayBefore(end)),
-          accountUrl: new URL('/dashboard', account).toString(),
+          accountUrl: sitePage(deps.config, 'dashboard'),
         }),
       };
     }

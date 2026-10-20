@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
-import type { AppConfig } from '../config/env.js';
+import { sitePage, type AppConfig } from '../config/env.js';
 import type { AppDeps } from '../create-app.js';
 import { checkoutKitHtml } from '../dev/checkout-kit.js';
 import { createDemoMember } from '../dev/demo-member.js';
@@ -158,14 +158,14 @@ export function devRoutes(deps: AppDeps, mode: TestPagesMode): Hono {
 
   if (mode === 'staging') {
     const mailbox = new StagingMailbox(deps.db, deps.clock);
-    const siteUrl = deps.config.SITE_URL ?? deps.config.ALLOWED_ORIGINS[0]!;
+    const pageUrl = sitePage(deps.config, 'resetPassword');
     routes.get('/dev/mailbox', async (c) => {
       // No scripts on this page at all.
       c.header(
         'Content-Security-Policy',
         "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       );
-      return c.html(mailboxHtml(await mailbox.recent(), siteUrl));
+      return c.html(mailboxHtml(await mailbox.recent(), pageUrl));
     });
   }
 

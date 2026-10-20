@@ -205,7 +205,7 @@ describe('staging test pages (protected, M1 staging demo)', () => {
     expect(html).toContain(member.email);
 
     const [captured] = await new StagingMailbox(testDb.db, clock).recent(1);
-    const link = passwordLinkIn(captured!.body, STAGING.SITE_URL)!;
+    const link = passwordLinkIn(captured!.body, `${STAGING.SITE_URL}/reset-password`)!;
     expect(link.startsWith('https://staging.example.test/reset-password#token=')).toBe(true);
     expect(html).toContain(`href="${link}"`);
 

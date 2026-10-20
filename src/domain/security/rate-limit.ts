@@ -25,6 +25,11 @@ export const RATE_LIMITS = {
   /** Logged-in password change. */
   passwordChangePerMember: { limit: 10, windowSeconds: 15 * 60 },
   checkoutPerIp: { limit: 20, windowSeconds: 60 * 60 },
+  /**
+   * Repeats of a purchase already under way (same Idempotency-Key: the page's "press again to
+   * check"). They can't start a second purchase, so the per-IP limit doesn't apply (M3.3 review).
+   */
+  checkoutReplayPerKey: { limit: 30, windowSeconds: 60 * 60 },
   /** Waitlist sign-ups (REQ-WL-6): a person signs up once; bots try many. */
   /** Generous: an office or event Wi-Fi shares one address near the Mar 31 deadline. */
   waitlistPerIp: { limit: 30, windowSeconds: 60 * 60 },

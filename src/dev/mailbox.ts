@@ -7,19 +7,19 @@ import type { CapturedMail } from '../integrations/mail/index.js';
 import { STAGING_BANNER, escapeHtml } from './html.js';
 
 /**
- * The password link inside a captured body: a whole line that starts with our own SITE_URL.
+ * The password link inside a captured body: a whole line that starts with our own password page.
  * Anchoring matters: the body also holds the first name a tester typed, which could be a URL.
  */
-export function passwordLinkIn(body: string, siteUrl: string): string | null {
-  const prefix = `${siteUrl}/reset-password#token=`;
+export function passwordLinkIn(body: string, pageUrl: string): string | null {
+  const prefix = `${pageUrl}#token=`;
   return body.split('\n').find((line) => line.startsWith(prefix) && !/\s/.test(line)) ?? null;
 }
 
-export function mailboxHtml(mails: readonly CapturedMail[], siteUrl: string): string {
+export function mailboxHtml(mails: readonly CapturedMail[], pageUrl: string): string {
   const items = mails.length
     ? mails
         .map((mail) => {
-          const link = passwordLinkIn(mail.body, siteUrl);
+          const link = passwordLinkIn(mail.body, pageUrl);
           return `<article>
   <p><b>${escapeHtml(mail.subject)}</b><br>
   To ${escapeHtml(mail.toEmail)} · ${escapeHtml(mail.createdAt.toISOString())} (UTC)</p>

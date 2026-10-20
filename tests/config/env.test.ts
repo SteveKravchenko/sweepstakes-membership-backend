@@ -2,7 +2,13 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { ANET_WEBHOOK_PATH, ConfigError, databaseCa, loadConfig } from '../../src/config/env';
+import {
+  ANET_WEBHOOK_PATH,
+  ConfigError,
+  databaseCa,
+  loadConfig,
+  sitePage,
+} from '../../src/config/env';
 
 // A throwaway self-signed certificate (tests/fixtures), standing in for Supabase's root CA.
 const CA_FILE = fileURLToPath(new URL('../fixtures/test-ca.pem', import.meta.url));
@@ -245,5 +251,31 @@ describe('email tool (M2.6, E1)', () => {
     expect(() => loadConfig({ ...valid(), EMAILTOOL_PROVIDER: 'mailchimp' })).toThrow(
       /EMAILTOOL_PROVIDER/,
     );
+  });
+});
+
+describe('website pages in emails (M3.3)', () => {
+  it('default to /reset-password, /account, /dashboard on SITE_URL', () => {
+    const config = loadConfig({ ...valid(), SITE_URL: 'https://voyageforgood.org' });
+    expect(sitePage(config, 'resetPassword')).toBe('https://voyageforgood.org/reset-password');
+    expect(sitePage(config, 'account')).toBe('https://voyageforgood.org/account');
+    expect(sitePage(config, 'dashboard')).toBe('https://voyageforgood.org/dashboard');
+  });
+
+  it("staging can point them at Kirill's test copies; only page paths of this site", () => {
+    const config = loadConfig({
+      ...valid(),
+      SITE_URL: 'https://voyageforgood.org',
+      RESET_PASSWORD_PATH: '/reset-password-test',
+      ACCOUNT_PATH: '/account-test',
+      DASHBOARD_PATH: '/dashboard-test',
+    });
+    expect(sitePage(config, 'resetPassword')).toBe('https://voyageforgood.org/reset-password-test');
+    expect(sitePage(config, 'account')).toBe('https://voyageforgood.org/account-test');
+    for (const bad of ['//evil.example', 'https://evil.example/x', 'reset', '/a b', '/x?y=1']) {
+      expect(() => loadConfig({ ...valid(), RESET_PASSWORD_PATH: bad }), bad).toThrow(
+        /RESET_PASSWORD_PATH must be a page path/,
+      );
+    }
   });
 });

@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LEASE_MS, LOOKUP_DELAY_MS } from '../../src/domain/checkout/service';
 import { GatewayUnknownOutcomeError } from '../../src/integrations/authorizenet/client';
+import { hit, RATE_LIMITS, rateLimitKey } from '../../src/domain/security/rate-limit';
 import { ctToInstant } from '../../src/lib/time';
 import { createTestApp, postJson, type TestApp } from '../helpers/app';
 
@@ -1040,5 +1041,35 @@ describe('entry ledger after checkout (M2.2)', () => {
     } finally {
       await own.pg.close();
     }
+  });
+});
+
+describe('"press again to check" is never blocked by the per-IP limit (M3.3 review, T26)', () => {
+  it('a repeat of a known key passes the IP limit; a new purchase from that IP does not', async () => {
+    const ip = '203.0.113.77';
+    const body = checkoutBody();
+    const key = newKey();
+    expect((await checkout(body, key, ip)).status).toBe(201);
+    // The IP has used up its hourly checkouts (an office network, or many presses).
+    const ipKey = rateLimitKey(t.config.LOOKUP_HMAC_KEY, 'checkout-ip', ip);
+    for (let i = 0; i < RATE_LIMITS.checkoutPerIp.limit; i += 1) {
+      await hit(t.db, ipKey, RATE_LIMITS.checkoutPerIp, t.clock.now());
+    }
+    expect((await checkout(checkoutBody(), newKey(), ip)).status).toBe(429);
+    // The same purchase again: the stored answer, no second charge.
+    const again = await checkout(body, key, ip);
+    expect(again.status).toBe(201);
+    expect(t.gateway.charges).toHaveLength(1);
+  });
+
+  it('repeats of one key have their own limit (30 an hour)', async () => {
+    const body = checkoutBody();
+    const key = newKey();
+    expect((await checkout(body, key)).status).toBe(201);
+    for (let i = 0; i < RATE_LIMITS.checkoutReplayPerKey.limit; i += 1) {
+      expect((await checkout(body, key)).status).toBe(201);
+    }
+    expect((await checkout(body, key)).status).toBe(429);
+    expect(t.gateway.charges).toHaveLength(1);
   });
 });

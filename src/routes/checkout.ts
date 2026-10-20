@@ -7,7 +7,7 @@ import {
   sendWelcomePasswordLink,
 } from '../domain/auth/index.js';
 import { checkoutBody, IDEMPOTENCY_KEY } from '../domain/checkout/input.js';
-import { runCheckout } from '../domain/checkout/service.js';
+import { attemptExists, runCheckout } from '../domain/checkout/service.js';
 import { processEntryJobs } from '../domain/entries/ledger.js';
 import { enforce, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit.js';
 import {
@@ -45,10 +45,15 @@ export function checkoutRoutes(deps: AppDeps): Hono<AppEnv> {
     }
     const input = await readJson(c, checkoutBody);
     const ip = clientIp(c);
+    // A repeat of a purchase already under way ("press again to check") is never blocked by the
+    // per-IP limit: it can't start a new purchase. Its own limit per key bounds the lookups.
+    const repeat = await attemptExists(db, idempotencyKey);
     await enforce(
       db,
-      rateLimitKey(config.LOOKUP_HMAC_KEY, 'checkout-ip', ip),
-      RATE_LIMITS.checkoutPerIp,
+      repeat
+        ? rateLimitKey(config.LOOKUP_HMAC_KEY, 'checkout-key', idempotencyKey)
+        : rateLimitKey(config.LOOKUP_HMAC_KEY, 'checkout-ip', ip),
+      repeat ? RATE_LIMITS.checkoutReplayPerKey : RATE_LIMITS.checkoutPerIp,
       clock.now(),
     );
 

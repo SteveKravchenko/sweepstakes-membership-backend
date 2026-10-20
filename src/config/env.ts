@@ -24,6 +24,12 @@ const base64Key = (name: string) =>
     return key;
   });
 
+/** A page of the website, e.g. /reset-password (letters, digits, - _ /; never //host). */
+const sitePath = z
+  .string()
+  .trim()
+  .regex(/^\/(?!\/)[\w\-/]{0,99}$/, 'must be a page path like /reset-password');
+
 const origin = z.string().refine((value) => {
   try {
     const url = new URL(value);
@@ -159,6 +165,13 @@ const envSchema = z
       .pipe(z.array(origin).min(1)),
     /** Website origin for links in emails (the /reset-password page). Default: first ALLOWED_ORIGINS. */
     SITE_URL: origin.optional(),
+    /**
+     * The website pages the emails link to (M3.3). Staging points them at Kirill's hidden test
+     * copies (the live pages talk to the live API); production keeps the defaults.
+     */
+    RESET_PASSWORD_PATH: sitePath.default('/reset-password'),
+    ACCOUNT_PATH: sitePath.default('/account'),
+    DASHBOARD_PATH: sitePath.default('/dashboard'),
     ENROLLMENT_FORCE_OPEN: z.stringbool().default(false),
     CRON_SECRET: z.string().min(32).optional(),
     /**
@@ -325,6 +338,19 @@ const envSchema = z
   });
 
 export type AppConfig = z.output<typeof envSchema>;
+
+/** The absolute address of a website page the emails link to (SITE_URL + its path setting). */
+export function sitePage(
+  config: AppConfig,
+  page: 'resetPassword' | 'account' | 'dashboard',
+): string {
+  const path = {
+    resetPassword: config.RESET_PASSWORD_PATH,
+    account: config.ACCOUNT_PATH,
+    dashboard: config.DASHBOARD_PATH,
+  }[page];
+  return new URL(path, config.SITE_URL ?? config.ALLOWED_ORIGINS[0]!).toString();
+}
 
 /** The CA certificate the database connection must verify against, if any. */
 export function databaseCa(config: AppConfig): string | undefined {

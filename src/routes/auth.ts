@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { sitePage } from '../config/env.js';
 import type { AppDeps } from '../create-app.js';
 import {
   createSession,
@@ -30,7 +31,7 @@ export function authDepsFrom({ db, mailer, config }: AppDeps): AuthDeps {
     db,
     mailer,
     sessionSecret: config.SESSION_SECRET,
-    siteUrl: config.SITE_URL ?? config.ALLOWED_ORIGINS[0]!,
+    resetPageUrl: sitePage(config, 'resetPassword'),
     passwordCost: config.APP_ENV === 'test' ? TEST_PASSWORD_COST : DEFAULT_PASSWORD_COST,
   };
 }

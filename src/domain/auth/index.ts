@@ -62,8 +62,8 @@ export interface AuthDeps {
   db: Db;
   mailer: Mailer;
   sessionSecret: Buffer;
-  /** Origin of the website that has the /reset-password page. */
-  siteUrl: string;
+  /** The website's password page that the emailed links open (sitePage, D40). */
+  resetPageUrl: string;
   passwordCost: PasswordCost;
 }
 
@@ -135,7 +135,7 @@ async function issuePasswordLink(
 
   // The token goes in the fragment (#), which browsers never send to servers, analytics or
   // other sites (D40 review). The page reads it and clears it from the address bar.
-  const url = new URL('/reset-password', deps.siteUrl);
+  const url = new URL(deps.resetPageUrl);
   url.hash = `token=${id}.${verifier}`;
   try {
     await deps.mailer.sendPasswordLink({
