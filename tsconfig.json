@@ -5,6 +5,8 @@
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "types": ["node"],
+    // Tests import the Framer components' shared logic (framer/components/VfgCore.tsx).
+    "jsx": "react-jsx",
 
     "strict": true,
     "noUncheckedIndexedAccess": true,
