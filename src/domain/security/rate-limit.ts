@@ -35,6 +35,8 @@ export const RATE_LIMITS = {
   cardUpdatePerIp: { limit: 20, windowSeconds: 60 * 60 },
   /** Declined cards (counted only on a decline): after 3 in a day, no more tries that day. */
   cardDeclinesPerMember: { limit: 3, windowSeconds: 24 * 60 * 60 },
+  /** Profile changes (phone, address; M3.1). */
+  profileChangePerMember: { limit: 10, windowSeconds: 60 * 60 },
   /** Renewal off/on and plan changes (each cancel sends an email). */
   accountActionsPerMember: { limit: 20, windowSeconds: 60 * 60 },
   /** Wrong passwords for the staging test pages (counted only on failure). */

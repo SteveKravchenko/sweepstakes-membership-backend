@@ -9,7 +9,10 @@ import { enforce, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limi
 import { readJson, readSessionCookie, type AppEnv } from '../http/index.js';
 import { ApiError } from '../lib/errors.js';
 import { PASSWORD_MAX_LENGTH } from '../lib/password.js';
+import { memberDashboard, memberEntries, memberPayments } from '../domain/members/dashboard.js';
+import { profileUpdateBody, readProfile, updateProfile } from '../domain/members/profile.js';
 import { authDepsFrom } from './auth.js';
+import { perMemberLimit, requireVerifiedEmail } from './guards.js';
 import { subscriptionRoutes } from './subscription.js';
 
 const passwordChangeBody = z.object({
@@ -110,6 +113,33 @@ export function meRoutes(deps: AppDeps): Hono<AppEnv> {
     );
     return c.body(null, 204);
   });
+
+  // The member pages (M3.1, REQ-DASH-1…4): only the member's own records.
+  routes.get('/me/dashboard', async (c) =>
+    c.json(await memberDashboard(db, c.get('memberId'), deps.clock.now())),
+  );
+  routes.get('/me/entries', async (c) =>
+    c.json({ entries: await memberEntries(db, c.get('memberId'), deps.clock.now()) }),
+  );
+  routes.get('/me/payments', async (c) =>
+    c.json({ payments: await memberPayments(db, c.get('memberId')) }),
+  );
+
+  // Profile tab (K13): phone and address; the state is checked again (C7). Needs a confirmed
+  // email like every other account change (D42).
+  const profileDeps = { db, fieldKeys: deps.config.FIELD_ENCRYPTION_KEYS };
+  routes.get('/me/profile', async (c) =>
+    c.json({ profile: await readProfile(profileDeps, c.get('memberId')) }),
+  );
+  routes.patch(
+    '/me/profile',
+    requireVerifiedEmail(deps),
+    perMemberLimit(deps, 'profile-change', RATE_LIMITS.profileChangePerMember),
+    async (c) => {
+      const input = await readJson(c, profileUpdateBody);
+      return c.json({ profile: await updateProfile(profileDeps, c.get('memberId'), input) });
+    },
+  );
 
   // Subscription and card actions (M2.4), behind the same session check.
   routes.route('/', subscriptionRoutes(deps));

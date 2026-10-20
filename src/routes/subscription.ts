@@ -1,8 +1,7 @@
-import { eq } from 'drizzle-orm';
-import { Hono, type MiddlewareHandler } from 'hono';
+import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppDeps } from '../create-app.js';
-import { BILLING_PERIODS, members } from '../db/schema.js';
+import { BILLING_PERIODS } from '../db/schema.js';
 import {
   payMissedPayment,
   requireLiveMembership,
@@ -32,6 +31,7 @@ import {
 import { clientIp, readJson, type AppEnv } from '../http/index.js';
 import { ApiError } from '../lib/errors.js';
 import { log } from '../lib/log.js';
+import { perMemberLimit, requireVerifiedEmail } from './guards.js';
 
 const planBody = z.object({
   tier: z.string().min(1).max(40),
@@ -57,31 +57,8 @@ export function subscriptionRoutes(deps: AppDeps): Hono<AppEnv> {
   const { db, clock, config } = deps;
   const routes = new Hono<AppEnv>();
 
-  const verifiedEmail: MiddlewareHandler<AppEnv> = async (c, next) => {
-    const [member] = await db
-      .select({ verifiedAt: members.emailVerifiedAt })
-      .from(members)
-      .where(eq(members.id, c.get('memberId')));
-    if (!member?.verifiedAt) {
-      throw new ApiError(
-        403,
-        'EMAIL_NOT_VERIFIED',
-        'Please confirm your email first: use the link we sent you.',
-      );
-    }
-    await next();
-  };
-  const limited =
-    (scope: string, rule: RateLimitRule): MiddlewareHandler<AppEnv> =>
-    async (c, next) => {
-      await enforce(
-        db,
-        rateLimitKey(config.LOOKUP_HMAC_KEY, scope, c.get('memberId')),
-        rule,
-        clock.now(),
-      );
-      await next();
-    };
+  const verifiedEmail = requireVerifiedEmail(deps);
+  const limited = (scope: string, rule: RateLimitRule) => perMemberLimit(deps, scope, rule);
   const action = limited('account-action', RATE_LIMITS.accountActionsPerMember);
 
   const view = async (memberId: string): Promise<SubscriptionView | null> =>
