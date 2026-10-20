@@ -12,12 +12,14 @@ import {
   members,
   memberships,
   payments,
+  sweepstakes,
   waitlistEvents,
   waitlistSubscribers,
 } from '../../src/db/schema';
-import { recordChargeback, recordRefund } from '../../src/domain/billing/lifecycle';
+import { recordChargeback, recordRefund, turnRenewalOff } from '../../src/domain/billing/lifecycle';
 import { firstPeriod } from '../../src/domain/billing/periods';
 import {
+  addEntryCorrection,
   emailLookupHmac,
   markEntriesDirty,
   processEntryJobs,
@@ -167,7 +169,12 @@ interface Dashboard {
     totalContributedCents: number;
     totalContributed: string;
   };
-  cause: { partnerName: string | null; impactUnit: string | null; impactAmount: number | null };
+  cause: {
+    partnerName: string | null;
+    impactReportUrl: string | null;
+    impactUnit: string | null;
+    impactAmount: number | null;
+  };
   drawing: {
     name: string;
     prize: string | null;
@@ -562,5 +569,287 @@ describe('GET/PATCH /v1/me/profile (K13, C7)', () => {
     // the 403 did not (the confirmed-email check runs first).
     expect(statuses.filter((s) => s === 200)).toHaveLength(7);
     expect(statuses.slice(7)).toEqual([429, 429, 429, 429]);
+  });
+
+  it('a change without the client header or from another site is refused (CSRF, REQ-AUTH-3)', async () => {
+    await app();
+    const p = await patron();
+    const cookie = await login(p.email);
+    const send = (headers: Record<string, string>) =>
+      t.app.request('/v1/me/profile', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `__Host-vfg_session=${cookie}`,
+          ...fresh(),
+          ...headers,
+        },
+        body: JSON.stringify({ phone: '5125550199' }),
+      });
+    expect((await send({ Origin: BROWSER_HEADERS.Origin })).status).toBe(403); // no client header
+    const evil = { ...BROWSER_HEADERS, Origin: 'https://evil.example' };
+    expect((await send(evil)).status).toBe(403);
+    expect((await getProfile(cookie)).phone).toBe('(512) 555-0100');
+  });
+});
+
+/** Review of 09cc9d1 (M3.1): the cases it asked to cover. */
+describe('member pages: edge cases from the review', () => {
+  /** An Explorer annual member who joined on Apr 10, 2027. */
+  async function annualExplorer() {
+    const m = await insertMember(t.db, t.config, { firstName: 'Casey' });
+    const joinedAt = t.clock.now();
+    const first = firstPeriod(joinedAt, 'annual');
+    const [ms] = await t.db
+      .insert(memberships)
+      .values({
+        memberId: m.id,
+        tierCode: 'explorer',
+        billingPeriod: 'annual',
+        status: 'active',
+        priceCents: 10000,
+        currentPeriodStartAt: joinedAt,
+        currentPeriodEndAt: first.end,
+        startedAt: joinedAt,
+        billingOwner: 'backend',
+        billingAnchorDate: ctDate(joinedAt),
+        billingCyclesPaid: 1,
+        nextBillingDate: first.nextBillingDate,
+      })
+      .returning({ id: memberships.id });
+    const trans = `A${m.id.slice(0, 12)}`;
+    await t.db.insert(payments).values({
+      membershipId: ms!.id,
+      anetTransactionId: trans,
+      kind: 'initial',
+      status: 'captured',
+      amountCents: 10000,
+      periodStartAt: joinedAt,
+      periodEndAt: first.end,
+      tierCode: 'explorer',
+      billingPeriod: 'annual',
+      approvedAt: joinedAt,
+      submittedAt: joinedAt,
+    });
+    return { ...m, membershipId: ms!.id, trans };
+  }
+
+  async function vipSignup(email: string, unsubscribeAt?: Date) {
+    const [sub] = await t.db
+      .insert(waitlistSubscribers)
+      .values({
+        emailHmac: emailLookupHmac(t.config.LOOKUP_HMAC_KEY, email),
+        emailEnc: 'enc',
+        firstSubscribedAt: ct('2027-02-15', '12:00:00'),
+        status: 'subscribed',
+      })
+      .returning({ id: waitlistSubscribers.id });
+    await t.db.insert(waitlistEvents).values({
+      subscriberId: sub!.id,
+      type: 'subscribe',
+      source: 'website',
+      occurredAt: ct('2027-02-15', '12:00:00'),
+    });
+    if (unsubscribeAt) {
+      await t.db.insert(waitlistEvents).values({
+        subscriberId: sub!.id,
+        type: 'unsubscribe',
+        source: 'emailtool_webhook',
+        occurredAt: unsubscribeAt,
+      });
+    }
+  }
+
+  const entriesOf = async (cookie: string) =>
+    (
+      await body<{ entries: Entries & Record<string, unknown> }>(
+        await call('GET', '/v1/me/entries', cookie),
+      )
+    ).entries;
+  const dashboardOf = async (cookie: string) => {
+    const res = await call('GET', '/v1/me/dashboard', cookie);
+    if (res.status !== 200) throw new Error(`dashboard ${res.status}: ${await res.text()}`);
+    return body<Dashboard>(res);
+  };
+
+  it('T45: an annual member’s bonus shows; a chargeback ends the membership, months stop, money nets to 0', async () => {
+    await app();
+    const a = await annualExplorer();
+    t.clock.set(ct('2027-05-15', '12:00:00'));
+    await ledger();
+    const cookie = await login(a.email);
+    let e = await entriesOf(cookie);
+    expect(e.bonus).toEqual({ tierCode: 'explorer', tierName: 'Explorer', entries: 10 });
+    expect(e.total).toBe(30); // April, May and the bonus
+
+    await recordChargeback(
+      { db: t.db, clock: t.clock },
+      { chargeTransId: a.trans, at: ct('2027-05-20', '12:00:00'), actor: 'admin:test' },
+    );
+    t.clock.set(ct('2027-06-15', '12:00:00'));
+    await ledger();
+    const later = await login(a.email); // sessions last 30 days
+    const d = await dashboardOf(later);
+    expect(d.thisMonth).toMatchObject({ monthsAsMember: 2, totalContributed: '$0.00' });
+    e = await entriesOf(later);
+    expect(e.total).toBe(0);
+    expect(e.upcoming).toEqual([]);
+  });
+
+  it('a voided charge is not money paid; a refund and a chargeback of one charge count once', async () => {
+    await app();
+    const p = await patron();
+    await mayRenewal(p);
+    t.clock.set(ct('2027-05-15', '12:00:00'));
+    const cookie = await login(p.email);
+    await t.db
+      .update(payments)
+      .set({ voidedAt: t.clock.now() })
+      .where(eq(payments.anetTransactionId, `R${p.id.slice(0, 12)}`));
+    expect((await dashboardOf(cookie)).thisMonth.totalContributed).toBe('$25.00');
+
+    await t.db.update(payments).set({ voidedAt: null }).where(eq(payments.kind, 'recurring'));
+    await recordRefund(
+      { db: t.db, clock: t.clock },
+      {
+        chargeTransId: p.initialTrans,
+        refundTransId: `F${p.id.slice(0, 12)}`,
+        amountCents: p.price,
+        at: t.clock.now(),
+      },
+    );
+    await recordChargeback(
+      { db: t.db, clock: t.clock },
+      { chargeTransId: p.initialTrans, at: t.clock.now(), actor: 'admin:test' },
+    );
+    // $50 paid, the April $25 returned once (not twice): $25.
+    expect((await dashboardOf(cookie)).thisMonth.totalContributed).toBe('$25.00');
+  });
+
+  it('VIP messages: lost before any month (nothing "stays"), renewal off (at risk), email not confirmed', async () => {
+    await app();
+    const early = await patron({ firstName: 'Dana' });
+    await vipSignup(early.email, ct('2027-03-10', '12:00:00')); // unsubscribed before joining
+    const atRisk = await patron({ firstName: 'Ellis' });
+    await vipSignup(atRisk.email);
+    const unconfirmed = await patron({ firstName: 'Frankie' });
+    await vipSignup(unconfirmed.email);
+    t.clock.set(ct('2027-04-20', '12:00:00'));
+    const c1 = await login(early.email);
+    const c2 = await login(atRisk.email);
+    const c3 = await login(unconfirmed.email);
+    await turnRenewalOff({ db: t.db, clock: t.clock }, atRisk.membershipId, 'member');
+    await t.db.update(members).set({ emailVerifiedAt: null }).where(eq(members.id, unconfirmed.id));
+    for (const id of [early.id, atRisk.id, unconfirmed.id]) await markEntriesDirty(t.db, id);
+    await ledger();
+
+    expect((await entriesOf(c1)).vip).toMatchObject({
+      state: 'lost',
+      message: 'VIP doubling stopped when you unsubscribed from our emails.',
+    });
+    expect((await entriesOf(c2)).vip.message).toMatch(/^Your renewal is off/);
+    expect((await entriesOf(c3)).vip.message).toMatch(/^Confirm your email/);
+  });
+
+  it('a correction shows its amount, never its reason; at the plan maximum nothing is "still to come"', async () => {
+    await app();
+    const p = await patron();
+    await mayRenewal(p);
+    await vipSignup(p.email);
+    t.clock.set(ct('2027-05-15', '12:00:00'));
+    const cookie = await login(p.email);
+    const [q2] = await t.db.select().from(sweepstakes).where(eq(sweepstakes.code, 'q2-2027'));
+    await addEntryCorrection(ledgerDepsFrom(t), {
+      memberId: p.id,
+      sweepstakesId: q2!.id,
+      amount: 100,
+      reason: 'internal ticket 7: outage',
+      actor: 'dev:test',
+    });
+    await ledger();
+    const e = await entriesOf(cookie);
+    expect(e).toMatchObject({
+      total: 175, // Patron maximum
+      adjustments: [100],
+      capAdjustment: { amount: -25, limit: 'plan_maximum' },
+      stillToCome: 0,
+    });
+    expect(JSON.stringify(e)).not.toContain('ticket');
+  });
+
+  it('the pages read the stored run: a new fact shows only after the ledger ran', async () => {
+    await app();
+    const p = await patron();
+    t.clock.set(ct('2027-05-15', '12:00:00'));
+    await ledger();
+    const cookie = await login(p.email);
+    expect((await entriesOf(cookie)).total).toBe(25);
+    await mayRenewal(p);
+    expect((await entriesOf(cookie)).total).toBe(25); // not recomputed by the page
+    await ledger();
+    expect((await entriesOf(cookie)).total).toBe(50);
+  });
+
+  it('CT month and day edges: May 31 at 23:30 CT is still May; still-to-come drops months behind us', async () => {
+    await app();
+    const p = await patron();
+    await mayRenewal(p);
+    t.clock.set(ct('2027-05-15', '12:00:00'));
+    await ledger();
+    t.clock.set(ct('2027-05-31', '23:30:00')); // already June 1 in UTC
+    const cookie = await login(p.email);
+    let d = await dashboardOf(cookie);
+    expect(d.thisMonth).toMatchObject({ month: '2027-05', entries: 25 });
+    expect(d.drawing.daysUntilDraw).toBe(44);
+
+    // The stored run still lists June; on Jul 2 it is behind us and is not shown.
+    t.clock.set(ct('2027-07-02', '12:00:00'));
+    d = await dashboardOf(await login(p.email)); // sessions last 30 days
+    expect(d.thisMonth.stillToCome).toBe(0);
+  });
+
+  it('payments carry no transaction id; content links must be https or a site path', async () => {
+    await app();
+    const p = await patron();
+    await t.db
+      .update(contentConfig)
+      .set({ value: { headline: 'Prize (test)', trip_url: 'javascript:alert(1)' } })
+      .where(eq(contentConfig.key, 'prize'));
+    await t.db
+      .update(contentConfig)
+      .set({ value: { name: 'Partner (test)', impact_report_url: 'http://example.org/report' } })
+      .where(eq(contentConfig.key, 'partner'));
+    const cookie = await login(p.email);
+    const raw = await (await call('GET', '/v1/me/payments', cookie)).text();
+    expect(raw).not.toContain(p.initialTrans);
+    expect(raw).not.toMatch(/transaction/i);
+    const d = await dashboardOf(cookie);
+    expect(d.drawing.tripUrl).toBeNull();
+    expect(d.cause.impactReportUrl).toBeNull();
+    await t.db
+      .update(contentConfig)
+      .set({ value: { headline: 'Prize (test)', trip_url: '//evil.example/x' } })
+      .where(eq(contentConfig.key, 'prize'));
+    expect((await dashboardOf(cookie)).drawing.tripUrl).toBeNull();
+  });
+
+  it('Jul 1–14 the page keeps Q2 (its draw is ahead) even if the next sweepstakes exists', async () => {
+    await app();
+    const p = await patron();
+    await t.pg.exec(`
+      insert into app.sweepstakes
+        (code, name, timezone, period_start_at, period_end_at, email_period_start_at,
+         email_period_end_at, enrollment_start_at, enrollment_end_at, per_person_cap, draw_date,
+         rules_version)
+      select 'q3-test', 'Next drawing (test)', timezone, period_end_at, period_end_at + interval '3 months',
+        email_period_start_at + interval '3 months', email_period_end_at + interval '3 months',
+        enrollment_end_at, enrollment_end_at + interval '3 months', per_person_cap,
+        draw_date + 92, rules_version
+      from app.sweepstakes where code = 'q2-2027'`);
+    t.clock.set(ct('2027-07-10', '12:00:00'));
+    const cookie = await login(p.email);
+    expect((await entriesOf(cookie)).sweepstakes.code).toBe('q2-2027');
+    t.clock.set(ct('2027-07-20', '12:00:00'));
+    expect((await entriesOf(cookie)).sweepstakes.code).toBe('q3-test');
   });
 });

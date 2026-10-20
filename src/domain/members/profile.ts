@@ -39,8 +39,8 @@ export interface ProfileView {
   lastName: string;
   email: string;
   emailVerified: boolean;
-  /** (XXX) XXX-XXXX */
-  phone: string;
+  /** (XXX) XXX-XXXX; null if the stored value can't be read (logged, never shown). */
+  phone: string | null;
   address: { addressLine1: string; city: string; state: string; zip: string };
 }
 
@@ -53,13 +53,19 @@ export interface ProfileDeps {
 export async function readProfile(deps: ProfileDeps, memberId: string): Promise<ProfileView> {
   const [m] = await deps.db.select().from(members).where(eq(members.id, memberId));
   if (!m) throw new ApiError(401, 'UNAUTHORIZED', 'Please log in.');
-  const phone = new FieldCipher(deps.fieldKeys).decrypt(m.phoneEnc, 'members.phone');
+  let phone: string | null = null;
+  try {
+    phone = formatUsPhone(new FieldCipher(deps.fieldKeys).decrypt(m.phoneEnc, 'members.phone'));
+  } catch (error) {
+    // A missing key version or a bad stored value: the page still works, support is told.
+    log.error('ALERT: stored phone could not be read', { memberId, error });
+  }
   return {
     firstName: m.firstName,
     lastName: m.lastName,
     email: m.email,
     emailVerified: m.emailVerifiedAt !== null,
-    phone: formatUsPhone(phone),
+    phone,
     address: { addressLine1: m.addressLine1, city: m.city, state: m.state, zip: m.zip },
   };
 }

@@ -122,7 +122,7 @@ export function meRoutes(deps: AppDeps): Hono<AppEnv> {
     c.json({ entries: await memberEntries(db, c.get('memberId'), deps.clock.now()) }),
   );
   routes.get('/me/payments', async (c) =>
-    c.json({ payments: await memberPayments(db, c.get('memberId')) }),
+    c.json({ payments: await memberPayments(db, c.get('memberId'), deps.clock.now()) }),
   );
 
   // Profile tab (K13): phone and address; the state is checked again (C7). Needs a confirmed
