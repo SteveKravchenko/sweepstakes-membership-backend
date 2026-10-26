@@ -177,12 +177,13 @@ export interface PlansResponse {
 export interface PublicConfig {
   sweepstakes: { code: string; name: string; drawDate: string; perPersonCap: number };
   enrollmentOpen: boolean;
+  /** null while payments are off (the live server before the merchant account): no card form. */
   authorizeNet: {
     environment: 'sandbox' | 'production';
     apiLoginId: string;
     clientKey: string;
     acceptJsUrl: string;
-  };
+  } | null;
   supportEmail: string;
 }
 

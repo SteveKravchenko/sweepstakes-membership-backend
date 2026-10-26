@@ -122,9 +122,10 @@ const envSchema = z
     LOOKUP_HMAC_KEY: base64Key('LOOKUP_HMAC_KEY'),
     SESSION_SECRET: base64Key('SESSION_SECRET'),
     ANET_ENV: z.enum(['sandbox', 'production']),
-    ANET_API_LOGIN_ID: z.string().min(1),
-    ANET_TRANSACTION_KEY: z.string().min(1),
-    ANET_PUBLIC_CLIENT_KEY: z.string().min(1),
+    /** Required while PAYMENTS_ENABLED is on (checked below). */
+    ANET_API_LOGIN_ID: z.string().min(1).optional(),
+    ANET_TRANSACTION_KEY: z.string().min(1).optional(),
+    ANET_PUBLIC_CLIENT_KEY: z.string().min(1).optional(),
     /** Webhook Signature Key (M2.3): 128 hex characters, as the Merchant Interface shows it. */
     ANET_SIGNATURE_KEY: z
       .string()
@@ -180,6 +181,12 @@ const envSchema = z
      */
     BILLING_RUN_ENABLED: z.stringbool().default(false),
     /**
+     * Payments (D68). On by default. Off = the live server before the merchant account exists:
+     * it starts without Authorize.Net keys, runs the waitlist, emails and pages, and refuses
+     * checkout and card changes; the Authorize.Net jobs skip. Renewal charges can't be on.
+     */
+    PAYMENTS_ENABLED: z.stringbool().default(true),
+    /**
      * Staging only: password for the protected test pages (/dev/checkout-kit, /dev/mailbox),
      * user name "staging". Without it staging has no test pages. Refused in production.
      */
@@ -220,6 +227,28 @@ const envSchema = z
         code: 'custom',
         path: ['POSTMARK_FROM'],
         message: 'is required with POSTMARK_SERVER_TOKEN (the sender address)',
+      });
+    }
+    if (env.PAYMENTS_ENABLED) {
+      for (const key of [
+        'ANET_API_LOGIN_ID',
+        'ANET_TRANSACTION_KEY',
+        'ANET_PUBLIC_CLIENT_KEY',
+      ] as const) {
+        if (!env[key]) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [key],
+            message:
+              'is required while PAYMENTS_ENABLED is on (PAYMENTS_ENABLED=false runs without payments)',
+          });
+        }
+      }
+    } else if (env.BILLING_RUN_ENABLED) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['BILLING_RUN_ENABLED'],
+        message: 'must be off while PAYMENTS_ENABLED is false (there is nothing to charge with)',
       });
     }
     if (
@@ -350,6 +379,24 @@ export function sitePage(
     dashboard: config.DASHBOARD_PATH,
   }[page];
   return new URL(path, config.SITE_URL ?? config.ALLOWED_ORIGINS[0]!).toString();
+}
+
+/**
+ * The Authorize.Net keys. Only for code that runs while payments are on (the config then requires
+ * them); with payments off it throws, so a missed check fails loudly instead of calling out.
+ */
+export function anetKeys(config: AppConfig): {
+  apiLoginId: string;
+  transactionKey: string;
+  publicClientKey: string;
+} {
+  const apiLoginId = config.ANET_API_LOGIN_ID;
+  const transactionKey = config.ANET_TRANSACTION_KEY;
+  const publicClientKey = config.ANET_PUBLIC_CLIENT_KEY;
+  if (!config.PAYMENTS_ENABLED || !apiLoginId || !transactionKey || !publicClientKey) {
+    throw new Error('Payments are off (PAYMENTS_ENABLED=false): no Authorize.Net keys');
+  }
+  return { apiLoginId, transactionKey, publicClientKey };
 }
 
 /** The CA certificate the database connection must verify against, if any. */

@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
 import type { AppDeps } from '../create-app.js';
 import { BILLING_PERIODS } from '../db/schema.js';
@@ -60,6 +60,17 @@ export function subscriptionRoutes(deps: AppDeps): Hono<AppEnv> {
   const verifiedEmail = requireVerifiedEmail(deps);
   const limited = (scope: string, rule: RateLimitRule) => perMemberLimit(deps, scope, rule);
   const action = limited('account-action', RATE_LIMITS.accountActionsPerMember);
+  // Payments off (D68): no card changes and no charges (renewal on/off and plan changes still work).
+  const paymentsOn: MiddlewareHandler = async (_c, next) => {
+    if (!config.PAYMENTS_ENABLED) {
+      throw new ApiError(
+        409,
+        'MEMBERSHIP_STATE',
+        'Card changes are not available right now. Please contact support.',
+      );
+    }
+    await next();
+  };
 
   const view = async (memberId: string): Promise<SubscriptionView | null> =>
     subscriptionView({ db, policy: await loadBillingPolicy(db, clock.now()) }, memberId);
@@ -125,6 +136,7 @@ export function subscriptionRoutes(deps: AppDeps): Hono<AppEnv> {
   // more tries that day (ALERT, so support can look at the account).
   routes.put(
     '/me/payment-method',
+    paymentsOn,
     verifiedEmail,
     limited('card-update', RATE_LIMITS.cardUpdatePerMember),
     limited('card-update-day', RATE_LIMITS.cardUpdatePerMemberDay),
@@ -159,7 +171,7 @@ export function subscriptionRoutes(deps: AppDeps): Hono<AppEnv> {
 
   // Pay the missed charge with the card on file (after `retry_later`, or once the bank's reason
   // for refusing is gone). Same one-try-per-billing-date rule as every other charge.
-  routes.post('/me/subscription/fix', verifiedEmail, action, async (c) => {
+  routes.post('/me/subscription/fix', paymentsOn, verifiedEmail, action, async (c) => {
     const memberId = c.get('memberId');
     const fix = await payMissedPayment(await cardDeps(), memberId);
     return c.json({ fix, subscription: await view(memberId) });

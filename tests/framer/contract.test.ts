@@ -157,7 +157,7 @@ describe('Framer components ↔ API', () => {
     expect(config.ok).toBe(true);
     if (!config.ok) return;
     expect(config.data.enrollmentOpen).toBe(true);
-    expect(config.data.authorizeNet.acceptJsUrl).toBe('https://jstest.authorize.net/v1/Accept.js');
+    expect(config.data.authorizeNet?.acceptJsUrl).toBe('https://jstest.authorize.net/v1/Accept.js');
     expect(JSON.stringify(config.data)).not.toContain(t.config.ANET_TRANSACTION_KEY);
   });
 

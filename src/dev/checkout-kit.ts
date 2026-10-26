@@ -135,7 +135,8 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
 
 <h2>Test tools (sandbox only, M2.7)</h2>
 <p class="warn"><b>Run billing now</b> charges the sandbox renewals that are due, and only exists when
-<code>BILLING_RUN_ENABLED=true</code>. <b>Make renewal due today</b> moves that member's billing date to today.</p>
+<code>BILLING_RUN_ENABLED=true</code>. <b>Make renewal due today</b> moves that member's billing date to today.
+<b>Due in 5 days</b> moves it 5 days ahead, so the renewal reminder email is due now (sent by the email job within 5 minutes; only while renewal charges are on).</p>
 <fieldset><legend>One member</legend>
   <label>Member email <input id="toolEmail" type="email"></label>
   <label>Entries as of <input id="asOf" type="date" value="2027-07-08"></label>
@@ -143,6 +144,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
     <button type="button" id="inspect">Inspect</button>
     <button type="button" id="preview">Entries preview</button>
     <button type="button" id="makeDue">Make renewal due today</button>
+    <button type="button" id="makeDue5">Due in 5 days (reminder)</button>
   </p>
 </fieldset>
 <fieldset><legend>Demo member for the member pages (M3)</legend>
@@ -173,6 +175,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
   let config;
   fetch('/v1/config/public').then((r) => r.json()).then((c) => {
     config = c;
+    if (!c.authorizeNet) { out('Payments are off (PAYMENTS_ENABLED=false): no card form.'); return; }
     const s = document.createElement('script');
     s.src = c.authorizeNet.acceptJsUrl;
     s.charset = 'utf-8';
@@ -260,6 +263,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
   $('inspect').onclick = () => tool('GET', '/dev/tools/inspect?email=' + encodeURIComponent(toolEmail()));
   $('preview').onclick = () => tool('GET', '/dev/tools/entries-preview?email=' + encodeURIComponent(toolEmail()) + '&asOf=' + $('asOf').value);
   $('makeDue').onclick = () => tool('POST', '/dev/tools/make-due', { email: toolEmail() });
+  $('makeDue5').onclick = () => tool('POST', '/dev/tools/make-due', { email: toolEmail(), inDays: 5 });
   $('runBilling').onclick = () => { if (confirm('Charge the due sandbox renewals now?')) tool('POST', '/dev/tools/run-billing', {}); };
   $('runReconcile').onclick = () => tool('POST', '/dev/tools/run-reconcile', {});
   $('demoEmail').value = 'demo.member+' + Date.now() + '@example.com';

@@ -11,11 +11,12 @@ import { findTier } from '../../src/db/queries/catalog';
 import { entryRuns, members, memberships, outbox, payments } from '../../src/db/schema';
 import { firstPeriod } from '../../src/domain/billing/periods';
 import { dueDate } from '../../src/domain/billing/schedule';
-import { makeRenewalDueToday } from '../../src/dev/tools';
+import { makeRenewalDue } from '../../src/dev/tools';
 import { planVariant } from '../../src/domain/plans';
 import { ctDate } from '../../src/lib/time';
+import { processEmailJobs } from '../../src/domain/email/worker';
 import { processEntryJobs, rearmAllEntries } from '../../src/domain/entries/ledger';
-import { ledgerDepsFrom } from '../../src/routes/deps';
+import { emailDepsFrom, ledgerDepsFrom } from '../../src/routes/deps';
 import { BROWSER_HEADERS, createTestApp, postJson, type TestApp } from '../helpers/app';
 import { cloneTestDb, createTestDb, type TestDb } from '../helpers/db';
 import { ct } from '../helpers/entries';
@@ -61,8 +62,10 @@ async function app(env: Record<string, string> = {}, now = ct('2027-04-10', '10:
   });
 }
 
-/** A Patron monthly member who paid at checkout today, with a stored profile. */
-async function member(): Promise<{ email: string; membershipId: string }> {
+/** A Patron member (monthly by default) who paid at checkout today, with a stored profile. */
+async function member(
+  period: 'monthly' | 'annual' = 'monthly',
+): Promise<{ email: string; membershipId: string }> {
   const m = await insertMember(t.db, t.config);
   await t.db
     .update(members)
@@ -72,14 +75,14 @@ async function member(): Promise<{ email: string; membershipId: string }> {
     })
     .where(eq(members.id, m.id));
   const joinedAt = t.clock.now();
-  const price = planVariant((await findTier(t.db, 'patron'))!, 'monthly').priceCents;
-  const first = firstPeriod(joinedAt, 'monthly');
+  const price = planVariant((await findTier(t.db, 'patron'))!, period).priceCents;
+  const first = firstPeriod(joinedAt, period);
   const [ms] = await t.db
     .insert(memberships)
     .values({
       memberId: m.id,
       tierCode: 'patron',
-      billingPeriod: 'monthly',
+      billingPeriod: period,
       status: 'active',
       priceCents: price,
       currentPeriodStartAt: joinedAt,
@@ -100,7 +103,7 @@ async function member(): Promise<{ email: string; membershipId: string }> {
     periodStartAt: joinedAt,
     periodEndAt: first.end,
     tierCode: 'patron',
-    billingPeriod: 'monthly',
+    billingPeriod: period,
     approvedAt: joinedAt,
     submittedAt: joinedAt,
   });
@@ -169,10 +172,67 @@ describe('MT2-03: make a renewal due today, run the billing twice, one charge', 
     await app({}, ct('2026-10-31', '10:00:00'));
     const { email, membershipId } = await member();
     t.clock.set(ct('2026-10-31', '15:00:00'));
-    await makeRenewalDueToday(t, email);
+    await makeRenewalDue(t, email);
     const [m] = await t.db.select().from(memberships).where(eq(memberships.id, membershipId));
     expect(m).toMatchObject({ nextBillingDate: '2026-10-31' });
     expect(dueDate(m!.billingAnchorDate!, 'monthly', m!.billingCyclesPaid)).toBe('2026-10-31');
+  });
+});
+
+describe('M3 staging demo: the renewal reminder (due in 5 days)', () => {
+  it('moves the date 5 days ahead and the email job sends the reminder once', async () => {
+    await app({ BILLING_RUN_ENABLED: 'true' });
+    const { email, membershipId } = await member();
+    const due = await post('/dev/tools/make-due', { email, inDays: 5 });
+    expect(due.status).toBe(200);
+    expect(await json(due)).toEqual({
+      membershipId,
+      nextBillingDate: '2027-04-15',
+      reminder: 'queued',
+    });
+    expect(await processEmailJobs(emailDepsFrom(t))).toMatchObject({ sent: 1 });
+    const reminders = t.mailer.ofTemplate('renewal_reminder');
+    expect(reminders).toHaveLength(1);
+    expect(reminders[0]!.email.text).toContain('renews on April 15, 2027');
+    // Nothing is charged before the new date.
+    expect((await post('/dev/tools/run-billing', {})).status).toBe(200);
+    expect(t.gateway.profileCharges).toEqual([]);
+  });
+
+  it('with renewal charges off, no reminder is queued (it would promise a charge)', async () => {
+    await app();
+    const { email } = await member();
+    const due = await post('/dev/tools/make-due', { email, inDays: 5 });
+    expect(await json(due)).toMatchObject({ nextBillingDate: '2027-04-15', reminder: 'off' });
+    const jobs = await t.db.select().from(outbox).where(eq(outbox.type, 'email.renewal_reminder'));
+    expect(jobs).toEqual([]);
+    expect((await post('/dev/tools/make-due', { email, inDays: 40 })).status).toBe(400);
+  });
+
+  it('only 5 days ahead or less queues a reminder; a repeat says it was already queued', async () => {
+    await app({ BILLING_RUN_ENABLED: 'true' });
+    const { email } = await member();
+    expect(await json(await post('/dev/tools/make-due', { email, inDays: 9 }))).toMatchObject({
+      nextBillingDate: '2027-04-19',
+      reminder: 'not_in_window',
+    });
+    expect(await json(await post('/dev/tools/make-due', { email, inDays: 5 }))).toMatchObject({
+      reminder: 'queued',
+    });
+    expect(await json(await post('/dev/tools/make-due', { email, inDays: 5 }))).toMatchObject({
+      reminder: 'already_queued',
+    });
+  });
+
+  it('a month-end target works for monthly and annual memberships (Mar 26 + 5 = Mar 31)', async () => {
+    await app({ BILLING_RUN_ENABLED: 'true' }, ct('2027-03-26', '10:00:00'));
+    for (const period of ['monthly', 'annual'] as const) {
+      const { email, membershipId } = await member(period);
+      const due = await post('/dev/tools/make-due', { email, inDays: 5 });
+      expect(await json(due)).toMatchObject({ nextBillingDate: '2027-03-31', reminder: 'queued' });
+      const [m] = await t.db.select().from(memberships).where(eq(memberships.id, membershipId));
+      expect(dueDate(m!.billingAnchorDate!, period, m!.billingCyclesPaid)).toBe('2027-03-31');
+    }
   });
 });
 

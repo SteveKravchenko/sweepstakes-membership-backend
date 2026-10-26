@@ -613,7 +613,14 @@ async function failed(
  * without a reminder yet); the dedupe key makes each one once per due date. Run only while
  * renewal charges are on (no charge, no reminder).
  */
-export async function queueRenewalReminders(db: Db, now: Date, daysBefore = 5): Promise<number> {
+/** Renewal reminders go out this many days before the charge (A14). */
+export const REMINDER_DAYS = 5;
+
+export async function queueRenewalReminders(
+  db: Db,
+  now: Date,
+  daysBefore = REMINDER_DAYS,
+): Promise<number> {
   const today = ctDate(now);
   const until = addDays(today, daysBefore);
   const due = await db

@@ -654,8 +654,10 @@ export async function tokenizeCard(
   card: CardFields,
   timeoutMs = 30_000,
 ): Promise<TokenizeResult> {
+  const anet = config.authorizeNet;
+  if (!anet) return { ok: false, ...UNAVAILABLE };
   try {
-    await loadAcceptJs(config.authorizeNet.acceptJsUrl);
+    await loadAcceptJs(anet.acceptJsUrl);
   } catch {
     return { ok: false, ...UNAVAILABLE };
   }
@@ -666,10 +668,7 @@ export async function tokenizeCard(
     try {
       accept.dispatchData(
         {
-          authData: {
-            clientKey: config.authorizeNet.clientKey,
-            apiLoginID: config.authorizeNet.apiLoginId,
-          },
+          authData: { clientKey: anet.clientKey, apiLoginID: anet.apiLoginId },
           cardData: acceptCardData(card),
         },
         (response) => {
@@ -700,8 +699,8 @@ export function usePublicConfig(base: string | null, withAcceptJs: boolean): Loa
         result.ok ? { state: 'ready', data: result.data } : { state: 'error', error: result.error },
       );
       // Start loading Accept.js early so the first press of the button doesn't wait for it.
-      if (result.ok && withAcceptJs)
-        loadAcceptJs(result.data.authorizeNet.acceptJsUrl).catch(() => undefined);
+      const anet = result.ok ? result.data.authorizeNet : null;
+      if (anet && withAcceptJs) loadAcceptJs(anet.acceptJsUrl).catch(() => undefined);
     });
     return () => {
       live = false;

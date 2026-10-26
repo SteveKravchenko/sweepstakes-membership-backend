@@ -172,6 +172,15 @@ export default function CardUpdate(props: Props) {
         : null
     : message;
 
+  if (!design && config.state === 'ready' && !config.data.authorizeNet) {
+    // Payments are off on this server (before the merchant account, D68).
+    return (
+      <Notice s={s} tone="info">
+        Card changes are not available right now. Please contact support@voyageforgood.org.
+      </Notice>
+    );
+  }
+
   return (
     <form method="post" onSubmit={(e) => void onSubmit(e)} noValidate style={s.root}>
       {current ? <p style={s.muted}>Card on file: {current}</p> : null}

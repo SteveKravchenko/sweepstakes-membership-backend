@@ -3,9 +3,10 @@
  * dev server (server.ts) share this, so they can't drift apart.
  */
 import type { Hono } from 'hono';
-import type { AppConfig } from './config/env.js';
+import { anetKeys, type AppConfig } from './config/env.js';
 import { createApp } from './create-app.js';
 import type { Db } from './db/client.js';
+import { paymentsOffGateway } from './integrations/authorizenet/disabled.js';
 import { AuthorizeNetGateway } from './integrations/authorizenet/gateway.js';
 import {
   CompositeMailer,
@@ -54,10 +55,9 @@ export function createRuntimeApp(config: AppConfig, db: Db, clock: Clock = syste
     config,
     mailer: mailerFor(config, db, clock),
     // Real Authorize.Net calls, sandbox or production per ANET_ENV (staging: sandbox only).
-    gateway: new AuthorizeNetGateway({
-      environment: config.ANET_ENV,
-      apiLoginId: config.ANET_API_LOGIN_ID,
-      transactionKey: config.ANET_TRANSACTION_KEY,
-    }),
+    // Payments off (D68): a gateway that refuses every call.
+    gateway: config.PAYMENTS_ENABLED
+      ? new AuthorizeNetGateway({ environment: config.ANET_ENV, ...anetKeys(config) })
+      : paymentsOffGateway,
   });
 }

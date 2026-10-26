@@ -6,9 +6,10 @@ import type { AppDeps } from '../create-app.js';
 import { checkoutKitHtml } from '../dev/checkout-kit.js';
 import { createDemoMember } from '../dev/demo-member.js';
 import { mailboxHtml } from '../dev/mailbox.js';
-import { inspectMember, makeRenewalDueToday, previewEntries } from '../dev/tools.js';
+import { inspectMember, makeRenewalDue, previewEntries } from '../dev/tools.js';
 import { reconcile } from '../domain/billing/reconcile.js';
 import { runBilling, loadBillingPolicy } from '../domain/billing/renewals.js';
+import { queueRenewalReminders, REMINDER_DAYS } from '../domain/email/worker.js';
 import { processEntryJobs } from '../domain/entries/ledger.js';
 import { hit, overLimit, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit.js';
 import { clientIp, csrfGuard, readJson } from '../http/index.js';
@@ -111,10 +112,21 @@ export function devRoutes(deps: AppDeps, mode: TestPagesMode): Hono {
     return c.json(await previewEntries(ledgerDepsFrom(deps), emailQuery(c.req.query('email')), at));
   });
 
-  const emailBody = z.object({ email: z.string().min(3).max(254) });
+  // inDays 5 = the renewal reminder is due now (M3 staging demo). The reminder promises a
+  // charge, so like the real one it is only queued while renewal charges are on.
+  const makeDueBody = z.object({
+    email: z.string().min(3).max(254),
+    inDays: z.number().int().min(0).max(28).default(0),
+  });
   routes.post('/dev/tools/make-due', async (c) => {
-    const { email } = await readJson(c, emailBody);
-    return c.json(await makeRenewalDueToday(deps, email));
+    const { email, inDays } = await readJson(c, makeDueBody);
+    const moved = await makeRenewalDue(deps, email, inDays);
+    if (inDays === 0) return c.json(moved);
+    if (!deps.config.BILLING_RUN_ENABLED) return c.json({ ...moved, reminder: 'off' });
+    // Reminders go out 5 days before (or less, when a date is moved closer).
+    if (inDays > REMINDER_DAYS) return c.json({ ...moved, reminder: 'not_in_window' });
+    const queued = await queueRenewalReminders(deps.db, deps.clock.now(), REMINDER_DAYS);
+    return c.json({ ...moved, reminder: queued > 0 ? 'queued' : 'already_queued' });
   });
 
   // M3: a member with paid April–June 2027 months, so the member pages show real numbers.
@@ -151,6 +163,9 @@ export function devRoutes(deps: AppDeps, mode: TestPagesMode): Hono {
   });
 
   routes.post('/dev/tools/run-reconcile', async (c) => {
+    if (!deps.config.PAYMENTS_ENABLED) {
+      throw new ApiError(409, 'MEMBERSHIP_STATE', 'Payments are off: nothing to reconcile.');
+    }
     const report = await reconcile(eventDepsFrom(deps));
     const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 15_000 });
     return c.json({ report, entries });

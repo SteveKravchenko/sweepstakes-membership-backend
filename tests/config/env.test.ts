@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   ANET_WEBHOOK_PATH,
+  anetKeys,
   ConfigError,
   databaseCa,
   loadConfig,
@@ -277,5 +278,41 @@ describe('website pages in emails (M3.3)', () => {
         /RESET_PASSWORD_PATH must be a page path/,
       );
     }
+  });
+});
+
+describe('payments off (D68): the live server before the merchant account', () => {
+  const live = () => ({
+    ...valid(),
+    APP_ENV: 'production',
+    ANET_ENV: 'production',
+    SITE_URL: 'https://voyageforgood.org',
+    DATABASE_CA_CERT: CA_PEM,
+    POSTMARK_SERVER_TOKEN: 'fake-token',
+    POSTMARK_FROM: 'support@voyageforgood.org',
+    ANET_API_LOGIN_ID: '',
+    ANET_TRANSACTION_KEY: '',
+    ANET_PUBLIC_CLIENT_KEY: '',
+  });
+
+  it('starts without Authorize.Net keys only when PAYMENTS_ENABLED=false', () => {
+    expect(() => loadConfig(live())).toThrow(
+      /ANET_API_LOGIN_ID is required while PAYMENTS_ENABLED is on/,
+    );
+    const config = loadConfig({ ...live(), PAYMENTS_ENABLED: 'false' });
+    expect(config.PAYMENTS_ENABLED).toBe(false);
+    expect(() => anetKeys(config)).toThrow(/Payments are off/);
+    expect(loadConfig(valid()).PAYMENTS_ENABLED).toBe(true);
+    expect(anetKeys(loadConfig(valid()))).toEqual({
+      apiLoginId: 'test-login',
+      transactionKey: 'test-transaction-key',
+      publicClientKey: 'test-client-key',
+    });
+  });
+
+  it('renewal charges can not be on while payments are off', () => {
+    expect(() =>
+      loadConfig({ ...live(), PAYMENTS_ENABLED: 'false', BILLING_RUN_ENABLED: 'true' }),
+    ).toThrow(/BILLING_RUN_ENABLED must be off while PAYMENTS_ENABLED is false/);
   });
 });

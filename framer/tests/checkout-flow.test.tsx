@@ -10,6 +10,7 @@ import type { ComponentType } from 'react';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import CardUpdate from '../components/CardUpdate.tsx';
 import Checkout from '../components/Checkout.tsx';
 import { withPickPatron } from '../components/CheckoutOverrides.tsx';
 import ResetPassword from '../components/ResetPassword.tsx';
@@ -20,6 +21,7 @@ import { setRenderTarget } from './framer-stub.ts';
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const API = 'https://api.test';
+const API_OFF = 'https://api-payments-off.test';
 const CONFIG = {
   sweepstakes: {
     code: 'q2-2027',
@@ -82,6 +84,7 @@ let sent: { path: string; key: string | null; body: Record<string, unknown> }[] 
 let answers: (() => Response)[] = [];
 let accept: ({ ok: true } | { ok: false; code: string })[] = [];
 let nonce = 0;
+let dispatched = 0;
 let container: HTMLDivElement;
 let root: Root;
 
@@ -98,8 +101,17 @@ beforeEach(() => {
     'fetch',
     vi.fn((input: string | URL, init: RequestInit = {}) => {
       const url = new URL(String(input));
-      if (url.pathname === '/v1/config/public') return Promise.resolve(json(200, CONFIG));
+      if (url.pathname === '/v1/config/public') {
+        // The live server with payments off (D68): nothing to buy, no card form.
+        const off = url.origin === API_OFF;
+        return Promise.resolve(
+          json(200, off ? { ...CONFIG, enrollmentOpen: false, authorizeNet: null } : CONFIG),
+        );
+      }
       if (url.pathname === '/v1/plans') return Promise.resolve(json(200, PLANS));
+      if (url.pathname === '/v1/me/subscription') {
+        return Promise.resolve(json(200, { subscription: null }));
+      }
       const headers = (init.headers ?? {}) as Record<string, string>;
       sent.push({
         path: url.pathname,
@@ -116,6 +128,7 @@ beforeEach(() => {
   );
   (window as unknown as { Accept: unknown }).Accept = {
     dispatchData: (_data: unknown, callback: (r: unknown) => void) => {
+      dispatched += 1;
       const next = accept.shift() ?? { ok: true };
       callback(
         next.ok
@@ -311,6 +324,24 @@ describe('Checkout: never charged twice', () => {
       await Promise.resolve();
     });
     expect(checkoutPlan.get().tier).toBe('patron');
+  });
+});
+
+describe('Checkout on the live server with payments off (D68)', () => {
+  it('says enrollment is not open; pressing the button sends nothing and loads no card form', async () => {
+    await mount(<Checkout server="custom" customServer={API_OFF} />);
+    expect(page()).toContain('Membership enrollment is not open right now.');
+    await fill();
+    const before = dispatched;
+    await press();
+    expect(checkouts()).toHaveLength(0);
+    expect(dispatched).toBe(before);
+  });
+
+  it('the card update says card changes are not available, with no card form', async () => {
+    await mount(<CardUpdate server="custom" customServer={API_OFF} />);
+    expect(page()).toContain('Card changes are not available right now');
+    expect(container.querySelector('[data-field="cardNumber"]')).toBeNull();
   });
 });
 

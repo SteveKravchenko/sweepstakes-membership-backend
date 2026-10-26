@@ -34,6 +34,11 @@ export function checkoutRoutes(deps: AppDeps): Hono<AppEnv> {
 
   routes.post('/checkout', async (c) => {
     c.header('Cache-Control', 'no-store');
+    if (!config.PAYMENTS_ENABLED) {
+      // The live server before the merchant account (D68): the waitlist runs, nobody can buy. The
+      // hourly payments-off check ALERTs if enrollment opens like this (not per request).
+      throw new ApiError(409, 'ENROLLMENT_CLOSED', 'Membership enrollment is not open right now.');
+    }
     const idempotencyKey = c.req.header('Idempotency-Key') ?? '';
     if (!IDEMPOTENCY_KEY.test(idempotencyKey)) {
       throw new ApiError(

@@ -9,10 +9,12 @@
  * - billing-events: retries stored Authorize.Net webhooks that couldn't apply yet (M2.3). Never
  *   charges: it only reads transactions back.
  * - reconcile: the nightly comparison with Authorize.Net's lists (M2.5). Never charges.
+ * With PAYMENTS_ENABLED=false (D68) the two Authorize.Net jobs answer `skipped`; billing can't be on.
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import type { AppDeps } from '../create-app.js';
+import { paymentsOffStatus, reportPaymentsOff } from '../domain/billing/payments-off.js';
 import { reconcile } from '../domain/billing/reconcile.js';
 import { loadBillingPolicy, runBilling } from '../domain/billing/renewals.js';
 import { processDueBillingEvents, sweepHeldCheckouts } from '../domain/billing/webhooks.js';
@@ -41,6 +43,14 @@ function guard(c: Context, secret: string | undefined, enabled = true): void {
 
 export function cronRoutes(deps: AppDeps): Hono {
   const app = new Hono();
+
+  // Payments off (D68): the two Authorize.Net jobs check instead that this is still safe; any
+  // problem (enrollment opening, live members or payments) ALERTs and fails the cron (500).
+  const paymentsOff = async (c: Context) => {
+    const status = await paymentsOffStatus(deps.db, deps.clock.now());
+    const ok = reportPaymentsOff(status);
+    return c.json({ ok, skipped: 'payments_off', paymentsOff: status }, ok ? 200 : 500);
+  };
 
   app.get('/cron/billing', async (c) => {
     guard(c, deps.config.CRON_SECRET, deps.config.BILLING_RUN_ENABLED);
@@ -90,6 +100,7 @@ export function cronRoutes(deps: AppDeps): Hono {
   // Hourly: stored webhooks that are due again (order-independent, idempotent).
   app.get('/cron/billing-events', async (c) => {
     guard(c, deps.config.CRON_SECRET);
+    if (!deps.config.PAYMENTS_ENABLED) return paymentsOff(c);
     const events = await processDueBillingEvents(eventDepsFrom(deps), { budgetMs: 30_000 });
     // Held first payments whose decision never arrived as a webhook.
     const held = await sweepHeldCheckouts(eventDepsFrom(deps));
@@ -100,6 +111,7 @@ export function cronRoutes(deps: AppDeps): Hono {
   // Nightly reconciliation with Authorize.Net (D28): fixes safe gaps, reports the rest.
   app.get('/cron/reconcile', async (c) => {
     guard(c, deps.config.CRON_SECRET);
+    if (!deps.config.PAYMENTS_ENABLED) return paymentsOff(c);
     const report = await reconcile(eventDepsFrom(deps));
     const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 15_000 });
     // The findings stay in the stored report (reconciliation_runs); the answer has the counts.
