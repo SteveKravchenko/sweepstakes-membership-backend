@@ -178,6 +178,7 @@ interface Dashboard {
   drawing: {
     name: string;
     prize: string | null;
+    prizeText: string | null;
     tripUrl: string | null;
     drawDate: string;
     daysUntilDraw: number;
@@ -262,9 +263,13 @@ describe('GET /v1/me/dashboard (REQ-DASH-1/2/3)', () => {
       totalContributedCents: 5000,
       totalContributed: '$50.00',
     });
-    expect(d.drawing.prize).toContain('luxury travel');
+    // Elena's prize card (D69), linked to the Official Rules.
+    expect(d.drawing.prize).toBe('This Could Be You');
+    expect(d.drawing.prizeText).toContain(
+      'Or take $20,000 cash. Winner drawn on or about July 14, 2027.',
+    );
     expect(d.drawing).toMatchObject({
-      tripUrl: '/luxury-catalog',
+      tripUrl: '/official-rules',
       drawDate: '2027-07-14',
       daysUntilDraw: 60,
     });

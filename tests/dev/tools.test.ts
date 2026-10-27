@@ -224,6 +224,19 @@ describe('M3 staging demo: the renewal reminder (due in 5 days)', () => {
     });
   });
 
+  it('annual memberships: the reminder is due 30 days ahead, not 31 (D69)', async () => {
+    await app({ BILLING_RUN_ENABLED: 'true' });
+    const { email } = await member('annual');
+    expect(await json(await post('/dev/tools/make-due', { email, inDays: 31 }))).toMatchObject({
+      nextBillingDate: '2027-05-11',
+      reminder: 'not_in_window',
+    });
+    expect(await json(await post('/dev/tools/make-due', { email, inDays: 30 }))).toMatchObject({
+      nextBillingDate: '2027-05-10',
+      reminder: 'queued',
+    });
+  });
+
   it('a month-end target works for monthly and annual memberships (Mar 26 + 5 = Mar 31)', async () => {
     await app({ BILLING_RUN_ENABLED: 'true' }, ct('2027-03-26', '10:00:00'));
     for (const period of ['monthly', 'annual'] as const) {

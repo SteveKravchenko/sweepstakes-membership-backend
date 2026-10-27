@@ -6,7 +6,7 @@
  * Text layers: withFirstName, withWelcome ("Welcome back, Ana"), withMemberSince, withTierName,
  * withPlan, withEntriesThisMonth, withDrawingTotal, withDrawingStatus, withStillToCome,
  * withMonthsAsMember, withTotalContributed, withPartnerName, withImpact, withDrawingName,
- * withPrize, withDrawDate, withDaysUntilDraw.
+ * withPrize, withPrizeText, withDrawDate, withDaysUntilDraw.
  * Frames/buttons: withMemberOnly (shows the layer once the data is in), withVipOnly,
  * withNotVip, withImpactReportLink, withTripLink, withLogout.
  *
@@ -101,6 +101,10 @@ export function withDrawingName(C: ComponentType<Props>): ComponentType<Props> {
 }
 export function withPrize(C: ComponentType<Props>): ComponentType<Props> {
   return text('prize')(C);
+}
+/** The prize card's text under its title (Elena edits both in the M4 admin page). */
+export function withPrizeText(C: ComponentType<Props>): ComponentType<Props> {
+  return text('prizeText')(C);
 }
 export function withDrawDate(C: ComponentType<Props>): ComponentType<Props> {
   return text('drawDate')(C);

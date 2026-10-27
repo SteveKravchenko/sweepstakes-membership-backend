@@ -136,7 +136,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
 <h2>Test tools (sandbox only, M2.7)</h2>
 <p class="warn"><b>Run billing now</b> charges the sandbox renewals that are due, and only exists when
 <code>BILLING_RUN_ENABLED=true</code>. <b>Make renewal due today</b> moves that member's billing date to today.
-<b>Due in 5 days</b> moves it 5 days ahead, so the renewal reminder email is due now (sent by the email job within 5 minutes; only while renewal charges are on).</p>
+<b>Due in 5 days</b> (monthly) or <b>Due in 30 days</b> (annual) moves it ahead so the renewal reminder email is due now (sent by the email job within 5 minutes; only while renewal charges are on).</p>
 <fieldset><legend>One member</legend>
   <label>Member email <input id="toolEmail" type="email"></label>
   <label>Entries as of <input id="asOf" type="date" value="2027-07-08"></label>
@@ -144,7 +144,8 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
     <button type="button" id="inspect">Inspect</button>
     <button type="button" id="preview">Entries preview</button>
     <button type="button" id="makeDue">Make renewal due today</button>
-    <button type="button" id="makeDue5">Due in 5 days (reminder)</button>
+    <button type="button" id="makeDue5">Due in 5 days (monthly reminder)</button>
+    <button type="button" id="makeDue30">Due in 30 days (annual reminder)</button>
   </p>
 </fieldset>
 <fieldset><legend>Demo member for the member pages (M3)</legend>
@@ -264,6 +265,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
   $('preview').onclick = () => tool('GET', '/dev/tools/entries-preview?email=' + encodeURIComponent(toolEmail()) + '&asOf=' + $('asOf').value);
   $('makeDue').onclick = () => tool('POST', '/dev/tools/make-due', { email: toolEmail() });
   $('makeDue5').onclick = () => tool('POST', '/dev/tools/make-due', { email: toolEmail(), inDays: 5 });
+  $('makeDue30').onclick = () => tool('POST', '/dev/tools/make-due', { email: toolEmail(), inDays: 30 });
   $('runBilling').onclick = () => { if (confirm('Charge the due sandbox renewals now?')) tool('POST', '/dev/tools/run-billing', {}); };
   $('runReconcile').onclick = () => tool('POST', '/dev/tools/run-reconcile', {});
   $('demoEmail').value = 'demo.member+' + Date.now() + '@example.com';

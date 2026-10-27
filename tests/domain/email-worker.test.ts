@@ -74,13 +74,16 @@ const run = () => processEmailJobs(emailDepsFrom(t));
 const fresh = () => ({ 'x-real-ip': `198.51.100.${(++seq % 200) + 1}` });
 
 /** A Patron monthly checkout on Apr 10, 2027 (fake gateway: approved, Visa ending 1111). */
-async function checkout(email = `buyer.${++seq}@example.com`) {
+async function checkout(
+  email = `buyer.${++seq}@example.com`,
+  period: 'monthly' | 'annual' = 'monthly',
+) {
   const res = await postJson(
     t.app,
     '/v1/checkout',
     {
       tier: 'patron',
-      period: 'monthly',
+      period,
       member: {
         email,
         firstName: 'Avery',
@@ -329,6 +332,30 @@ describe('account emails: sent with current facts, skipped when no longer true',
 });
 
 describe('renewal reminders (REQ-MAIL-3, A14)', () => {
+  it('annual charges: 30 days before (Elena, D69); monthly: 5 days', async () => {
+    await app({ BILLING_RUN_ENABLED: 'true' });
+    const annual = await checkout(undefined, 'annual'); // next charge 2028-04-10
+    await run();
+    expect(await queueRenewalReminders(t.db, ct('2028-03-10', '12:00:00'))).toBe(0); // 31 days
+    expect(await queueRenewalReminders(t.db, ct('2028-03-11', '12:00:00'))).toBe(1); // 30 days
+    t.clock.set(ct('2028-03-11', '12:05:00'));
+    expect(await run()).toMatchObject({ sent: 1 });
+    const [mail] = t.mailer.ofTemplate('renewal_reminder');
+    expect(mail!.to).toBe(annual.email);
+    expect(mail!.email.text).toContain('Patron (annual) membership renews on April 10, 2028');
+  });
+
+  it('a waiting change to an annual plan gets the 30-day reminder (the plan charged decides)', async () => {
+    await app({ BILLING_RUN_ENABLED: 'true' });
+    const a = await checkout(); // monthly, next charge 2027-05-10
+    await requestPlanChange({ db: t.db, clock: t.clock, downgradesAllowed: true }, a.membershipId, {
+      tierCode: 'patron',
+      billingPeriod: 'annual',
+    });
+    // 30 days before May 10: too early for a monthly reminder, right for the annual charge.
+    expect(await queueRenewalReminders(t.db, ct('2027-04-10', '13:00:00'))).toBe(1);
+  });
+
   it('5 days before the charge, once; not while renewal is off; skipped if the date moved', async () => {
     await app({ BILLING_RUN_ENABLED: 'true' });
     const a = await checkout();

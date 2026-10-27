@@ -613,16 +613,20 @@ async function failed(
  * without a reminder yet); the dedupe key makes each one once per due date. Run only while
  * renewal charges are on (no charge, no reminder).
  */
-/** Renewal reminders go out this many days before the charge (A14). */
-export const REMINDER_DAYS = 5;
+/**
+ * Renewal reminders go out this many days before the charge (A14; Elena 2026-10-26, D69: 30 days
+ * before annual charges). The plan that will be charged decides: a waiting change counts.
+ */
+export const REMINDER_DAYS = { monthly: 5, annual: 30 } as const;
 
 export async function queueRenewalReminders(
   db: Db,
   now: Date,
-  daysBefore = REMINDER_DAYS,
+  days: { monthly: number; annual: number } = REMINDER_DAYS,
 ): Promise<number> {
   const today = ctDate(now);
-  const until = addDays(today, daysBefore);
+  const untilMonthly = addDays(today, days.monthly);
+  const untilAnnual = addDays(today, days.annual);
   const due = await db
     .select({ id: memberships.id, nextBillingDate: memberships.nextBillingDate })
     .from(memberships)
@@ -632,7 +636,8 @@ export async function queueRenewalReminders(
         eq(memberships.billingOwner, 'backend'),
         eq(memberships.cancelAtPeriodEnd, false),
         sql`${memberships.nextBillingDate} > ${today}::date`,
-        sql`${memberships.nextBillingDate} <= ${until}::date`,
+        sql`${memberships.nextBillingDate} <= (case coalesce(${memberships.pendingBillingPeriod}, ${memberships.billingPeriod})
+          when 'annual' then ${untilAnnual}::date else ${untilMonthly}::date end)`,
         sql`not exists (
           select 1 from app.outbox o
           where o.dedupe_key = 'email.renewal_reminder:' || ${memberships.id} || ':' || ${memberships.nextBillingDate}

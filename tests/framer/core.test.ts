@@ -791,6 +791,7 @@ describe('words and numbers', () => {
       drawing: {
         name: 'Q2 2027 Sweepstakes',
         prize: null,
+        prizeText: null,
         tripUrl: null,
         drawDate: '2027-07-14',
         daysUntilDraw: 95,
@@ -813,6 +814,7 @@ describe('words and numbers', () => {
       impact: '1,200 acres',
       drawingName: 'Q2 2027 Sweepstakes',
       prize: '',
+      prizeText: '',
       drawDate: 'July 14, 2027',
       daysUntilDraw: '95',
     });

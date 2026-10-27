@@ -1,15 +1,17 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { eq } from 'drizzle-orm';
 import { Hono, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
 import { sitePage, type AppConfig } from '../config/env.js';
 import type { AppDeps } from '../create-app.js';
+import { outbox } from '../db/schema.js';
 import { checkoutKitHtml } from '../dev/checkout-kit.js';
 import { createDemoMember } from '../dev/demo-member.js';
 import { mailboxHtml } from '../dev/mailbox.js';
 import { inspectMember, makeRenewalDue, previewEntries } from '../dev/tools.js';
 import { reconcile } from '../domain/billing/reconcile.js';
 import { runBilling, loadBillingPolicy } from '../domain/billing/renewals.js';
-import { queueRenewalReminders, REMINDER_DAYS } from '../domain/email/worker.js';
+import { queueRenewalReminders } from '../domain/email/worker.js';
 import { processEntryJobs } from '../domain/entries/ledger.js';
 import { hit, overLimit, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit.js';
 import { clientIp, csrfGuard, readJson } from '../http/index.js';
@@ -116,17 +118,26 @@ export function devRoutes(deps: AppDeps, mode: TestPagesMode): Hono {
   // charge, so like the real one it is only queued while renewal charges are on.
   const makeDueBody = z.object({
     email: z.string().min(3).max(254),
-    inDays: z.number().int().min(0).max(28).default(0),
+    inDays: z.number().int().min(0).max(31).default(0),
   });
   routes.post('/dev/tools/make-due', async (c) => {
     const { email, inDays } = await readJson(c, makeDueBody);
     const moved = await makeRenewalDue(deps, email, inDays);
     if (inDays === 0) return c.json(moved);
     if (!deps.config.BILLING_RUN_ENABLED) return c.json({ ...moved, reminder: 'off' });
-    // Reminders go out 5 days before (or less, when a date is moved closer).
-    if (inDays > REMINDER_DAYS) return c.json({ ...moved, reminder: 'not_in_window' });
-    const queued = await queueRenewalReminders(deps.db, deps.clock.now(), REMINDER_DAYS);
-    return c.json({ ...moved, reminder: queued > 0 ? 'queued' : 'already_queued' });
+    // Reminders go out 5 days before monthly charges and 30 days before annual ones (D69).
+    const key = `email.renewal_reminder:${moved.membershipId}:${moved.nextBillingDate}`;
+    const queued = async () =>
+      (
+        await deps.db
+          .select({ id: outbox.id })
+          .from(outbox)
+          .where(eq(outbox.dedupeKey, key))
+          .limit(1)
+      ).length > 0;
+    if (await queued()) return c.json({ ...moved, reminder: 'already_queued' });
+    await queueRenewalReminders(deps.db, deps.clock.now());
+    return c.json({ ...moved, reminder: (await queued()) ? 'queued' : 'not_in_window' });
   });
 
   // M3: a member with paid April–June 2027 months, so the member pages show real numbers.

@@ -288,6 +288,7 @@ export interface Dashboard {
   drawing: {
     name: string;
     prize: string | null;
+    prizeText: string | null;
     tripUrl: string | null;
     drawDate: string;
     daysUntilDraw: number;
@@ -1237,6 +1238,7 @@ export function dashboardTexts(d: Dashboard): Record<DashboardText, string> {
     impact,
     drawingName: d.drawing.name,
     prize: d.drawing.prize ?? '',
+    prizeText: d.drawing.prizeText ?? '',
     drawDate: formatDate(d.drawing.drawDate),
     daysUntilDraw: String(d.drawing.daysUntilDraw),
   };
@@ -1245,7 +1247,7 @@ export function dashboardTexts(d: Dashboard): Record<DashboardText, string> {
 export const DASHBOARD_TEXTS = [
   'firstName', 'welcome', 'memberSince', 'tierName', 'plan', 'entriesThisMonth', 'drawingTotal',
   'drawingStatus', 'stillToCome', 'monthsAsMember', 'totalContributed', 'partnerName', 'impact',
-  'drawingName', 'prize', 'drawDate', 'daysUntilDraw',
+  'drawingName', 'prize', 'prizeText', 'drawDate', 'daysUntilDraw',
 ] as const; // prettier-ignore
 
 export type DashboardText = (typeof DASHBOARD_TEXTS)[number];

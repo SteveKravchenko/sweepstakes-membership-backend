@@ -497,13 +497,15 @@ export async function memberEntries(db: Db, memberId: string, now: Date): Promis
 // Dashboard
 // ---------------------------------------------------------------------------
 
-/** Editable dashboard copy (REQ-DASH-3, `app.content_config`); placeholders until Q11. */
+/** Editable dashboard copy (REQ-DASH-3, `app.content_config`; edited in M4's admin page, D69). */
 interface DashboardContent {
   partnerName: string | null;
   impactReportUrl: string | null;
   impactUnit: string | null;
   centsPerImpactUnit: number | null;
   prizeHeadline: string | null;
+  prizeText: string | null;
+  /** The prize card's link (Elena: the Official Rules page). */
   tripUrl: string | null;
 }
 
@@ -537,6 +539,7 @@ async function dashboardContent(db: Db): Promise<DashboardContent> {
     impactUnit: str(impact.unit),
     centsPerImpactUnit: positiveInt(impact.cents_per_unit),
     prizeHeadline: str(prize.headline),
+    prizeText: str(prize.text),
     tripUrl: safeUrl(prize.trip_url),
   };
 }
@@ -613,6 +616,7 @@ export async function memberDashboard(db: Db, memberId: string, now: Date) {
     drawing: {
       name: entries.sweepstakes.name,
       prize: content.prizeHeadline,
+      prizeText: content.prizeText,
       tripUrl: content.tripUrl,
       drawDate: entries.sweepstakes.drawDate,
       daysUntilDraw: daysBetween(today, entries.sweepstakes.drawDate),
