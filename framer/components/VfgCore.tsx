@@ -539,7 +539,9 @@ export type CardField = keyof CardFields;
 export function cardProblems(card: CardFields, today: string): Partial<Record<CardField, string>> {
   const problems: Partial<Record<CardField, string>> = {};
   const name = card.nameOnCard.trim();
-  if (!name || name.length > 64) problems.nameOnCard = MESSAGES.nameOnCard;
+  // Same rule as the server: 1–64 characters, no control characters (a pasted tab).
+  if (!name || name.length > 64 || /[\p{Cc}]/u.test(name))
+    problems.nameOnCard = MESSAGES.nameOnCard;
   const digits = digitsOnly(card.cardNumber);
   const brand = cardBrand(digits);
   if (digits.length < 13 || digits.length > 16 || !luhnValid(digits)) {

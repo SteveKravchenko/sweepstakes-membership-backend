@@ -5,11 +5,14 @@ import {
   parseEnvelope,
 } from '../../src/integrations/authorizenet/client';
 import {
+  addPaymentProfileRequest,
   AuthorizeNetGateway,
+  type ChargeInput,
   chargeRequest,
   classifyStatus,
+  createCustomerProfileRequest,
+  cut,
   mapChargeResponse,
-  type ChargeInput,
 } from '../../src/integrations/authorizenet/gateway';
 
 // Synthetic data and fake credentials only. No request ever leaves the process.
@@ -961,5 +964,38 @@ describe('a new stored card when the old one is gone (D62, 08 §8)', () => {
     expect(Object.keys(body)).toEqual(['merchantAuthentication', 'profile', 'validationMode']);
     expect(Object.keys(body.profile!)).toEqual(['merchantCustomerId', 'email', 'paymentProfiles']);
     expect(body.validationMode).toBe('liveMode');
+  });
+});
+
+describe('bill-to names (K10 review)', () => {
+  it('a one-word name sends no empty first name; names are cut by whole characters', () => {
+    const one = chargeRequest({
+      ...charge,
+      billTo: { ...charge.billTo, firstName: '', lastName: 'Cher' },
+    }) as {
+      transactionRequest: { billTo: Record<string, string> };
+    };
+    expect(one.transactionRequest.billTo).not.toHaveProperty('firstName');
+    expect(one.transactionRequest.billTo.lastName).toBe('Cher');
+    const card = {
+      billTo: { ...charge.billTo, firstName: '', lastName: 'Cher' },
+      opaqueData: charge.opaqueData,
+    };
+    const added = addPaymentProfileRequest('CP1', card) as {
+      paymentProfile: { billTo: Record<string, string> };
+    };
+    expect(added.paymentProfile.billTo).not.toHaveProperty('firstName');
+    const created = createCustomerProfileRequest({
+      ...card,
+      merchantCustomerId: 'VFC1',
+      email: 'a@example.com',
+    }) as {
+      profile: { paymentProfiles: { billTo: Record<string, string> } };
+    };
+    expect(created.profile.paymentProfiles.billTo).not.toHaveProperty('firstName');
+    // 49 letters + an emoji (2 UTF-16 units) + more: the emoji stays whole.
+    const long = `${'a'.repeat(49)}😀bcd`;
+    expect(cut(long, 50)).toBe(`${'a'.repeat(49)}😀`);
+    expect(cut('short', 50)).toBe('short');
   });
 });

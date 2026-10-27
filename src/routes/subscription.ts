@@ -19,7 +19,7 @@ import {
   turnRenewalOn,
 } from '../domain/billing/lifecycle.js';
 import { loadBillingPolicy } from '../domain/billing/renewals.js';
-import { acceptNonce } from '../domain/checkout/input.js';
+import { acceptNonce, nameOnCardField } from '../domain/checkout/input.js';
 import {
   enforce,
   hit,
@@ -37,7 +37,7 @@ const planBody = z.object({
   tier: z.string().min(1).max(40),
   period: z.enum(BILLING_PERIODS),
 });
-const cardBody = z.object({ opaqueData: acceptNonce });
+const cardBody = z.object({ opaqueData: acceptNonce, nameOnCard: nameOnCardField.optional() });
 
 /**
  * The account page's subscription actions (M2.4, 04 §5; the ManageSubscription component, M3).
@@ -155,10 +155,10 @@ export function subscriptionRoutes(deps: AppDeps): Hono<AppEnv> {
           'Too many declined cards. Please try again tomorrow or contact support.',
         );
       }
-      const { opaqueData } = await readJson(c, cardBody);
+      const { opaqueData, nameOnCard } = await readJson(c, cardBody);
       let result;
       try {
-        result = await updateCard(await cardDeps(), memberId, opaqueData);
+        result = await updateCard(await cardDeps(), memberId, opaqueData, nameOnCard);
       } catch (error) {
         if (error instanceof ApiError && error.code === 'CARD_DECLINED') {
           await hit(db, declines, RATE_LIMITS.cardDeclinesPerMember, now);

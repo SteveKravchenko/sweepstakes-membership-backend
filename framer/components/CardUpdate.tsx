@@ -105,7 +105,7 @@ export default function CardUpdate(props: Props) {
         tokenize: () => tokenizeCard(config.data, card),
         send: (opaqueData) =>
           callApi(base, 'PUT', '/v1/me/payment-method', {
-            body: { opaqueData },
+            body: { opaqueData, nameOnCard: card.nameOnCard.trim() },
             timeoutMs: 60_000,
           }),
       });
@@ -117,7 +117,9 @@ export default function CardUpdate(props: Props) {
       if (outcome.kind === 'failed') {
         if (outcome.error.code === 'UNAUTHORIZED') return toLogin(loginPath);
         if (outcome.error.code === 'EMAIL_NOT_VERIFIED') setNeedsEmail(true);
-        else setMessage({ tone: 'error', text: accountMessage(outcome.error) });
+        else if (outcome.error.field === 'nameOnCard') {
+          setErrors({ nameOnCard: outcome.error.message });
+        } else setMessage({ tone: 'error', text: accountMessage(outcome.error) });
         return;
       }
       setCard(EMPTY);

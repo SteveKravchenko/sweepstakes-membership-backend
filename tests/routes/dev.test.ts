@@ -58,8 +58,14 @@ describe('sandbox checkout kit (M1.9), local development', () => {
     expect(html).toContain('id="cardName"');
     expect(html).toContain('id="newCardName"');
     expect(html.split('withName({').length - 1).toBe(2);
-    // The page never posts card data to our API: only the nonce.
-    expect(html).toContain('payment: { opaqueData: response.opaqueData }');
+    // The page never posts card data to our API: only the nonce and the name on the card (K10,
+    // Authorize.Net's bill-to name). No number, expiry or code in what goes to /v1.
+    expect(html).toContain(
+      "payment: { opaqueData: response.opaqueData, ...($('cardName').value.trim() ? { nameOnCard: $('cardName').value.trim() } : {}) }",
+    );
+    expect(html).toContain(
+      "{ opaqueData: response.opaqueData, ...($('newCardName').value.trim() ? { nameOnCard: $('newCardName').value.trim() } : {}) }",
+    );
     // The login section uses the real endpoints (D40) and reads the token from the #fragment.
     expect(html).toContain("'/v1/auth/login'");
     expect(html).toContain("'/v1/auth/password/reset'");

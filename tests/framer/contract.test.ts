@@ -134,7 +134,7 @@ function pressBuy(
         b.send<CheckoutResponse>(
           'POST',
           '/v1/checkout',
-          { ...request, payment: { opaqueData } },
+          { ...request, payment: { opaqueData, nameOnCard: f.nameOnCard } },
           key,
         ),
       sleep: () => Promise.resolve(),
@@ -181,7 +181,7 @@ describe('Framer components ↔ API', () => {
   it('checkout → logged in → dashboard, entries, payments, subscription (the member pages)', async () => {
     await app();
     const b = browser();
-    const f = form();
+    const f = form({ nameOnCard: 'Kay Cardholder' });
     expect(checkoutProblems(f, ctToday(t.clock.now()))).toEqual({});
     const outcome = await pressBuy(
       b,
@@ -191,6 +191,11 @@ describe('Framer components ↔ API', () => {
     );
     expect(outcome).toMatchObject({ kind: 'active', response: { membership: { tier: 'patron' } } });
     expect(b.loggedIn()).toBe(true);
+    // The name on the card is Authorize.Net's bill-to name (K10); the member keeps theirs.
+    expect(t.gateway.charges[0]!.billTo).toMatchObject({
+      firstName: 'Kay',
+      lastName: 'Cardholder',
+    });
     // The card number never reached our API: only the token did.
     expect(t.gateway.charges[0]!.opaqueData.dataValue).toMatch(/^test-nonce-/);
 

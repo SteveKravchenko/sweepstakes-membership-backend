@@ -202,7 +202,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
         member: ['email','firstName','lastName','dob','phone','addressLine1','city','state','zip']
           .reduce((m, f) => ({ ...m, [f]: $(f).value }), {}),
         consents: { version: 'v1', termsRulesRefund: $('c1').checked, ageResidency: $('c2').checked, recurringAuth: $('c3').checked },
-        payment: { opaqueData: response.opaqueData },
+        payment: { opaqueData: response.opaqueData, ...($('cardName').value.trim() ? { nameOnCard: $('cardName').value.trim() } : {}) },
       };
       const res = await fetch('/v1/checkout', {
         method: 'POST', credentials: 'include',
@@ -251,7 +251,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
       cardData: withName({ cardNumber: $('newCardNumber').value.replace(/\\s/g, ''), month: $('newExpMonth').value, year: $('newExpYear').value, cardCode: $('newCardCode').value }, $('newCardName').value),
     }, (response) => {
       if (response.messages.resultCode === 'Error') { $('accountOut').textContent = JSON.stringify({ acceptJsError: response.messages.message }, null, 2); return; }
-      account('PUT', '/v1/me/payment-method', { opaqueData: response.opaqueData });
+      account('PUT', '/v1/me/payment-method', { opaqueData: response.opaqueData, ...($('newCardName').value.trim() ? { nameOnCard: $('newCardName').value.trim() } : {}) });
     });
   };
 

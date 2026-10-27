@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { billToName } from '../../src/domain/checkout/input';
 import { LEASE_MS, LOOKUP_DELAY_MS } from '../../src/domain/checkout/service';
 import { GatewayUnknownOutcomeError } from '../../src/integrations/authorizenet/client';
 import { hit, RATE_LIMITS, rateLimitKey } from '../../src/domain/security/rate-limit';
@@ -1071,5 +1072,81 @@ describe('"press again to check" is never blocked by the per-IP limit (M3.3 revi
     }
     expect((await checkout(body, key)).status).toBe(429);
     expect(t.gateway.charges).toHaveLength(1);
+  });
+});
+
+describe('name on card (K10, D70): the bill-to name at Authorize.Net', () => {
+  it('the name on the card goes to Authorize.Net; the member keeps their own name', async () => {
+    const body = checkoutBody();
+    const res = await checkout(
+      { ...body, payment: { ...body.payment, nameOnCard: '  Kay  Q  Cardholder ' } } as Body,
+      newKey(),
+    );
+    expect(res.status).toBe(201);
+    expect(t.gateway.charges.at(-1)!.billTo).toMatchObject({
+      firstName: 'Kay Q',
+      lastName: 'Cardholder',
+      address: '1 Test St',
+      zip: '78701',
+    });
+    const [m] = await rows<{ first_name: string; last_name: string }>(
+      'select first_name, last_name from app.members where email_normalized = $1',
+      [body.member.email.toLowerCase()],
+    );
+    expect(m).toEqual({ first_name: 'Avery', last_name: 'Lane' });
+  });
+
+  it('without it the member name is used; a bad name is refused before any charge', async () => {
+    expect((await checkout(checkoutBody(), newKey())).status).toBe(201);
+    expect(t.gateway.charges.at(-1)!.billTo).toMatchObject({
+      firstName: 'Avery',
+      lastName: 'Lane',
+    });
+    for (const nameOnCard of ['x'.repeat(65), 'Kay\u0000Cardholder', '   ']) {
+      const body = checkoutBody();
+      const res = await checkout(
+        { ...body, payment: { ...body.payment, nameOnCard } } as Body,
+        newKey(),
+      );
+      expect(res.status, nameOnCard).toBe(400);
+    }
+    expect(t.gateway.charges).toHaveLength(1);
+  });
+
+  it('M1: a repeat after a lost answer sends the FIRST name, even if retyped (no 422)', async () => {
+    let calls = 0;
+    t.gateway.onCharge = () => {
+      calls += 1;
+      if (calls === 1) throw new GatewayUnknownOutcomeError('createTransaction', 'network error');
+      return t.gateway.approve();
+    };
+    const body = checkoutBody();
+    const key = newKey();
+    const first = { ...body, payment: { ...body.payment, nameOnCard: 'Kay Cardholder' } } as Body;
+    expect((await checkout(first, key)).status).toBe(503);
+
+    t.clock.advance(LOOKUP_DELAY_MS + 1000);
+    const retyped = {
+      ...body,
+      payment: {
+        opaqueData: { ...body.payment.opaqueData, dataValue: 'test-nonce-retry' },
+        nameOnCard: 'KAY CARDHOLDER',
+      },
+    } as Body;
+    expect((await checkout(retyped, key)).status).toBe(201);
+    // The same invoice and the same billing name: Authorize.Net's duplicate check still matches.
+    expect(t.gateway.charges).toHaveLength(2);
+    expect(
+      t.gateway.charges.map((c) => [c.invoiceNumber, c.billTo.firstName, c.billTo.lastName]),
+    ).toEqual([
+      [t.gateway.charges[0]!.invoiceNumber, 'Kay', 'Cardholder'],
+      [t.gateway.charges[0]!.invoiceNumber, 'Kay', 'Cardholder'],
+    ]);
+  });
+
+  it('one word: all of it is the last name', () => {
+    const member = { firstName: 'Avery', lastName: 'Lane' };
+    expect(billToName('Cher', member)).toEqual({ firstName: '', lastName: 'Cher' });
+    expect(billToName(undefined, member)).toEqual(member);
   });
 });
