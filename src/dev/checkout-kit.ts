@@ -59,6 +59,7 @@ Billing ZIP <b>46282</b> = decline. Never enter real card or personal data.</p>
   <label>ZIP <input id="zip" value="78701" required></label>
 </fieldset>
 <fieldset><legend>Card (goes to Authorize.Net only)</legend>
+  <label>Name on card <input id="cardName" value="Kay Cardholder" maxlength="64" autocomplete="off"></label>
   <label>Card number <input id="cardNumber" value="4111111111111111" autocomplete="off"></label>
   <label>Exp. month (MM) <input id="expMonth" value="12" maxlength="2"></label>
   <label>Exp. year (YYYY) <input id="expYear" value="2030" maxlength="4"></label>
@@ -117,6 +118,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
   </p>
 </fieldset>
 <fieldset><legend>Update card (goes to Authorize.Net only)</legend>
+  <label>Name on card <input id="newCardName" value="Kay Cardholder" maxlength="64" autocomplete="off"></label>
   <label>Card number <input id="newCardNumber" value="5424000000000015" autocomplete="off"></label>
   <label>Exp. month (MM) <input id="newExpMonth" value="11" maxlength="2"></label>
   <label>Exp. year (YYYY) <input id="newExpYear" value="2031" maxlength="4"></label>
@@ -174,6 +176,8 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
   $('email').value = 'sandbox.tester+' + Date.now() + '@example.com';
 
   let config;
+  // K10: the name on the card goes inside Accept.js's card data (as the Framer components do).
+  const withName = (card, name) => (name.trim() ? Object.assign(card, { fullName: name.trim().slice(0, 64) }) : card);
   fetch('/v1/config/public').then((r) => r.json()).then((c) => {
     config = c;
     if (!c.authorizeNet) { out('Payments are off (PAYMENTS_ENABLED=false): no card form.'); return; }
@@ -189,7 +193,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
     out('Tokenizing the card with Accept.js…');
     Accept.dispatchData({
       authData: { clientKey: config.authorizeNet.clientKey, apiLoginID: config.authorizeNet.apiLoginId },
-      cardData: { cardNumber: $('cardNumber').value.replace(/\\s/g, ''), month: $('expMonth').value, year: $('expYear').value, cardCode: $('cardCode').value },
+      cardData: withName({ cardNumber: $('cardNumber').value.replace(/\\s/g, ''), month: $('expMonth').value, year: $('expYear').value, cardCode: $('cardCode').value }, $('cardName').value),
     }, async (response) => {
       if (response.messages.resultCode === 'Error') { out({ acceptJsError: response.messages.message }); return; }
       out('Nonce received. Calling POST /v1/checkout…');
@@ -244,7 +248,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
     $('accountOut').textContent = 'Tokenizing the new card with Accept.js…';
     Accept.dispatchData({
       authData: { clientKey: config.authorizeNet.clientKey, apiLoginID: config.authorizeNet.apiLoginId },
-      cardData: { cardNumber: $('newCardNumber').value.replace(/\\s/g, ''), month: $('newExpMonth').value, year: $('newExpYear').value, cardCode: $('newCardCode').value },
+      cardData: withName({ cardNumber: $('newCardNumber').value.replace(/\\s/g, ''), month: $('newExpMonth').value, year: $('newExpYear').value, cardCode: $('newCardCode').value }, $('newCardName').value),
     }, (response) => {
       if (response.messages.resultCode === 'Error') { $('accountOut').textContent = JSON.stringify({ acceptJsError: response.messages.message }, null, 2); return; }
       account('PUT', '/v1/me/payment-method', { opaqueData: response.opaqueData });

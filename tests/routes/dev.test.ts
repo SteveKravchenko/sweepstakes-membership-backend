@@ -54,6 +54,10 @@ describe('sandbox checkout kit (M1.9), local development', () => {
     expect(html).toContain("'/v1/me/payment-method'");
     expect(html).toContain("'/dev/tools/make-due'");
     expect(html).toContain("'/v1/waitlist'");
+    // K10: the name on the card goes inside Accept.js's card data, on both card forms.
+    expect(html).toContain('id="cardName"');
+    expect(html).toContain('id="newCardName"');
+    expect(html.split('withName({').length - 1).toBe(2);
     // The page never posts card data to our API: only the nonce.
     expect(html).toContain('payment: { opaqueData: response.opaqueData }');
     // The login section uses the real endpoints (D40) and reads the token from the #fragment.
