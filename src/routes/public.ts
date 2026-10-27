@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import type { AppDeps } from '../create-app.js';
+import { anetKeys } from '../config/env.js';
 import { getCurrentSweepstakes, listActiveTiers } from '../db/queries/catalog.js';
 import { isEnrollmentOpen } from '../domain/eligibility/index.js';
 import { buildTierPlans, monthsInWindow } from '../domain/plans/index.js';
@@ -51,13 +52,17 @@ export function publicRoutes({ db, clock, config }: AppDeps): Hono {
         drawDate: s.drawDate,
         perPersonCap: s.perPersonCap,
       },
-      enrollmentOpen: isEnrollmentOpen(s, now, config.ENROLLMENT_FORCE_OPEN),
-      authorizeNet: {
-        environment: config.ANET_ENV,
-        apiLoginId: config.ANET_API_LOGIN_ID,
-        clientKey: config.ANET_PUBLIC_CLIENT_KEY,
-        acceptJsUrl: ACCEPT_JS_URL[config.ANET_ENV],
-      },
+      // Payments off (D68): nothing to buy, no card form.
+      enrollmentOpen:
+        config.PAYMENTS_ENABLED && isEnrollmentOpen(s, now, config.ENROLLMENT_FORCE_OPEN),
+      authorizeNet: config.PAYMENTS_ENABLED
+        ? {
+            environment: config.ANET_ENV,
+            apiLoginId: anetKeys(config).apiLoginId,
+            clientKey: anetKeys(config).publicClientKey,
+            acceptJsUrl: ACCEPT_JS_URL[config.ANET_ENV],
+          }
+        : null,
       supportEmail: SUPPORT_EMAIL,
     });
   });

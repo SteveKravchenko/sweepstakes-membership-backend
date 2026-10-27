@@ -1,0 +1,2 @@
+ALTER TABLE "app"."staging_mailbox" DROP CONSTRAINT "staging_mailbox_template";--> statement-breakpoint
+ALTER TABLE "app"."staging_mailbox" ADD CONSTRAINT "staging_mailbox_template" CHECK ("app"."staging_mailbox"."template" in ('password_set', 'password_reset', 'receipt', 'payment_failed', 'renewal_reminder', 'cancellation', 'card_updated', 'plan_changed', 'vip_confirmed', 'waitlist_notice'));

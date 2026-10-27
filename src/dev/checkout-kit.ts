@@ -59,6 +59,7 @@ Billing ZIP <b>46282</b> = decline. Never enter real card or personal data.</p>
   <label>ZIP <input id="zip" value="78701" required></label>
 </fieldset>
 <fieldset><legend>Card (goes to Authorize.Net only)</legend>
+  <label>Name on card <input id="cardName" value="Kay Cardholder" maxlength="64" autocomplete="off"></label>
   <label>Card number <input id="cardNumber" value="4111111111111111" autocomplete="off"></label>
   <label>Exp. month (MM) <input id="expMonth" value="12" maxlength="2"></label>
   <label>Exp. year (YYYY) <input id="expYear" value="2030" maxlength="4"></label>
@@ -117,6 +118,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
   </p>
 </fieldset>
 <fieldset><legend>Update card (goes to Authorize.Net only)</legend>
+  <label>Name on card <input id="newCardName" value="Kay Cardholder" maxlength="64" autocomplete="off"></label>
   <label>Card number <input id="newCardNumber" value="5424000000000015" autocomplete="off"></label>
   <label>Exp. month (MM) <input id="newExpMonth" value="11" maxlength="2"></label>
   <label>Exp. year (YYYY) <input id="newExpYear" value="2031" maxlength="4"></label>
@@ -135,7 +137,8 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
 
 <h2>Test tools (sandbox only, M2.7)</h2>
 <p class="warn"><b>Run billing now</b> charges the sandbox renewals that are due, and only exists when
-<code>BILLING_RUN_ENABLED=true</code>. <b>Make renewal due today</b> moves that member's billing date to today.</p>
+<code>BILLING_RUN_ENABLED=true</code>. <b>Make renewal due today</b> moves that member's billing date to today.
+<b>Due in 5 days</b> (monthly) or <b>Due in 30 days</b> (annual) moves it ahead so the renewal reminder email is due now (sent by the email job within 5 minutes; only while renewal charges are on).</p>
 <fieldset><legend>One member</legend>
   <label>Member email <input id="toolEmail" type="email"></label>
   <label>Entries as of <input id="asOf" type="date" value="2027-07-08"></label>
@@ -143,7 +146,17 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
     <button type="button" id="inspect">Inspect</button>
     <button type="button" id="preview">Entries preview</button>
     <button type="button" id="makeDue">Make renewal due today</button>
+    <button type="button" id="makeDue5">Due in 5 days (monthly reminder)</button>
+    <button type="button" id="makeDue30">Due in 30 days (annual reminder)</button>
   </p>
+</fieldset>
+<fieldset><legend>Demo member for the member pages (M3)</legend>
+  <p>Creates a fictional member paid from Apr 1, 2027 up to the "Entries as of" date above (no card, no email), so the dashboard shows real numbers. Then log in with "Forgot password" and the test mailbox.</p>
+  <label>Email <input id="demoEmail" type="email"></label>
+  <label>Plan <select id="demoTier"><option>explorer</option><option selected>patron</option><option>ambassador</option></select></label>
+  <label>Billing <select id="demoPeriod"><option selected>monthly</option><option>annual</option></select></label>
+  <label><input id="demoVip" type="checkbox" checked> Early Bird VIP</label>
+  <p><button type="button" id="demoCreate">Create demo member</button></p>
 </fieldset>
 <fieldset><legend>Whole system</legend>
   <p>
@@ -163,8 +176,11 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
   $('email').value = 'sandbox.tester+' + Date.now() + '@example.com';
 
   let config;
+  // K10: the name on the card goes inside Accept.js's card data (as the Framer components do).
+  const withName = (card, name) => (name.trim() ? Object.assign(card, { fullName: name.trim().slice(0, 64) }) : card);
   fetch('/v1/config/public').then((r) => r.json()).then((c) => {
     config = c;
+    if (!c.authorizeNet) { out('Payments are off (PAYMENTS_ENABLED=false): no card form.'); return; }
     const s = document.createElement('script');
     s.src = c.authorizeNet.acceptJsUrl;
     s.charset = 'utf-8';
@@ -177,7 +193,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
     out('Tokenizing the card with Accept.js…');
     Accept.dispatchData({
       authData: { clientKey: config.authorizeNet.clientKey, apiLoginID: config.authorizeNet.apiLoginId },
-      cardData: { cardNumber: $('cardNumber').value.replace(/\\s/g, ''), month: $('expMonth').value, year: $('expYear').value, cardCode: $('cardCode').value },
+      cardData: withName({ cardNumber: $('cardNumber').value.replace(/\\s/g, ''), month: $('expMonth').value, year: $('expYear').value, cardCode: $('cardCode').value }, $('cardName').value),
     }, async (response) => {
       if (response.messages.resultCode === 'Error') { out({ acceptJsError: response.messages.message }); return; }
       out('Nonce received. Calling POST /v1/checkout…');
@@ -232,7 +248,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
     $('accountOut').textContent = 'Tokenizing the new card with Accept.js…';
     Accept.dispatchData({
       authData: { clientKey: config.authorizeNet.clientKey, apiLoginID: config.authorizeNet.apiLoginId },
-      cardData: { cardNumber: $('newCardNumber').value.replace(/\\s/g, ''), month: $('newExpMonth').value, year: $('newExpYear').value, cardCode: $('newCardCode').value },
+      cardData: withName({ cardNumber: $('newCardNumber').value.replace(/\\s/g, ''), month: $('newExpMonth').value, year: $('newExpYear').value, cardCode: $('newCardCode').value }, $('newCardName').value),
     }, (response) => {
       if (response.messages.resultCode === 'Error') { $('accountOut').textContent = JSON.stringify({ acceptJsError: response.messages.message }, null, 2); return; }
       account('PUT', '/v1/me/payment-method', { opaqueData: response.opaqueData });
@@ -252,8 +268,15 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
   $('inspect').onclick = () => tool('GET', '/dev/tools/inspect?email=' + encodeURIComponent(toolEmail()));
   $('preview').onclick = () => tool('GET', '/dev/tools/entries-preview?email=' + encodeURIComponent(toolEmail()) + '&asOf=' + $('asOf').value);
   $('makeDue').onclick = () => tool('POST', '/dev/tools/make-due', { email: toolEmail() });
+  $('makeDue5').onclick = () => tool('POST', '/dev/tools/make-due', { email: toolEmail(), inDays: 5 });
+  $('makeDue30').onclick = () => tool('POST', '/dev/tools/make-due', { email: toolEmail(), inDays: 30 });
   $('runBilling').onclick = () => { if (confirm('Charge the due sandbox renewals now?')) tool('POST', '/dev/tools/run-billing', {}); };
   $('runReconcile').onclick = () => tool('POST', '/dev/tools/run-reconcile', {});
+  $('demoEmail').value = 'demo.member+' + Date.now() + '@example.com';
+  $('demoCreate').onclick = () => tool('POST', '/dev/tools/demo-member', {
+    email: $('demoEmail').value, tier: $('demoTier').value, period: $('demoPeriod').value,
+    vip: $('demoVip').checked, asOf: $('asOf').value,
+  });
 
   // Opened from an emailed link: /reset-password redirects here and the browser keeps the
   // #token=… fragment. Read it, then clear it from the address bar (as the real page must).

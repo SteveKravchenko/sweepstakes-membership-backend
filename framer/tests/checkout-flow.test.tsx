@@ -1,0 +1,384 @@
+// @vitest-environment happy-dom
+/**
+ * The Checkout component in a (simulated) browser: never charged twice (T26, review of D67 H1).
+ * The real component, with the API and Accept.js replaced: an unknown answer pins the request
+ * and the key; a failed card check, a rate limit, a reload never free them; only success or
+ * proof of no charge (declined) does. Also: the plan pickers wait while pending, and every
+ * copy of ResetPassword gets the token. Synthetic data only.
+ */
+import type { ComponentType } from 'react';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import CardUpdate from '../components/CardUpdate.tsx';
+import Checkout from '../components/Checkout.tsx';
+import { withPickPatron } from '../components/CheckoutOverrides.tsx';
+import ResetPassword from '../components/ResetPassword.tsx';
+import { LOCKED_NOTE, PENDING_STORAGE_KEY } from '../components/VfgCore.tsx';
+import { checkoutLocked, checkoutPlan } from '../components/VfgUi.tsx';
+import { setRenderTarget } from './framer-stub.ts';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const API = 'https://api.test';
+const API_OFF = 'https://api-payments-off.test';
+const CONFIG = {
+  sweepstakes: {
+    code: 'q2-2027',
+    name: 'Q2 2027 Sweepstakes',
+    drawDate: '2027-07-14',
+    perPersonCap: 350,
+  },
+  enrollmentOpen: true,
+  authorizeNet: {
+    environment: 'sandbox',
+    apiLoginId: 'test-login',
+    clientKey: 'test-client-key',
+    acceptJsUrl: 'https://jstest.authorize.net/v1/Accept.js',
+  },
+  supportEmail: 'support@voyageforgood.org',
+};
+const variant = (cents: number, unit: string) => ({
+  priceCents: cents,
+  price: `$${cents / 100}.00`,
+  priceLabel: `$${cents / 100}.00 / ${unit}`,
+  billingLine: '',
+  autoRenewLine: '',
+});
+const PLANS = {
+  currency: 'USD',
+  sweepstakes: 'q2-2027',
+  tiers: [
+    ['explorer', 'Explorer', 1000, 10000],
+    ['patron', 'Patron', 2500, 25000],
+    ['ambassador', 'Ambassador', 5000, 50000],
+  ].map(([code, name, m, a]) => ({
+    code,
+    name,
+    entriesPerMonth: 10,
+    earlyBirdEntriesPerMonth: 20,
+    annualBonus: 10,
+    maxEntriesViaMembership: 70,
+    plans: { monthly: variant(m as number, 'month'), annual: variant(a as number, 'year') },
+  })),
+};
+const ACTIVE = {
+  status: 'active',
+  membership: {
+    tier: 'patron',
+    tierName: 'Patron',
+    billingPeriod: 'monthly',
+    priceCents: 2500,
+    currentPeriodEndAt: '2027-05-10T05:00:00.000Z',
+    nextBillingDate: '2027-05-10',
+  },
+  emailVerified: false,
+};
+
+const json = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+const apiError = (status: number, code: string, message = code) =>
+  json(status, { error: { code, message } });
+
+let sent: { path: string; key: string | null; body: Record<string, unknown> }[] = [];
+let answers: (() => Response)[] = [];
+let accept: ({ ok: true } | { ok: false; code: string })[] = [];
+let nonce = 0;
+let dispatched = 0;
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2027-04-10T17:00:00Z'));
+  setRenderTarget('PREVIEW');
+  sent = [];
+  answers = [];
+  accept = [];
+  window.sessionStorage.clear();
+  checkoutLocked.set(false);
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((input: string | URL, init: RequestInit = {}) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/v1/config/public') {
+        // The live server with payments off (D68): nothing to buy, no card form.
+        const off = url.origin === API_OFF;
+        return Promise.resolve(
+          json(200, off ? { ...CONFIG, enrollmentOpen: false, authorizeNet: null } : CONFIG),
+        );
+      }
+      if (url.pathname === '/v1/plans') return Promise.resolve(json(200, PLANS));
+      if (url.pathname === '/v1/me/subscription') {
+        return Promise.resolve(json(200, { subscription: null }));
+      }
+      const headers = (init.headers ?? {}) as Record<string, string>;
+      sent.push({
+        path: url.pathname,
+        key: headers['Idempotency-Key'] ?? null,
+        body: JSON.parse(typeof init.body === 'string' ? init.body : '{}') as Record<
+          string,
+          unknown
+        >,
+      });
+      const next = answers.shift();
+      // No answer queued: the request never got an answer (timeout, dropped connection).
+      return next ? Promise.resolve(next()) : Promise.reject(new TypeError('Failed to fetch'));
+    }),
+  );
+  (window as unknown as { Accept: unknown }).Accept = {
+    dispatchData: (_data: unknown, callback: (r: unknown) => void) => {
+      dispatched += 1;
+      const next = accept.shift() ?? { ok: true };
+      callback(
+        next.ok
+          ? {
+              opaqueData: {
+                dataDescriptor: 'COMMON.ACCEPT.INAPP.PAYMENT',
+                dataValue: `nonce-${++nonce}`,
+              },
+              messages: { resultCode: 'Ok', message: [] },
+            }
+          : { messages: { resultCode: 'Error', message: [{ code: next.code, text: 'x' }] } },
+      );
+    },
+  };
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  setRenderTarget('CANVAS');
+});
+
+async function settle(ms = 1000) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+async function mount(node: React.ReactNode) {
+  await act(async () => {
+    root.render(node);
+    await Promise.resolve();
+  });
+  await settle();
+}
+
+const field = (name: string) =>
+  container.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-field="${name}"]`)!;
+
+async function type(name: string, value: string) {
+  const el = field(name);
+  const proto =
+    el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(el, value);
+    el.dispatchEvent(
+      new Event(el instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }),
+    );
+    await Promise.resolve();
+  });
+}
+
+async function fillCard() {
+  await type('nameOnCard', 'Avery Lane');
+  await type('cardNumber', '4111111111111111');
+  await type('expiry', '1230');
+  await type('cvc', '123');
+}
+
+async function fill(email = 'flow.buyer@example.com') {
+  await type('email', email);
+  await type('firstName', 'Avery');
+  await type('lastName', 'Lane');
+  await type('dob', '06/15/1985');
+  await type('phone', '(512) 555-0142');
+  await type('addressLine1', '1 Test St');
+  await type('city', 'Austin');
+  await type('state', 'TX');
+  await type('zip', '78701');
+  await fillCard();
+  for (const box of ['termsRulesRefund', 'ageResidency', 'recurringAuth']) {
+    await act(async () => {
+      (field(box) as HTMLInputElement).click();
+      await Promise.resolve();
+    });
+  }
+}
+
+/** One press of BECOME A MEMBER, then time passes (the automatic retries wait up to 29 s). */
+async function press() {
+  await act(async () => {
+    container
+      .querySelector('form')!
+      .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await Promise.resolve();
+  });
+  await settle(40_000);
+}
+
+const checkouts = () => sent.filter((r) => r.path === '/v1/checkout');
+const page = () => container.textContent ?? '';
+const without = (body: Record<string, unknown>) => ({ ...body, payment: undefined });
+
+describe('Checkout: never charged twice', () => {
+  it('path A: unknown answer, then the card check fails → still the same key and request', async () => {
+    await mount(<Checkout server="custom" customServer={API} />);
+    await fill();
+    await press();
+    expect(checkouts()).toHaveLength(5); // the first press retries on its own
+    const key = checkouts()[0]!.key;
+    expect(new Set(checkouts().map((r) => r.key))).toEqual(new Set([key]));
+    expect(page()).toContain('We could not confirm your payment yet');
+    expect(page()).toContain(LOCKED_NOTE);
+    expect((field('email') as HTMLInputElement).disabled).toBe(true);
+    expect(window.sessionStorage.getItem(PENDING_STORAGE_KEY)).toContain(key);
+
+    accept.push({ ok: false, code: 'E_WC_21' }); // Accept.js unavailable on the next press
+    await press();
+    expect(checkouts()).toHaveLength(5); // nothing sent
+    expect((field('email') as HTMLInputElement).disabled).toBe(true);
+    expect(page()).toContain(LOCKED_NOTE);
+
+    answers.push(() => json(201, ACTIVE));
+    await press();
+    const last = checkouts().at(-1)!;
+    expect(last.key).toBe(key);
+    expect(without(last.body)).toEqual(without(checkouts()[0]!.body));
+    expect(page()).toContain('Welcome to Voyage for Good!');
+    expect(window.sessionStorage.getItem(PENDING_STORAGE_KEY)).toBeNull();
+    expect(checkoutLocked.get()).toBe(false);
+  });
+
+  it('path B: rate limited while pinned keeps the key (one request per later press); declined frees it', async () => {
+    await mount(<Checkout server="custom" customServer={API} />);
+    await fill();
+    await press();
+    const key = checkouts()[0]!.key;
+
+    answers.push(() => apiError(429, 'RATE_LIMITED', 'Too many attempts.'));
+    await press();
+    expect(checkouts()).toHaveLength(6); // one request, no burst
+    expect(checkouts()[5]!.key).toBe(key);
+    expect((field('email') as HTMLInputElement).disabled).toBe(true);
+
+    answers.push(() => apiError(402, 'CARD_DECLINED', 'Your card was declined.'));
+    await press();
+    expect(checkouts()[6]!.key).toBe(key);
+    expect((field('email') as HTMLInputElement).disabled).toBe(false); // nothing charged: free again
+    expect(page()).toContain('Your card was declined.');
+
+    await fillCard();
+    answers.push(() => json(201, ACTIVE));
+    await press();
+    expect(checkouts().at(-1)!.key).not.toBe(key); // a new purchase, new key
+  });
+
+  it('a reload keeps the pinned purchase: the same request and key, details locked', async () => {
+    await mount(<Checkout server="custom" customServer={API} />);
+    await fill('reload.buyer@example.com');
+    await press();
+    const key = checkouts()[0]!.key;
+    // Reload: a new page (module state is fresh; only this tab's storage remains).
+    act(() => root.unmount());
+    checkoutLocked.set(false);
+    root = createRoot(container);
+    await mount(<Checkout server="custom" customServer={API} />);
+    expect((field('email') as HTMLInputElement).value).toBe('reload.buyer@example.com');
+    expect((field('email') as HTMLInputElement).disabled).toBe(true);
+    expect(page()).toContain('We are still checking your earlier payment');
+
+    await fillCard();
+    answers.push(() => json(201, ACTIVE));
+    await press();
+    expect(checkouts().at(-1)!.key).toBe(key);
+    expect((checkouts().at(-1)!.body.member as { email: string }).email).toBe(
+      'reload.buyer@example.com',
+    );
+  });
+
+  it('the plan pickers wait while a purchase is pending', async () => {
+    const Chip = (p: Record<string, unknown>) => (
+      <button type="button" onClick={p.onClick as () => void}>
+        Patron
+      </button>
+    );
+    const Pick = withPickPatron(Chip as ComponentType<Record<string, unknown>>);
+    await mount(<Pick />);
+    checkoutPlan.set({ tier: 'explorer', period: 'monthly' });
+    checkoutLocked.set(true);
+    await act(async () => {
+      container.querySelector('button')!.click();
+      await Promise.resolve();
+    });
+    expect(checkoutPlan.get().tier).toBe('explorer');
+    checkoutLocked.set(false);
+    await act(async () => {
+      container.querySelector('button')!.click();
+      await Promise.resolve();
+    });
+    expect(checkoutPlan.get().tier).toBe('patron');
+  });
+});
+
+describe('Checkout on the live server with payments off (D68)', () => {
+  it('says enrollment is not open; pressing the button sends nothing and loads no card form', async () => {
+    await mount(<Checkout server="custom" customServer={API_OFF} />);
+    expect(page()).toContain('Membership enrollment is not open right now.');
+    await fill();
+    const before = dispatched;
+    await press();
+    expect(checkouts()).toHaveLength(0);
+    expect(dispatched).toBe(before);
+  });
+
+  it('the card update says card changes are not available, with no card form', async () => {
+    await mount(<CardUpdate server="custom" customServer={API_OFF} />);
+    expect(page()).toContain('Card changes are not available right now');
+    expect(container.querySelector('[data-field="cardNumber"]')).toBeNull();
+  });
+});
+
+describe('ResetPassword: every copy on the page gets the token (Framer breakpoints)', () => {
+  it('the token is read once, removed from the address, and sent by any copy', async () => {
+    const token = '0b9c6f1e-2c4d-4c55-9a1b-1c2d3e4f5a6b.secretPart_123';
+    window.history.replaceState(null, '', `/reset-password#token=${token}`);
+    await mount(
+      <>
+        <ResetPassword server="custom" customServer={API} />
+        <ResetPassword server="custom" customServer={API} />
+      </>,
+    );
+    expect(window.location.hash).toBe('');
+    expect(container.querySelectorAll('form')).toHaveLength(2);
+    expect(page()).not.toContain('This link has expired');
+
+    const second = container.querySelectorAll('form')[1]!;
+    const inputs = second.querySelectorAll<HTMLInputElement>('input');
+    for (const input of inputs) {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+          input,
+          'a long new password 42',
+        );
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        await Promise.resolve();
+      });
+    }
+    answers.push(() => apiError(400, 'INVALID_LINK', 'This link is no longer valid.'));
+    await act(async () => {
+      second.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
+    await settle();
+    const reset = sent.find((r) => r.path === '/v1/auth/password/reset')!;
+    expect(reset.body.token).toBe(token);
+    expect(page()).toContain('This link has expired or was already used');
+  });
+});

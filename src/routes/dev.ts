@@ -1,13 +1,17 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { eq } from 'drizzle-orm';
 import { Hono, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
-import type { AppConfig } from '../config/env.js';
+import { sitePage, type AppConfig } from '../config/env.js';
 import type { AppDeps } from '../create-app.js';
+import { outbox } from '../db/schema.js';
 import { checkoutKitHtml } from '../dev/checkout-kit.js';
+import { createDemoMember } from '../dev/demo-member.js';
 import { mailboxHtml } from '../dev/mailbox.js';
-import { inspectMember, makeRenewalDueToday, previewEntries } from '../dev/tools.js';
+import { inspectMember, makeRenewalDue, previewEntries } from '../dev/tools.js';
 import { reconcile } from '../domain/billing/reconcile.js';
 import { runBilling, loadBillingPolicy } from '../domain/billing/renewals.js';
+import { queueRenewalReminders } from '../domain/email/worker.js';
 import { processEntryJobs } from '../domain/entries/ledger.js';
 import { hit, overLimit, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit.js';
 import { clientIp, csrfGuard, readJson } from '../http/index.js';
@@ -110,10 +114,43 @@ export function devRoutes(deps: AppDeps, mode: TestPagesMode): Hono {
     return c.json(await previewEntries(ledgerDepsFrom(deps), emailQuery(c.req.query('email')), at));
   });
 
-  const emailBody = z.object({ email: z.string().min(3).max(254) });
+  // inDays 5 = the renewal reminder is due now (M3 staging demo). The reminder promises a
+  // charge, so like the real one it is only queued while renewal charges are on.
+  const makeDueBody = z.object({
+    email: z.string().min(3).max(254),
+    inDays: z.number().int().min(0).max(31).default(0),
+  });
   routes.post('/dev/tools/make-due', async (c) => {
-    const { email } = await readJson(c, emailBody);
-    return c.json(await makeRenewalDueToday(deps, email));
+    const { email, inDays } = await readJson(c, makeDueBody);
+    const moved = await makeRenewalDue(deps, email, inDays);
+    if (inDays === 0) return c.json(moved);
+    if (!deps.config.BILLING_RUN_ENABLED) return c.json({ ...moved, reminder: 'off' });
+    // Reminders go out 5 days before monthly charges and 30 days before annual ones (D69).
+    const key = `email.renewal_reminder:${moved.membershipId}:${moved.nextBillingDate}`;
+    const queued = async () =>
+      (
+        await deps.db
+          .select({ id: outbox.id })
+          .from(outbox)
+          .where(eq(outbox.dedupeKey, key))
+          .limit(1)
+      ).length > 0;
+    if (await queued()) return c.json({ ...moved, reminder: 'already_queued' });
+    await queueRenewalReminders(deps.db, deps.clock.now());
+    return c.json({ ...moved, reminder: (await queued()) ? 'queued' : 'not_in_window' });
+  });
+
+  // M3: a member with paid April–June 2027 months, so the member pages show real numbers.
+  const demoBody = z.object({
+    email: z.string().trim().max(254).pipe(z.email('must be a valid email address')),
+    tier: z.string().min(1).max(40),
+    period: z.enum(['monthly', 'annual']),
+    vip: z.boolean().default(false),
+    asOf: z.string().refine(isValidDate, 'must be YYYY-MM-DD'),
+  });
+  routes.post('/dev/tools/demo-member', async (c) => {
+    const input = await readJson(c, demoBody);
+    return c.json(await createDemoMember(deps, input), 201);
   });
 
   // The same runs as the cron routes, without handing out CRON_SECRET. The billing run charges
@@ -137,6 +174,9 @@ export function devRoutes(deps: AppDeps, mode: TestPagesMode): Hono {
   });
 
   routes.post('/dev/tools/run-reconcile', async (c) => {
+    if (!deps.config.PAYMENTS_ENABLED) {
+      throw new ApiError(409, 'MEMBERSHIP_STATE', 'Payments are off: nothing to reconcile.');
+    }
     const report = await reconcile(eventDepsFrom(deps));
     const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 15_000 });
     return c.json({ report, entries });
@@ -144,14 +184,14 @@ export function devRoutes(deps: AppDeps, mode: TestPagesMode): Hono {
 
   if (mode === 'staging') {
     const mailbox = new StagingMailbox(deps.db, deps.clock);
-    const siteUrl = deps.config.SITE_URL ?? deps.config.ALLOWED_ORIGINS[0]!;
+    const pageUrl = sitePage(deps.config, 'resetPassword');
     routes.get('/dev/mailbox', async (c) => {
       // No scripts on this page at all.
       c.header(
         'Content-Security-Policy',
         "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       );
-      return c.html(mailboxHtml(await mailbox.recent(), siteUrl));
+      return c.html(mailboxHtml(await mailbox.recent(), pageUrl));
     });
   }
 

@@ -26,7 +26,8 @@ export function webhookRoutes(deps: AppDeps): Hono {
   // Mounted under /v1: the path is ANET_WEBHOOK_PATH, which the nightly check expects.
   routes.post(ANET_WEBHOOK_PATH.replace(/^\/v1/, ''), async (c) => {
     const key = deps.config.ANET_SIGNATURE_KEY;
-    if (!key) throw new ApiError(404, 'NOT_FOUND', 'Not found');
+    // Payments off (D68): nothing to notify about, and nothing could process it.
+    if (!key || !deps.config.PAYMENTS_ENABLED) throw new ApiError(404, 'NOT_FOUND', 'Not found');
     const raw = new Uint8Array(await c.req.arrayBuffer());
     if (!verifyAnetSignature(raw, c.req.header('X-ANET-Signature'), key)) {
       log.warn('Webhook refused: bad or missing signature');

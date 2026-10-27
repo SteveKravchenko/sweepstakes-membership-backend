@@ -442,3 +442,28 @@ describe('CSRF and request hygiene (REQ-AUTH-3)', () => {
     expect(await res.json()).toMatchObject({ error: { code: 'VALIDATION' } });
   });
 });
+
+describe("password links open the configured page (staging: Kirill's test copy, M3.3)", () => {
+  it('the emailed link is SITE_URL + RESET_PASSWORD_PATH, with the token after #', async () => {
+    const other = await createTestApp({
+      now: BASE_TIME,
+      env: { SITE_URL: TEST_ORIGIN, RESET_PASSWORD_PATH: '/reset-password-test' },
+    });
+    try {
+      const member = await insertMember(other.db, other.config, {});
+      const res = await postJson(
+        other.app,
+        '/v1/auth/password/forgot',
+        { email: member.email },
+        freshIp(),
+      );
+      expect(res.status).toBe(202);
+      const url = new URL(other.mailer.lastPasswordLink()!.url);
+      expect(`${url.origin}${url.pathname}`).toBe(`${TEST_ORIGIN}/reset-password-test`);
+      expect(url.search).toBe('');
+      expect(url.hash).toMatch(/^#token=/);
+    } finally {
+      await other.pg.close();
+    }
+  });
+});

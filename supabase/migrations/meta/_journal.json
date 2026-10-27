@@ -127,6 +127,20 @@
       "when": 1792377754631,
       "tag": "20261019024234_eb_lost_doubling",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1792489749471,
+      "tag": "20261020094909_staging_mailbox_all_emails",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1793076882004,
+      "tag": "20261027045441_dashboard_prize_card",
+      "breakpoints": true
     }
   ]
 }

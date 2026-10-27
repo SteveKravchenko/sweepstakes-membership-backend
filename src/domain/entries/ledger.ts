@@ -386,6 +386,23 @@ export async function recomputeEntries(
         })),
       );
     }
+    // REQ-MAIL-5: the VIP confirmation, once per member and sweepstakes, when VIP first applies
+    // (matched and the email confirmed) before the end. The email worker sends it (M3.2).
+    if (
+      result.vip.verified &&
+      (result.vip.state === 'pending' || result.vip.state === 'kept') &&
+      result.lines.some((l) => l.source === 'early_bird') && // doubling really applies
+      asOf < result.end
+    ) {
+      await tx
+        .insert(outbox)
+        .values({
+          type: 'email.vip_confirmed',
+          payload: { memberId, sweepstakesId: s.id },
+          dedupeKey: `email.vip_confirmed:${memberId}:${s.id}`,
+        })
+        .onConflictDoNothing({ target: outbox.dedupeKey });
+    }
     return { outcome: 'written', runId: run!.id, result };
   });
 }

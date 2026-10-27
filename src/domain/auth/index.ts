@@ -62,8 +62,8 @@ export interface AuthDeps {
   db: Db;
   mailer: Mailer;
   sessionSecret: Buffer;
-  /** Origin of the website that has the /reset-password page. */
-  siteUrl: string;
+  /** The website's password page that the emailed links open (sitePage, D40). */
+  resetPageUrl: string;
   passwordCost: PasswordCost;
 }
 
@@ -135,15 +135,25 @@ async function issuePasswordLink(
 
   // The token goes in the fragment (#), which browsers never send to servers, analytics or
   // other sites (D40 review). The page reads it and clears it from the address bar.
-  const url = new URL('/reset-password', deps.siteUrl);
+  const url = new URL(deps.resetPageUrl);
   url.hash = `token=${id}.${verifier}`;
-  await deps.mailer.sendPasswordLink({
-    to: member.email,
-    firstName: member.firstName,
-    kind,
-    url: url.toString(),
-    expiresIn: PASSWORD_LINK_TTL[kind].words,
-  });
+  try {
+    await deps.mailer.sendPasswordLink({
+      to: member.email,
+      firstName: member.firstName,
+      kind,
+      url: url.toString(),
+      expiresIn: PASSWORD_LINK_TTL[kind].words,
+    });
+  } catch (error) {
+    // Never delivered: cancel it, so it doesn't block a new link (the queued welcome email
+    // retries with a fresh one, M3.2) and can't be used if it ever surfaced.
+    await deps.db
+      .update(authTokens)
+      .set({ consumedAt: now })
+      .where(and(eq(authTokens.id, id), isNull(authTokens.consumedAt)));
+    throw error;
+  }
 }
 
 /**

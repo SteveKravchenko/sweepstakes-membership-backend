@@ -35,7 +35,7 @@ describe('password emails before Postmark (D40)', () => {
     expect(files[0]).toMatch(/-password-set\.txt$/);
     const content = await readFile(join(dir, 'nested', files[0]!), 'utf8');
     expect(content).toContain('To: test.member@example.com');
-    expect(content).toContain('Subject: Set your Voyage for Good password');
+    expect(content).toContain('Subject: Welcome to Voyage for Good: set your password');
     expect(content).toContain(message.url);
     expect(content).toContain('expires in 7 days');
     expect(lines.join('\n')).not.toContain('secret-token-value');

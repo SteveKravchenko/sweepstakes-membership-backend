@@ -21,7 +21,7 @@ import { latestRun, loadEntryInput, type LedgerDeps } from '../domain/entries/le
 import { normalizeEmail } from '../domain/members/contact.js';
 import { ApiError } from '../lib/errors.js';
 import { log, maskEmail } from '../lib/log.js';
-import { addMonthsClamped, ctToInstant, type Clock } from '../lib/time.js';
+import { addDays, addMonthsClamped, ctToInstant, type Clock } from '../lib/time.js';
 
 async function memberByEmail(db: Db, email: string): Promise<{ id: string; email: string }> {
   const [m] = await db
@@ -185,17 +185,19 @@ export async function previewEntries(deps: LedgerDeps, email: string, asOf: Date
 }
 
 /**
- * Makes the member's renewal due today (CT) so the billing run charges it now: moves the
- * billing anchor so the schedule still adds up (an anchor and cycle count whose due date is
- * today; month ends need more than one cycle, e.g. Oct 31 = Aug 31 + 2 months), and ends the
- * paid period today. Test only: refused while a renewal try is open.
+ * Makes the member's renewal due today (CT), or `inDays` from today, so the billing run charges
+ * it then (and, 5 days ahead, the renewal reminder is due now: M3 staging demo). Moves the
+ * billing anchor so the schedule still adds up (an anchor and cycle count whose due date is the
+ * target day; month ends need more than one cycle, e.g. Oct 31 = Aug 31 + 2 months), and ends
+ * the paid period that day. Test only: refused while a renewal try is open.
  */
-export async function makeRenewalDueToday(
+export async function makeRenewalDue(
   deps: { db: Db; clock: Clock },
   email: string,
+  inDays = 0,
 ): Promise<{ membershipId: string; nextBillingDate: string }> {
   const found = await memberByEmail(deps.db, email);
-  const today = billingDay(deps.clock.now());
+  const today = addDays(billingDay(deps.clock.now()), inDays);
   return deps.db.transaction(async (tx) => {
     const [m] = await tx
       .select()
@@ -246,7 +248,7 @@ export async function makeRenewalDueToday(
           m.currentPeriodStartAt && end <= m.currentPeriodStartAt ? m.currentPeriodEndAt : end,
       })
       .where(eq(memberships.id, m.id));
-    log.warn('TEST TOOL: renewal made due today', { membershipId: m.id, nextBillingDate: today });
+    log.warn('TEST TOOL: renewal date moved', { membershipId: m.id, nextBillingDate: today });
     return { membershipId: m.id, nextBillingDate: today };
   });
 }

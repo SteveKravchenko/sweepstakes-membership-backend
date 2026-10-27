@@ -1,6 +1,7 @@
 /**
- * Outgoing email. Postmark comes in M3; until it is approved (A5, A8) nothing is sent.
- * Real sending only through the Postmark implementation, never from tests.
+ * Outgoing email (M3.2). Every email is rendered by ./templates.ts and sent through a Mailer:
+ * Postmark in staging (its Sandbox server delivers nothing) and production; a file, the staging
+ * test mailbox or memory elsewhere. Real sending only through PostmarkMailer, never from tests.
  */
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -9,6 +10,9 @@ import type { Db } from '../../db/client.js';
 import { stagingMailbox } from '../../db/schema.js';
 import { log } from '../../lib/log.js';
 import type { Clock } from '../../lib/time.js';
+import { renderPasswordLink, type RenderedEmail } from './templates.js';
+
+export type { EmailTemplate, RenderedEmail } from './templates.js';
 
 /**
  * A link to set the first password (after checkout) or to reset a forgotten one (D40).
@@ -23,63 +27,77 @@ export interface PasswordLinkMessage {
   expiresIn: string;
 }
 
-export interface Mailer {
-  sendPasswordLink(message: PasswordLinkMessage): Promise<void>;
+export interface SendResult {
+  /** The provider's message id; null when the email was only captured or logged. */
+  messageId: string | null;
+  /**
+   * What really happened: `sent` to a provider, `captured` (staging test mailbox, dev file) or
+   * only `logged` (no provider). Stored in email_log, so a log never claims a send.
+   */
+  delivery: 'sent' | 'captured' | 'logged';
 }
 
-const template = (message: PasswordLinkMessage) => `password_${message.kind}`;
-
-/** Stand-in until Postmark (M3): records that an email would be sent. Never logs the link. */
-export class LogMailer implements Mailer {
-  sendPasswordLink(message: PasswordLinkMessage): Promise<void> {
-    log.info('Email not sent (no mail provider yet)', {
-      template: template(message),
-      to: message.to,
-    });
-    return Promise.resolve();
+/**
+ * A send that failed. `permanent`: retrying can't help (e.g. the address bounced before);
+ * otherwise the job is retried later. `code` is safe to store: no address, no token.
+ */
+export class EmailSendError extends Error {
+  constructor(
+    readonly permanent: boolean,
+    readonly code: string,
+    message: string,
+    /** Our setup is wrong (token, sender domain, account approval): ALERT at once, keep retrying. */
+    readonly config = false,
+  ) {
+    super(message);
+    this.name = 'EmailSendError';
   }
 }
 
-/** Plain-text body; the M3 templates (Kirill's HTML designs) replace it. */
-function passwordLinkText(message: PasswordLinkMessage): { subject: string; body: string } {
-  const set = message.kind === 'set';
-  return {
-    subject: set ? 'Set your Voyage for Good password' : 'Reset your Voyage for Good password',
-    body: [
-      `Hi ${message.firstName},`,
-      '',
-      set
-        ? 'Welcome to Voyage for Good! Choose a password for your account here:'
-        : 'Someone asked to reset the password for your account. To choose a new one, open:',
-      message.url,
-      '',
-      `This link works once and expires in ${message.expiresIn}.`,
-      set
-        ? "If you didn't buy a membership, please tell us at support@voyageforgood.org."
-        : "If you didn't ask for this, you can ignore this email.",
-    ].join('\n'),
-  };
+export interface Mailer {
+  /** Sends one rendered email. Throws EmailSendError when it couldn't be sent. */
+  send(to: string, email: RenderedEmail): Promise<SendResult>;
+  /** The set/reset-password email (D40), rendered and sent now. */
+  sendPasswordLink(message: PasswordLinkMessage): Promise<void>;
+}
+
+/** The shared part: password emails go through the same templates and `send`. */
+export abstract class BaseMailer implements Mailer {
+  abstract send(to: string, email: RenderedEmail): Promise<SendResult>;
+
+  async sendPasswordLink(message: PasswordLinkMessage): Promise<void> {
+    await this.send(message.to, renderPasswordLink(message));
+  }
+}
+
+/** No mail provider configured: records that an email would be sent. Never logs the body. */
+export class LogMailer extends BaseMailer {
+  send(to: string, email: RenderedEmail): Promise<SendResult> {
+    log.info('Email not sent (no mail provider)', { template: email.template, to });
+    return Promise.resolve({ messageId: null, delivery: 'logged' });
+  }
 }
 
 /**
  * Local development "mail catcher": writes each email to a text file in `dir` (default
- * `.data/dev-mail`, git-ignored) so a tester can log in on their own machine before Postmark
- * exists. Used only when APP_ENV=development (server.ts). Synthetic accounts only.
+ * `.data/dev-mail`, git-ignored) so a tester can log in on their own machine. Used only when
+ * APP_ENV=development (runtime.ts). Synthetic accounts only.
  */
-export class DevFileMailer implements Mailer {
-  constructor(private readonly dir: string) {}
+export class DevFileMailer extends BaseMailer {
+  constructor(private readonly dir: string) {
+    super();
+  }
 
-  async sendPasswordLink(message: PasswordLinkMessage): Promise<void> {
+  async send(to: string, email: RenderedEmail): Promise<SendResult> {
     await mkdir(this.dir, { recursive: true });
-    const name = template(message).replace('_', '-');
-    const file = `${new Date().toISOString().replace(/[:.]/g, '-')}-${name}.txt`;
-    const { subject, body } = passwordLinkText(message);
+    const file = `${new Date().toISOString().replace(/[:.]/g, '-')}-${email.template.replace('_', '-')}.txt`;
     await writeFile(
       join(this.dir, file),
-      [`To: ${message.to}`, `Subject: ${subject}`, '', body, ''].join('\n'),
+      [`To: ${to}`, `Subject: ${email.subject}`, '', email.text, ''].join('\n'),
       'utf8',
     );
-    log.info('Dev email written', { template: template(message), file });
+    log.info('Dev email written', { template: email.template, file });
+    return { messageId: null, delivery: 'captured' };
   }
 }
 
@@ -96,15 +114,17 @@ export interface CapturedMail {
 }
 
 /**
- * Staging "mail catcher" (M1 staging demo): stores each email in `app.staging_mailbox` so the
- * tester reads it on the password-protected /dev/mailbox page. Nothing is sent. Used only when
- * APP_ENV=staging with the staging test pages on (runtime.ts). Never logs the link.
+ * Staging "mail catcher": stores each email (text version) in `app.staging_mailbox` so the
+ * tester reads it on the password-protected /dev/mailbox page. Used only when APP_ENV=staging
+ * with the staging test pages on (runtime.ts). Never logs the body.
  */
-export class StagingMailbox implements Mailer {
+export class StagingMailbox extends BaseMailer {
   constructor(
     private readonly db: Db,
     private readonly clock: Clock,
-  ) {}
+  ) {
+    super();
+  }
 
   /** Deletes emails older than a day: their links may still work, so they mustn't linger. */
   private async prune(now: Date): Promise<void> {
@@ -113,18 +133,18 @@ export class StagingMailbox implements Mailer {
       .where(lt(stagingMailbox.createdAt, new Date(now.getTime() - STAGING_MAIL_KEEP_MS)));
   }
 
-  async sendPasswordLink(message: PasswordLinkMessage): Promise<void> {
+  async send(to: string, email: RenderedEmail): Promise<SendResult> {
     const now = this.clock.now();
-    const { subject, body } = passwordLinkText(message);
     await this.prune(now);
     await this.db.insert(stagingMailbox).values({
-      toEmail: message.to,
-      template: template(message),
-      subject,
-      body,
+      toEmail: to,
+      template: email.template,
+      subject: email.subject,
+      body: email.text,
       createdAt: now,
     });
-    log.info('Staging email captured (not sent)', { template: template(message), to: message.to });
+    log.info('Staging email captured (not sent)', { template: email.template, to });
+    return { messageId: null, delivery: 'captured' };
   }
 
   /** Newest first, only from the last day (older ones are deleted first). */
@@ -141,16 +161,57 @@ export class StagingMailbox implements Mailer {
   }
 }
 
-/** Test double that keeps messages in memory. */
-export class MemoryMailer implements Mailer {
-  readonly passwordLinks: PasswordLinkMessage[] = [];
+/**
+ * Sends through each mailer in turn (staging: the test mailbox first, then Postmark's Sandbox
+ * server). The first provider message id is returned; a failure of any one is thrown.
+ */
+export class CompositeMailer extends BaseMailer {
+  private readonly mailers: Mailer[];
 
-  sendPasswordLink(message: PasswordLinkMessage): Promise<void> {
+  constructor(...mailers: Mailer[]) {
+    super();
+    this.mailers = mailers;
+  }
+
+  async send(to: string, email: RenderedEmail): Promise<SendResult> {
+    let messageId: string | null = null;
+    let delivery: SendResult['delivery'] = 'logged';
+    const rank = { logged: 0, captured: 1, sent: 2 } as const;
+    for (const mailer of this.mailers) {
+      const result = await mailer.send(to, email);
+      messageId ??= result.messageId;
+      if (rank[result.delivery] > rank[delivery]) delivery = result.delivery;
+    }
+    return { messageId, delivery };
+  }
+}
+
+/** Test double that keeps messages in memory; `failNext` makes the next sends throw. */
+export class MemoryMailer extends BaseMailer {
+  readonly passwordLinks: PasswordLinkMessage[] = [];
+  readonly sent: { to: string; email: RenderedEmail }[] = [];
+  readonly failNext: EmailSendError[] = [];
+  #seq = 0;
+
+  send(to: string, email: RenderedEmail): Promise<SendResult> {
+    const failure = this.failNext.shift();
+    if (failure) return Promise.reject(failure);
+    this.sent.push({ to, email });
+    this.#seq += 1;
+    return Promise.resolve({ messageId: `mem-${this.#seq}`, delivery: 'sent' });
+  }
+
+  override async sendPasswordLink(message: PasswordLinkMessage): Promise<void> {
+    await super.sendPasswordLink(message);
     this.passwordLinks.push(message);
-    return Promise.resolve();
   }
 
   lastPasswordLink(): PasswordLinkMessage | undefined {
     return this.passwordLinks.at(-1);
+  }
+
+  /** The emails of one template, oldest first. */
+  ofTemplate(template: RenderedEmail['template']): { to: string; email: RenderedEmail }[] {
+    return this.sent.filter((m) => m.email.template === template);
   }
 }

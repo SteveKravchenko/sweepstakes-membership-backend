@@ -1,0 +1,354 @@
+/**
+ * The Framer code components render (M3.3): every canvas state Kirill styles, the first render
+ * on a live page (no page access during render: Framer pre-renders pages), the exact checkbox
+ * wording, the honeypot, and the property names (renaming one wipes Kirill's settings on every
+ * copy, so a rename must fail here first). Synthetic data only.
+ */
+import type { ComponentType, ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { afterEach, describe, expect, it } from 'vitest';
+import BillingHistory, { paymentRows } from '../components/BillingHistory.tsx';
+import CardUpdate from '../components/CardUpdate.tsx';
+import ChangePassword from '../components/ChangePassword.tsx';
+import Checkout from '../components/Checkout.tsx';
+import { withPlanSummary } from '../components/CheckoutOverrides.tsx';
+import EntryHistory, { entryRows } from '../components/EntryHistory.tsx';
+import ForgotPassword from '../components/ForgotPassword.tsx';
+import LoginForm from '../components/LoginForm.tsx';
+import ManageSubscription from '../components/ManageSubscription.tsx';
+import { withFirstName, withVipOnly } from '../components/MemberOverrides.tsx';
+import MemberSettings from '../components/MemberSettings.tsx';
+import ProfileForm from '../components/ProfileForm.tsx';
+import ResetPassword from '../components/ResetPassword.tsx';
+import { CONSENT_TEXTS, type Entries } from '../components/VfgCore.tsx';
+import WaitlistForm from '../components/WaitlistForm.tsx';
+import { propertyControlsOf, setRenderTarget } from './framer-stub.ts';
+
+afterEach(() => setRenderTarget('CANVAS'));
+
+const html = (node: ReactNode) => renderToStaticMarkup(node);
+const text = (markup: string) =>
+  markup
+    // Inline links are part of a sentence; other tags separate words.
+    .replace(/<\/?a\b[^>]*>/g, '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&#x27;|&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+describe('canvas states (placeholder data, no network)', () => {
+  it('WaitlistForm: form, success, error; the honeypot is hidden and never autofilled', () => {
+    const form = html(<WaitlistForm />);
+    expect(text(form)).toContain('Join the waitlist');
+    expect(form).toMatch(/<input[^>]*name="vfg_hp"[^>]*>/);
+    const honeypot = /<input[^>]*name="vfg_hp"[^>]*>/.exec(form)![0];
+    expect(honeypot).toContain('tabindex="-1"');
+    // React writes autoComplete; HTML attribute names are case-insensitive.
+    expect(honeypot.toLowerCase()).toContain('autocomplete="off"');
+    expect(form).toContain('aria-hidden="true"');
+    expect(text(html(<WaitlistForm preview="success" />))).toContain(
+      "Thank you! You're on the list.",
+    );
+    expect(text(html(<WaitlistForm preview="error" />))).toContain(
+      'Please enter a valid email address.',
+    );
+  });
+
+  it('Checkout: the button wording and the checkbox texts are exact (Official Rules, REQ-ELIG-3)', () => {
+    const t = text(html(<Checkout />));
+    expect(t).toContain('BECOME A MEMBER');
+    expect(t).toContain(CONSENT_TEXTS.termsRulesRefund);
+    expect(t).toContain(CONSENT_TEXTS.ageResidency);
+    expect(t).toContain(CONSENT_TEXTS.recurringAuth);
+    expect(t).toContain('No purchase necessary. See Official Rules for a free method of entry.');
+    expect(t).toContain('Full name on card');
+    expect(t).toContain('You are buying: Patron · Monthly: $25.00 / month');
+  });
+
+  it('Checkout: every state Kirill designs', () => {
+    expect(text(html(<Checkout preview="errors" />))).toContain('You must be 21 or older');
+    expect(html(<Checkout preview="processing" />)).toMatch(
+      /<button[^>]*disabled[^>]*>Processing…<\/button>/,
+    );
+    expect(text(html(<Checkout preview="declined" />))).toContain('Your card was declined');
+    const success = text(html(<Checkout preview="success" />));
+    expect(success).toContain('Welcome to Voyage for Good!');
+    expect(success).toContain("We've emailed you a link to set your password");
+    expect(success).toContain('Go to my dashboard');
+    expect(text(html(<Checkout preview="held" />))).toContain('Your payment is being reviewed');
+    expect(text(html(<Checkout preview="closed" />))).toContain(
+      'Membership enrollment is not open right now.',
+    );
+  });
+
+  it('login pages', () => {
+    expect(text(html(<LoginForm />))).toContain('Forgot your password?');
+    expect(text(html(<LoginForm preview="error" />))).toContain(
+      'The email or password is not right',
+    );
+    expect(text(html(<ForgotPassword preview="sent" />))).toContain(
+      'If an account exists for that email',
+    );
+    expect(text(html(<ResetPassword />))).toContain('Save my password');
+    expect(text(html(<ResetPassword preview="invalid" />))).toContain(
+      'This link has expired or was already used',
+    );
+  });
+
+  it('account page', () => {
+    const active = text(html(<ManageSubscription />));
+    expect(active).toContain('Patron · Monthly');
+    expect(active).toContain('Next payment: May 15, 2027');
+    expect(active).toContain('Turn off renewal');
+    expect(text(html(<ManageSubscription preview="renewal_off" />))).toContain(
+      'Active through May 14, 2027',
+    );
+    expect(text(html(<ManageSubscription preview="renewal_off" />))).toContain(
+      'Turn renewal back on',
+    );
+    const pastDue = text(html(<ManageSubscription preview="past_due" />));
+    expect(pastDue).toContain('by May 21, 2027');
+    expect(pastDue).toContain('Pay now');
+    expect(text(html(<ManageSubscription preview="change_waiting" />))).toContain(
+      'From May 15, 2027, your plan will be Ambassador · Monthly at $50.00.',
+    );
+    expect(text(html(<ManageSubscription preview="none" />))).toContain(
+      "You don't have a membership yet.",
+    );
+    expect(text(html(<CardUpdate />))).toContain('Card on file: Visa ending 1111');
+    expect(text(html(<CardUpdate preview="updated" />))).toContain('Your card is updated');
+    expect(text(html(<ProfileForm />))).toContain('To change your name or email');
+    expect(text(html(<ChangePassword />))).toContain('Current password');
+    expect(text(html(<BillingHistory />))).toContain('$25.00');
+    expect(text(html(<EntryHistory />))).toContain(
+      '100 entries in the Q2 2027 Sweepstakes (provisional',
+    );
+    expect(text(html(<MemberSettings server="staging" />))).toContain(
+      'Member data · staging server',
+    );
+  });
+});
+
+describe('live page, first render (Framer pre-renders: no window/document during render)', () => {
+  it('before the script runs, a form leaks nothing: no named fields, POST, submit disabled (H2)', () => {
+    setRenderTarget('PREVIEW');
+    const forms = [
+      <WaitlistForm key="w" server="staging" />,
+      <Checkout key="c" server="staging" />,
+      <LoginForm key="l" server="staging" />,
+      <ForgotPassword key="f" server="staging" />,
+      <ResetPassword key="r" server="staging" />,
+      <CardUpdate key="u" server="staging" />,
+      <ChangePassword key="p" server="staging" />,
+    ];
+    for (const form of forms) {
+      const markup = html(form);
+      const names = [...markup.matchAll(/<(?:input|select|textarea)[^>]*\sname="([^"]*)"/g)].map(
+        (m) => m[1],
+      );
+      expect(names.filter((n) => n !== 'vfg_hp')).toEqual([]);
+      expect(markup).toMatch(/<form[^>]*method="post"/);
+      expect(markup).toMatch(/<button type="submit"[^>]*disabled/);
+    }
+  });
+
+  it('every component renders before its data arrives', () => {
+    setRenderTarget('PREVIEW');
+    expect(text(html(<Checkout server="staging" />))).toContain('BECOME A MEMBER');
+    expect(text(html(<WaitlistForm server="staging" />))).toContain('Join the waitlist');
+    expect(html(<ResetPassword server="staging" />)).toMatch(/<button[^>]*disabled/);
+    expect(text(html(<ManageSubscription server="staging" />))).toBe('Loading your membership…');
+    expect(text(html(<ProfileForm server="staging" />))).toBe('Loading your details…');
+    expect(text(html(<EntryHistory server="staging" />))).toBe('Loading your entries…');
+    expect(text(html(<BillingHistory server="staging" />))).toBe('Loading…');
+    expect(html(<MemberSettings server="staging" />)).toBe('');
+  });
+
+  it('dashboard overrides: blank while loading (never the mockup numbers, C4); canvas untouched', () => {
+    const Text = (p: Record<string, unknown>) => <span>{String(p.text)}</span>;
+    const Badge = () => <span>VIP</span>;
+    const FirstName = withFirstName(Text as ComponentType<Record<string, unknown>>);
+    const Vip = withVipOnly(Badge as ComponentType<Record<string, unknown>>);
+    expect(html(<FirstName text="Placeholder" />)).toBe('<span>Placeholder</span>');
+    expect(html(<Vip />)).toBe('<span>VIP</span>');
+    setRenderTarget('PREVIEW');
+    expect(html(<FirstName text="250" />)).toBe('<span> </span>');
+    expect(html(<Vip />)).toBe('');
+  });
+
+  it("Plan Summary override: the canvas keeps Kirill's chosen variant", () => {
+    const Summary = (p: Record<string, unknown>) => <span>{String(p.variant)}</span>;
+    const Wrapped = withPlanSummary(Summary as ComponentType<Record<string, unknown>>);
+    expect(html(<Wrapped variant="Patron Annual" />)).toBe('<span>Patron Annual</span>');
+  });
+});
+
+describe('rows of the history lists', () => {
+  it('payments: newest first as given, with plain words', () => {
+    expect(
+      paymentRows([
+        {
+          date: '2027-05-10T15:00:00.000Z',
+          kind: 'recurring',
+          status: 'completed',
+          amountCents: 2500,
+          amount: '$25.00',
+          tierCode: 'patron',
+          tierName: 'Patron',
+          billingPeriod: 'monthly',
+          periodStart: null,
+          periodEnd: null,
+        },
+        {
+          date: '2027-04-12T15:00:00.000Z',
+          kind: 'refund',
+          status: 'completed',
+          amountCents: -2500,
+          amount: '-$25.00',
+          tierCode: null,
+          tierName: null,
+          billingPeriod: null,
+          periodStart: null,
+          periodEnd: null,
+        },
+      ]).map(({ title, detail, amount }) => [title, detail, amount]),
+    ).toEqual([
+      ['May 10, 2027 · Renewal', 'Patron · Monthly · Paid', '$25.00'],
+      ['April 12, 2027 · Refund', 'Paid', '-$25.00'],
+    ]);
+  });
+
+  it('entries: months with Early Bird, bonus, limit, not counted, still to come', () => {
+    const e: Entries = {
+      sweepstakes: {
+        code: 'q2-2027',
+        name: 'Q2 2027 Sweepstakes',
+        drawDate: '2027-07-14',
+        lastDay: '2027-06-30',
+      },
+      status: 'provisional',
+      total: 350,
+      computedAt: null,
+      months: [
+        {
+          month: '2027-04',
+          tierCode: 'ambassador',
+          tierName: 'Ambassador',
+          entries: 50,
+          earlyBird: 50,
+          earlyBirdKept: true,
+        },
+      ],
+      bonus: { tierCode: 'ambassador', tierName: 'Ambassador', entries: 50 },
+      adjustments: [-5],
+      capAdjustment: { amount: -20, limit: 'per_person_cap' },
+      upcoming: [
+        { month: '2027-05', tierCode: 'ambassador', entries: 50, earlyBird: 50, source: 'monthly' },
+      ],
+      stillToCome: 100,
+      removed: [
+        {
+          month: '2027-04',
+          source: 'monthly',
+          tierCode: 'ambassador',
+          entries: 50,
+          reason: 'refund',
+        },
+      ],
+      vip: {
+        state: 'lost',
+        verified: true,
+        atRisk: false,
+        lostReason: 'unsubscribed',
+        message: null,
+      },
+    };
+    expect(
+      entryRows(e).map(({ title, detail, amount, kind }) => [title, detail, amount, kind]),
+    ).toEqual([
+      ['April 2027', 'Ambassador · 50 + 50 Early Bird (kept)', '100', 'counted'],
+      ['Annual bonus', 'Ambassador', '50', 'counted'],
+      ['Correction', '', '−5', 'counted'],
+      ['Limit of entries per person', '', '−20', 'counted'],
+      ['April 2027', 'Not counted: Payment refunded', '50', 'removed'],
+      ['May 2027', 'Still to come if you stay a member', '100', 'upcoming'],
+    ]);
+  });
+});
+
+describe('property names never change (Kirill: renaming wipes the settings)', () => {
+  const STYLE = [
+    'font',
+    'textColor',
+    'labelColor',
+    'inputBackground',
+    'inputBorder',
+    'inputTextColor',
+    'errorColor',
+    'successColor',
+    'buttonColor',
+    'buttonTextColor',
+    'radius',
+    'gap',
+    'inputHeight',
+  ];
+  const SERVER = ['server', 'customServer'];
+  const keys = (c: object) => Object.keys(propertyControlsOf(c) ?? {}).sort();
+  const expected = (own: string[], style = true) =>
+    [...SERVER, ...own, ...(style ? STYLE : [])].sort();
+
+  it.each([
+    [
+      'WaitlistForm',
+      WaitlistForm,
+      ['label', 'placeholder', 'buttonLabel', 'successMessage', 'layout', 'preview'],
+    ],
+    [
+      'Checkout',
+      Checkout,
+      [
+        'showTitles',
+        'memberTitle',
+        'addressTitle',
+        'paymentTitle',
+        'cardLogos',
+        'showPlanSummary',
+        'showPlanLine',
+        'successTitle',
+        'successPath',
+        'dashboardPath',
+        'loginPath',
+        'accountPath',
+        'termsPath',
+        'rulesPath',
+        'refundPath',
+        'preview',
+      ],
+    ],
+    [
+      'LoginForm',
+      LoginForm,
+      ['buttonLabel', 'afterLoginPath', 'forgotPath', 'forgotLabel', 'preview'],
+    ],
+    ['ForgotPassword', ForgotPassword, ['buttonLabel', 'sentMessage', 'loginPath', 'preview']],
+    ['ResetPassword', ResetPassword, ['buttonLabel', 'afterPath', 'forgotPath', 'preview']],
+    [
+      'ManageSubscription',
+      ManageSubscription,
+      ['loginPath', 'membershipPath', 'allowPlanChange', 'preview'],
+    ],
+    ['CardUpdate', CardUpdate, ['loginPath', 'buttonLabel', 'preview']],
+    ['ProfileForm', ProfileForm, ['loginPath', 'buttonLabel']],
+    ['ChangePassword', ChangePassword, ['loginPath', 'buttonLabel']],
+    ['BillingHistory', BillingHistory, ['show', 'loginPath', 'emptyText', 'dividerColor']],
+    ['EntryHistory', EntryHistory, ['loginPath', 'showUpcoming', 'showRemoved', 'dividerColor']],
+  ] as const)('%s', (_name, component, own) => {
+    expect(keys(component)).toEqual(expected([...own]));
+  });
+
+  it('MemberSettings', () => {
+    expect(keys(MemberSettings)).toEqual(expected(['loginPath'], false));
+  });
+});

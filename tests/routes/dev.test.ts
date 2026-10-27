@@ -54,6 +54,10 @@ describe('sandbox checkout kit (M1.9), local development', () => {
     expect(html).toContain("'/v1/me/payment-method'");
     expect(html).toContain("'/dev/tools/make-due'");
     expect(html).toContain("'/v1/waitlist'");
+    // K10: the name on the card goes inside Accept.js's card data, on both card forms.
+    expect(html).toContain('id="cardName"');
+    expect(html).toContain('id="newCardName"');
+    expect(html.split('withName({').length - 1).toBe(2);
     // The page never posts card data to our API: only the nonce.
     expect(html).toContain('payment: { opaqueData: response.opaqueData }');
     // The login section uses the real endpoints (D40) and reads the token from the #fragment.
@@ -83,7 +87,16 @@ describe('sandbox checkout kit (M1.9), local development', () => {
   it.each([
     ['test', 'sandbox', {}],
     ['staging', 'sandbox', { DATABASE_CA_CERT: CA_PEM }], // staging without STAGING_ACCESS_PASSWORD
-    ['production', 'production', { DATABASE_CA_CERT: CA_PEM }],
+    [
+      'production',
+      'production',
+      // Production needs Postmark (D66); nothing is sent here.
+      {
+        DATABASE_CA_CERT: CA_PEM,
+        POSTMARK_SERVER_TOKEN: 'fake-token',
+        POSTMARK_FROM: 'support@voyageforgood.org',
+      },
+    ],
   ])('does not exist with APP_ENV=%s, ANET_ENV=%s', async (APP_ENV, ANET_ENV, extra) => {
     const app = appWith({ APP_ENV, ANET_ENV, ...extra });
     expect((await app.request('/dev/checkout-kit')).status).toBe(404);
@@ -196,7 +209,7 @@ describe('staging test pages (protected, M1 staging demo)', () => {
     expect(html).toContain(member.email);
 
     const [captured] = await new StagingMailbox(testDb.db, clock).recent(1);
-    const link = passwordLinkIn(captured!.body, STAGING.SITE_URL)!;
+    const link = passwordLinkIn(captured!.body, `${STAGING.SITE_URL}/reset-password`)!;
     expect(link.startsWith('https://staging.example.test/reset-password#token=')).toBe(true);
     expect(html).toContain(`href="${link}"`);
 

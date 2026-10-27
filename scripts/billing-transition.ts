@@ -10,7 +10,7 @@
  * the production account is never used from here. Reads DATABASE_URL and the Authorize.Net
  * settings from .env.local. Prints ids and statuses only, no personal data.
  */
-import { databaseCa, loadConfig } from '../src/config/env';
+import { anetKeys, databaseCa, loadConfig } from '../src/config/env';
 import { createDb, type Db } from '../src/db/client';
 import { handOverToBackend, listArbMemberships } from '../src/domain/billing/transition';
 import { AuthorizeNetGateway } from '../src/integrations/authorizenet/gateway';
@@ -46,8 +46,8 @@ try {
   } else if ((command === 'plan' || command === 'handover') && membershipId) {
     const gateway = new AuthorizeNetGateway({
       environment: config.ANET_ENV,
-      apiLoginId: config.ANET_API_LOGIN_ID,
-      transactionKey: config.ANET_TRANSACTION_KEY,
+      apiLoginId: anetKeys(config).apiLoginId,
+      transactionKey: anetKeys(config).transactionKey,
     });
     // `plan` only reads (Authorize.Net and the database); `handover` may cancel and switch.
     const readOnly = command === 'plan';

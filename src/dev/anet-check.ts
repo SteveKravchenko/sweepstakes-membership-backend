@@ -4,7 +4,7 @@
  * API Login ID or the Transaction Key. It does print the account's Public Client Key, which
  * Authorize.Net documents as public ("you may safely store [it] in a website").
  */
-import type { AppConfig } from '../config/env.js';
+import { anetKeys, type AppConfig } from '../config/env.js';
 import { AuthorizeNetClient, listOf, str } from '../integrations/authorizenet/client.js';
 
 export async function checkAnetCredentials(
@@ -13,8 +13,8 @@ export async function checkAnetCredentials(
 ): Promise<string[]> {
   const client = new AuthorizeNetClient({
     environment: config.ANET_ENV,
-    apiLoginId: config.ANET_API_LOGIN_ID,
-    transactionKey: config.ANET_TRANSACTION_KEY,
+    apiLoginId: anetKeys(config).apiLoginId,
+    transactionKey: anetKeys(config).transactionKey,
     ...(fetchImpl ? { fetch: fetchImpl } : {}),
   });
   const lines: string[] = [`Environment: ${config.ANET_ENV}`];

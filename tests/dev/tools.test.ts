@@ -5,16 +5,19 @@
  */
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { eq } from 'drizzle-orm';
+import { desc, eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { findTier } from '../../src/db/queries/catalog';
-import { members, memberships, payments } from '../../src/db/schema';
+import { entryRuns, members, memberships, outbox, payments } from '../../src/db/schema';
 import { firstPeriod } from '../../src/domain/billing/periods';
 import { dueDate } from '../../src/domain/billing/schedule';
-import { makeRenewalDueToday } from '../../src/dev/tools';
+import { makeRenewalDue } from '../../src/dev/tools';
 import { planVariant } from '../../src/domain/plans';
 import { ctDate } from '../../src/lib/time';
-import { BROWSER_HEADERS, createTestApp, type TestApp } from '../helpers/app';
+import { processEmailJobs } from '../../src/domain/email/worker';
+import { processEntryJobs, rearmAllEntries } from '../../src/domain/entries/ledger';
+import { emailDepsFrom, ledgerDepsFrom } from '../../src/routes/deps';
+import { BROWSER_HEADERS, createTestApp, postJson, type TestApp } from '../helpers/app';
 import { cloneTestDb, createTestDb, type TestDb } from '../helpers/db';
 import { ct } from '../helpers/entries';
 import { insertMember } from '../helpers/factories';
@@ -59,8 +62,10 @@ async function app(env: Record<string, string> = {}, now = ct('2027-04-10', '10:
   });
 }
 
-/** A Patron monthly member who paid at checkout today, with a stored profile. */
-async function member(): Promise<{ email: string; membershipId: string }> {
+/** A Patron member (monthly by default) who paid at checkout today, with a stored profile. */
+async function member(
+  period: 'monthly' | 'annual' = 'monthly',
+): Promise<{ email: string; membershipId: string }> {
   const m = await insertMember(t.db, t.config);
   await t.db
     .update(members)
@@ -70,14 +75,14 @@ async function member(): Promise<{ email: string; membershipId: string }> {
     })
     .where(eq(members.id, m.id));
   const joinedAt = t.clock.now();
-  const price = planVariant((await findTier(t.db, 'patron'))!, 'monthly').priceCents;
-  const first = firstPeriod(joinedAt, 'monthly');
+  const price = planVariant((await findTier(t.db, 'patron'))!, period).priceCents;
+  const first = firstPeriod(joinedAt, period);
   const [ms] = await t.db
     .insert(memberships)
     .values({
       memberId: m.id,
       tierCode: 'patron',
-      billingPeriod: 'monthly',
+      billingPeriod: period,
       status: 'active',
       priceCents: price,
       currentPeriodStartAt: joinedAt,
@@ -98,7 +103,7 @@ async function member(): Promise<{ email: string; membershipId: string }> {
     periodStartAt: joinedAt,
     periodEndAt: first.end,
     tierCode: 'patron',
-    billingPeriod: 'monthly',
+    billingPeriod: period,
     approvedAt: joinedAt,
     submittedAt: joinedAt,
   });
@@ -167,10 +172,80 @@ describe('MT2-03: make a renewal due today, run the billing twice, one charge', 
     await app({}, ct('2026-10-31', '10:00:00'));
     const { email, membershipId } = await member();
     t.clock.set(ct('2026-10-31', '15:00:00'));
-    await makeRenewalDueToday(t, email);
+    await makeRenewalDue(t, email);
     const [m] = await t.db.select().from(memberships).where(eq(memberships.id, membershipId));
     expect(m).toMatchObject({ nextBillingDate: '2026-10-31' });
     expect(dueDate(m!.billingAnchorDate!, 'monthly', m!.billingCyclesPaid)).toBe('2026-10-31');
+  });
+});
+
+describe('M3 staging demo: the renewal reminder (due in 5 days)', () => {
+  it('moves the date 5 days ahead and the email job sends the reminder once', async () => {
+    await app({ BILLING_RUN_ENABLED: 'true' });
+    const { email, membershipId } = await member();
+    const due = await post('/dev/tools/make-due', { email, inDays: 5 });
+    expect(due.status).toBe(200);
+    expect(await json(due)).toEqual({
+      membershipId,
+      nextBillingDate: '2027-04-15',
+      reminder: 'queued',
+    });
+    expect(await processEmailJobs(emailDepsFrom(t))).toMatchObject({ sent: 1 });
+    const reminders = t.mailer.ofTemplate('renewal_reminder');
+    expect(reminders).toHaveLength(1);
+    expect(reminders[0]!.email.text).toContain('renews on April 15, 2027');
+    // Nothing is charged before the new date.
+    expect((await post('/dev/tools/run-billing', {})).status).toBe(200);
+    expect(t.gateway.profileCharges).toEqual([]);
+  });
+
+  it('with renewal charges off, no reminder is queued (it would promise a charge)', async () => {
+    await app();
+    const { email } = await member();
+    const due = await post('/dev/tools/make-due', { email, inDays: 5 });
+    expect(await json(due)).toMatchObject({ nextBillingDate: '2027-04-15', reminder: 'off' });
+    const jobs = await t.db.select().from(outbox).where(eq(outbox.type, 'email.renewal_reminder'));
+    expect(jobs).toEqual([]);
+    expect((await post('/dev/tools/make-due', { email, inDays: 40 })).status).toBe(400);
+  });
+
+  it('only 5 days ahead or less queues a reminder; a repeat says it was already queued', async () => {
+    await app({ BILLING_RUN_ENABLED: 'true' });
+    const { email } = await member();
+    expect(await json(await post('/dev/tools/make-due', { email, inDays: 9 }))).toMatchObject({
+      nextBillingDate: '2027-04-19',
+      reminder: 'not_in_window',
+    });
+    expect(await json(await post('/dev/tools/make-due', { email, inDays: 5 }))).toMatchObject({
+      reminder: 'queued',
+    });
+    expect(await json(await post('/dev/tools/make-due', { email, inDays: 5 }))).toMatchObject({
+      reminder: 'already_queued',
+    });
+  });
+
+  it('annual memberships: the reminder is due 30 days ahead, not 31 (D69)', async () => {
+    await app({ BILLING_RUN_ENABLED: 'true' });
+    const { email } = await member('annual');
+    expect(await json(await post('/dev/tools/make-due', { email, inDays: 31 }))).toMatchObject({
+      nextBillingDate: '2027-05-11',
+      reminder: 'not_in_window',
+    });
+    expect(await json(await post('/dev/tools/make-due', { email, inDays: 30 }))).toMatchObject({
+      nextBillingDate: '2027-05-10',
+      reminder: 'queued',
+    });
+  });
+
+  it('a month-end target works for monthly and annual memberships (Mar 26 + 5 = Mar 31)', async () => {
+    await app({ BILLING_RUN_ENABLED: 'true' }, ct('2027-03-26', '10:00:00'));
+    for (const period of ['monthly', 'annual'] as const) {
+      const { email, membershipId } = await member(period);
+      const due = await post('/dev/tools/make-due', { email, inDays: 5 });
+      expect(await json(due)).toMatchObject({ nextBillingDate: '2027-03-31', reminder: 'queued' });
+      const [m] = await t.db.select().from(memberships).where(eq(memberships.id, membershipId));
+      expect(dueDate(m!.billingAnchorDate!, period, m!.billingCyclesPaid)).toBe('2027-03-31');
+    }
   });
 });
 
@@ -194,5 +269,105 @@ describe('entries preview and reconciliation', () => {
     expect(res.status).toBe(200);
     expect(((await json(res)) as { report: { runId: string } }).report.runId).toBeTruthy();
     expect(t.gateway.profileCharges).toEqual([]);
+  });
+});
+
+describe('demo member for the member pages (M3)', () => {
+  const login = async (email: string): Promise<string> => {
+    const ip = { 'x-real-ip': '198.51.100.77' };
+    await postJson(t.app, '/v1/auth/password/forgot', { email }, ip);
+    const link = t.mailer.lastPasswordLink()!;
+    const token = new URLSearchParams(new URL(link.url).hash.slice(1)).get('token')!;
+    const res = await postJson(
+      t.app,
+      '/v1/auth/password/reset',
+      { token, password: 'correct horse battery staple 42' },
+      ip,
+    );
+    expect(res.status).toBe(200);
+    return /__Host-vfg_session=([^;]+)/.exec(res.headers.get('set-cookie') ?? '')![1]!;
+  };
+
+  it('today (Oct 2026), a VIP Patron paid Apr–Jun 2027 shows real numbers that stay', async () => {
+    await app({}, new Date('2026-10-20T15:00:00Z'));
+    const email = 'demo.one@example.com';
+    const res = await post('/dev/tools/demo-member', {
+      email,
+      tier: 'patron',
+      period: 'monthly',
+      vip: true,
+      asOf: '2027-06-15',
+    });
+    expect(res.status).toBe(201);
+    expect(await json(res)).toMatchObject({
+      sweepstakes: 'q2-2027',
+      charges: 3,
+      entries: { status: 'provisional', total: 150, vip: 'pending' },
+    });
+
+    // The member pages after logging in (no card, no charge, no member email queued).
+    const cookie = await login(email);
+    const entries = await t.app.request('/v1/me/entries', {
+      headers: { ...BROWSER_HEADERS, Cookie: `__Host-vfg_session=${cookie}` },
+    });
+    const e = ((await entries.json()) as { entries: { total: number; months: unknown[] } }).entries;
+    expect(e.total).toBe(150);
+    expect(e.months).toHaveLength(3);
+    const queued = await t.db.select({ type: outbox.type }).from(outbox);
+    expect(queued.map((q) => q.type).filter((x) => x.startsWith('email.'))).toEqual([
+      'email.vip_confirmed',
+    ]);
+    expect(t.gateway.profileCharges).toEqual([]);
+
+    // The nightly pass with today's clock keeps the 2027 view (the ledger never goes back).
+    await rearmAllEntries(t.db);
+    await processEntryJobs(ledgerDepsFrom(t), {});
+    const [run] = await t.db
+      .select({ total: entryRuns.total, computedAt: entryRuns.computedAt })
+      .from(entryRuns)
+      .orderBy(desc(entryRuns.createdAt))
+      .limit(1);
+    expect(run).toMatchObject({ total: 150 });
+    expect(run!.computedAt.toISOString()).toBe(ct('2027-06-15', '12:00:00').toISOString());
+  });
+
+  it('annual without VIP: the join month and the bonus up to the date; refusals', async () => {
+    await app({}, new Date('2026-10-20T15:00:00Z'));
+    const body = {
+      email: 'demo.two@example.com',
+      tier: 'explorer',
+      period: 'annual',
+      vip: false,
+      asOf: '2027-05-15',
+    };
+    let res = await post('/dev/tools/demo-member', body);
+    expect(await json(res)).toMatchObject({ charges: 1, entries: { total: 30, vip: 'none' } });
+
+    expect((await post('/dev/tools/demo-member', body)).status).toBe(409); // same email
+    res = await post('/dev/tools/demo-member', {
+      ...body,
+      email: 'demo.three@example.com',
+      asOf: '2026-12-01',
+    });
+    expect(res.status).toBe(400); // before enrollment opens
+    res = await post('/dev/tools/demo-member', {
+      ...body,
+      email: 'demo.three@example.com',
+      tier: 'gold',
+    });
+    expect(res.status).toBe(400);
+    // Behind the staging login, and only from the site itself.
+    const noLogin = await t.app.request('/dev/tools/demo-member', {
+      method: 'POST',
+      headers: BROWSER_HEADERS,
+      body: JSON.stringify({ ...body, email: 'demo.four@example.com' }),
+    });
+    expect(noLogin.status).toBe(401);
+    const crossSite = await post(
+      '/dev/tools/demo-member',
+      { ...body, email: 'demo.four@example.com' },
+      { Origin: 'https://evil.example' },
+    );
+    expect(crossSite.status).toBe(403);
   });
 });

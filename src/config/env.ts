@@ -24,6 +24,12 @@ const base64Key = (name: string) =>
     return key;
   });
 
+/** A page of the website, e.g. /reset-password (letters, digits, - _ /; never //host). */
+const sitePath = z
+  .string()
+  .trim()
+  .regex(/^\/(?!\/)[\w\-/]{0,99}$/, 'must be a page path like /reset-password');
+
 const origin = z.string().refine((value) => {
   try {
     const url = new URL(value);
@@ -116,9 +122,10 @@ const envSchema = z
     LOOKUP_HMAC_KEY: base64Key('LOOKUP_HMAC_KEY'),
     SESSION_SECRET: base64Key('SESSION_SECRET'),
     ANET_ENV: z.enum(['sandbox', 'production']),
-    ANET_API_LOGIN_ID: z.string().min(1),
-    ANET_TRANSACTION_KEY: z.string().min(1),
-    ANET_PUBLIC_CLIENT_KEY: z.string().min(1),
+    /** Required while PAYMENTS_ENABLED is on (checked below). */
+    ANET_API_LOGIN_ID: z.string().min(1).optional(),
+    ANET_TRANSACTION_KEY: z.string().min(1).optional(),
+    ANET_PUBLIC_CLIENT_KEY: z.string().min(1).optional(),
     /** Webhook Signature Key (M2.3): 128 hex characters, as the Merchant Interface shows it. */
     ANET_SIGNATURE_KEY: z
       .string()
@@ -159,6 +166,13 @@ const envSchema = z
       .pipe(z.array(origin).min(1)),
     /** Website origin for links in emails (the /reset-password page). Default: first ALLOWED_ORIGINS. */
     SITE_URL: origin.optional(),
+    /**
+     * The website pages the emails link to (M3.3). Staging points them at Kirill's hidden test
+     * copies (the live pages talk to the live API); production keeps the defaults.
+     */
+    RESET_PASSWORD_PATH: sitePath.default('/reset-password'),
+    ACCOUNT_PATH: sitePath.default('/account'),
+    DASHBOARD_PATH: sitePath.default('/dashboard'),
     ENROLLMENT_FORCE_OPEN: z.stringbool().default(false),
     CRON_SECRET: z.string().min(32).optional(),
     /**
@@ -166,6 +180,12 @@ const envSchema = z
      * charge renewals, and with it off the cron route doesn't exist even when CRON_SECRET is set.
      */
     BILLING_RUN_ENABLED: z.stringbool().default(false),
+    /**
+     * Payments (D68). On by default. Off = the live server before the merchant account exists:
+     * it starts without Authorize.Net keys, runs the waitlist, emails and pages, and refuses
+     * checkout and card changes; the Authorize.Net jobs skip. Renewal charges can't be on.
+     */
+    PAYMENTS_ENABLED: z.stringbool().default(true),
     /**
      * Staging only: password for the protected test pages (/dev/checkout-kit, /dev/mailbox),
      * user name "staging". Without it staging has no test pages. Refused in production.
@@ -175,10 +195,62 @@ const envSchema = z
     VERCEL: z.string().optional(),
     /** The marketing email tool (E1). Only `noop` is built until the tool is chosen. */
     EMAILTOOL_PROVIDER: z.enum(EMAIL_TOOL_PROVIDERS).default('noop'),
+    /** Postmark server token (M3.2, D66): a secret. Unset = emails are only logged or captured. */
     POSTMARK_SERVER_TOKEN: z.string().min(1).optional(),
-    POSTMARK_FROM: z.string().min(1).optional(),
+    /** The sender, e.g. `Voyage for Good <support@voyageforgood.org>` (a verified domain). */
+    POSTMARK_FROM: z
+      .string()
+      .regex(
+        /^(?:[^<>@\r\n]+ <[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+>|[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+)$/,
+        'must be an address, or a name and <address>',
+      )
+      .optional(),
+    /** Postmark's transactional stream; `outbound` is the server's default one. */
+    POSTMARK_MESSAGE_STREAM: z
+      .string()
+      .regex(/^[a-z0-9-]{1,30}$/)
+      .default('outbound'),
+    /** Who gets the notice of each waitlist sign-up (M3 decision 8). Unset = no notices. */
+    WAITLIST_NOTICE_TO: z.string().trim().pipe(z.email('must be an email address')).optional(),
   })
   .superRefine((env, ctx) => {
+    if (env.APP_ENV === 'production' && !env.POSTMARK_SERVER_TOKEN) {
+      // Without it every member email would be dropped while looking sent (M3.2 review).
+      ctx.addIssue({
+        code: 'custom',
+        path: ['POSTMARK_SERVER_TOKEN'],
+        message: 'is required in production (member emails)',
+      });
+    }
+    if (env.POSTMARK_SERVER_TOKEN && !env.POSTMARK_FROM) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['POSTMARK_FROM'],
+        message: 'is required with POSTMARK_SERVER_TOKEN (the sender address)',
+      });
+    }
+    if (env.PAYMENTS_ENABLED) {
+      for (const key of [
+        'ANET_API_LOGIN_ID',
+        'ANET_TRANSACTION_KEY',
+        'ANET_PUBLIC_CLIENT_KEY',
+      ] as const) {
+        if (!env[key]) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [key],
+            message:
+              'is required while PAYMENTS_ENABLED is on (PAYMENTS_ENABLED=false runs without payments)',
+          });
+        }
+      }
+    } else if (env.BILLING_RUN_ENABLED) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['BILLING_RUN_ENABLED'],
+        message: 'must be off while PAYMENTS_ENABLED is false (there is nothing to charge with)',
+      });
+    }
     if (
       env.ENROLLMENT_FORCE_OPEN &&
       (env.APP_ENV === 'production' || env.ANET_ENV === 'production')
@@ -295,6 +367,37 @@ const envSchema = z
   });
 
 export type AppConfig = z.output<typeof envSchema>;
+
+/** The absolute address of a website page the emails link to (SITE_URL + its path setting). */
+export function sitePage(
+  config: AppConfig,
+  page: 'resetPassword' | 'account' | 'dashboard',
+): string {
+  const path = {
+    resetPassword: config.RESET_PASSWORD_PATH,
+    account: config.ACCOUNT_PATH,
+    dashboard: config.DASHBOARD_PATH,
+  }[page];
+  return new URL(path, config.SITE_URL ?? config.ALLOWED_ORIGINS[0]!).toString();
+}
+
+/**
+ * The Authorize.Net keys. Only for code that runs while payments are on (the config then requires
+ * them); with payments off it throws, so a missed check fails loudly instead of calling out.
+ */
+export function anetKeys(config: AppConfig): {
+  apiLoginId: string;
+  transactionKey: string;
+  publicClientKey: string;
+} {
+  const apiLoginId = config.ANET_API_LOGIN_ID;
+  const transactionKey = config.ANET_TRANSACTION_KEY;
+  const publicClientKey = config.ANET_PUBLIC_CLIENT_KEY;
+  if (!config.PAYMENTS_ENABLED || !apiLoginId || !transactionKey || !publicClientKey) {
+    throw new Error('Payments are off (PAYMENTS_ENABLED=false): no Authorize.Net keys');
+  }
+  return { apiLoginId, transactionKey, publicClientKey };
+}
 
 /** The CA certificate the database connection must verify against, if any. */
 export function databaseCa(config: AppConfig): string | undefined {
