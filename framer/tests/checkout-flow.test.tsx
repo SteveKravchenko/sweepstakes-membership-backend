@@ -251,6 +251,8 @@ describe('Checkout: never charged twice', () => {
     const last = checkouts().at(-1)!;
     expect(last.key).toBe(key);
     expect(without(last.body)).toEqual(without(checkouts()[0]!.body));
+    // The name on the card goes along (Authorize.Net's bill-to name, K10).
+    expect(last.body.payment).toMatchObject({ nameOnCard: 'Avery Lane' });
     expect(page()).toContain('Welcome to Voyage for Good!');
     expect(window.sessionStorage.getItem(PENDING_STORAGE_KEY)).toBeNull();
     expect(checkoutLocked.get()).toBe(false);
@@ -324,6 +326,21 @@ describe('Checkout: never charged twice', () => {
       await Promise.resolve();
     });
     expect(checkoutPlan.get().tier).toBe('patron');
+  });
+});
+
+describe('CardUpdate sends the name on the card (K10)', () => {
+  it('the trimmed name goes with the token to PUT /v1/me/payment-method', async () => {
+    await mount(<CardUpdate server="custom" customServer={API} />);
+    await fillCard();
+    await type('nameOnCard', '  Kay Cardholder ');
+    answers.push(() =>
+      json(200, { card: { brand: 'Visa', last4: '1111' }, fix: null, subscription: null }),
+    );
+    await press();
+    const put = sent.find((r) => r.path === '/v1/me/payment-method')!;
+    expect(put.body).toMatchObject({ nameOnCard: 'Kay Cardholder' });
+    expect(JSON.stringify(put.body)).not.toMatch(/4111|cardNumber|cvc/);
   });
 });
 

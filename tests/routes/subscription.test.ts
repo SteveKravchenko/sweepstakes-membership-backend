@@ -732,3 +732,63 @@ describe('the stored card is missing: the new card is stored instead (review of 
     expect(t.gateway.profileCharges[1]!.profile.paymentProfileId).toBe('NEWPP1');
   });
 });
+
+describe('card update: name on card (K10, D70)', () => {
+  it('the name on the new card is its bill-to name; the member keeps their own name', async () => {
+    await app();
+    const { cookie } = await member();
+    const res = await call('PUT', '/v1/me/payment-method', cookie, {
+      opaqueData: NONCE,
+      nameOnCard: 'Kay Cardholder',
+    });
+    expect(res.status).toBe(200);
+    const sent = paymentProfileUpdateRequest(t.gateway.cardUpdates[0]!) as {
+      paymentProfile: { billTo: Record<string, unknown> };
+    };
+    expect(sent.paymentProfile.billTo).toMatchObject({
+      firstName: 'Kay',
+      lastName: 'Cardholder',
+      address: '1 Test St',
+    });
+  });
+});
+
+describe('card update: the name on the card, edge cases (K10 review)', () => {
+  it('a bad name is refused (400) before Authorize.Net is called', async () => {
+    await app();
+    const { cookie } = await member();
+    for (const nameOnCard of ['x'.repeat(65), 'Kay\tCardholder', '  ']) {
+      const res = await call('PUT', '/v1/me/payment-method', cookie, {
+        opaqueData: NONCE,
+        nameOnCard,
+      });
+      expect(res.status, nameOnCard).toBe(400);
+    }
+    expect(t.gateway.paymentProfileReads).toEqual([]);
+    expect(t.gateway.cardUpdates).toEqual([]);
+  });
+
+  it('a missing stored card is replaced with the name on the new card', async () => {
+    await app();
+    const { cookie } = await member();
+    t.gateway.onGetPaymentProfile = (p) =>
+      p.paymentProfileId.startsWith('NEWPP')
+        ? {
+            customerType: 'individual',
+            billTo: {},
+            defaultPaymentProfile: true,
+            ...t.gateway.storedCard,
+          }
+        : null;
+    const res = await call('PUT', '/v1/me/payment-method', cookie, {
+      opaqueData: NONCE,
+      nameOnCard: 'Kay Cardholder',
+    });
+    expect(res.status).toBe(200);
+    expect(t.gateway.addedPaymentProfiles[0]!.card.billTo).toMatchObject({
+      firstName: 'Kay',
+      lastName: 'Cardholder',
+      address: '1 Test St',
+    });
+  });
+});

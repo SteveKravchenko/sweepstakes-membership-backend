@@ -47,7 +47,7 @@ import { assertEligible, assertEnrollmentOpen } from '../eligibility/index.js';
 import { formatUsPhone, normalizeEmail } from '../members/contact.js';
 import { planVariant } from '../plans/index.js';
 import { consentRecords } from './consents.js';
-import { checkoutRequestHash, type CheckoutInput } from './input.js';
+import { billToName, checkoutRequestHash, type CheckoutInput } from './input.js';
 
 /**
  * How long one request may work on an attempt before another may take over. Every gateway
@@ -85,6 +85,12 @@ export interface ChargeRecord {
 /** Travels with the attempt, encrypted, until it ends (REQ-CHK-6). */
 interface AttemptPayload {
   member: CheckoutInput['member'];
+  /**
+   * The name on the card of the FIRST try (K10, D70): Authorize.Net's bill-to name. Every repeat
+   * of this attempt sends the same name, so Authorize.Net's duplicate check (which compares the
+   * billing name) still matches if a member retypes it. Absent = the member's name.
+   */
+  nameOnCard?: string;
   consentsVersion: string;
   ip: string;
   userAgent: string | null;
@@ -319,6 +325,7 @@ async function createAttempt(
   const now = deps.clock.now();
   const payload: AttemptPayload = {
     member: input.member,
+    ...(input.payment.nameOnCard ? { nameOnCard: input.payment.nameOnCard } : {}),
     consentsVersion: input.consents.version,
     ip: meta.ip,
     userAgent: meta.userAgent?.slice(0, 300) ?? null,
@@ -526,9 +533,9 @@ async function chargeAttempt(
       // A new CIM customer per attempt avoids duplicate-profile errors on re-enrolment (D34).
       customerId: current.invoiceNumber,
       email: m.email,
+      // The name on the card is the bill-to name (K10); the member keeps their own name.
       billTo: {
-        firstName: m.firstName,
-        lastName: m.lastName,
+        ...billToName(payload.nameOnCard, m),
         address: m.addressLine1,
         city: m.city,
         state: m.state,

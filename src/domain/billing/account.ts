@@ -16,6 +16,7 @@ import type {
   StoredPaymentProfile,
 } from '../../integrations/authorizenet/gateway.js';
 import { ApiError } from '../../lib/errors.js';
+import { billToName } from '../checkout/input.js';
 import { log } from '../../lib/log.js';
 import { formatUsd } from '../../lib/money.js';
 import {
@@ -283,6 +284,8 @@ export async function updateCard(
   deps: CardDeps,
   memberId: string,
   opaqueData: { dataDescriptor: string; dataValue: string },
+  /** The name on the new card: its bill-to name (K10, D70); else the member's name. */
+  nameOnCard?: string,
 ): Promise<CardUpdateResult> {
   const m = await requireLiveMembership(deps.db, memberId);
   if (m.billingOwner !== 'backend') {
@@ -304,8 +307,7 @@ export async function updateCard(
     .where(eq(members.id, memberId));
   if (!member) throw new ApiError(401, 'UNAUTHORIZED', 'Please log in.');
   const billTo = {
-    firstName: member.firstName,
-    lastName: member.lastName,
+    ...billToName(nameOnCard, member),
     address: member.address,
     city: member.city,
     state: member.state,

@@ -7,6 +7,29 @@ import { isKnownConsentVersion } from './consents.js';
 
 const ticked = z.literal(true, { error: 'must be checked' });
 
+/**
+ * "Full name on card" (K10, D70). Authorize.Net keeps the bill-to name we send and ignores
+ * Accept.js's `fullName` (sandbox check 2026-10-27), so the name travels here and becomes the
+ * bill-to name. Checkout keeps the first try's name in the encrypted attempt payload until the
+ * attempt ends (repeats send the same name); it is never on the member record, whose own name stays.
+ */
+export const nameOnCardField = z
+  .string()
+  .trim()
+  .min(1, 'is required')
+  .max(64, 'must be at most 64 characters')
+  .refine((v) => !/[\p{Cc}]/u.test(v), 'contains invalid characters');
+
+/** The bill-to name: the name on the card when given (its last word = last name), else the member's. */
+export function billToName(
+  nameOnCard: string | undefined,
+  member: { firstName: string; lastName: string },
+): { firstName: string; lastName: string } {
+  const words = nameOnCard?.trim().split(/\s+/).filter(Boolean) ?? [];
+  if (words.length === 0) return { firstName: member.firstName, lastName: member.lastName };
+  return { firstName: words.slice(0, -1).join(' '), lastName: words[words.length - 1]! };
+}
+
 /** An Accept.js payment nonce (checkout and card update). Card data never reaches us. */
 export const acceptNonce = z.object({
   dataDescriptor: z.literal('COMMON.ACCEPT.INAPP.PAYMENT', {
@@ -32,7 +55,7 @@ export const checkoutBody = z.object({
     recurringAuth: ticked,
   }),
   /** Accept.js nonce. Card data never reaches this server (REQ-CHK-2). */
-  payment: z.object({ opaqueData: acceptNonce }),
+  payment: z.object({ opaqueData: acceptNonce, nameOnCard: nameOnCardField.optional() }),
 });
 
 export type CheckoutInput = z.output<typeof checkoutBody>;

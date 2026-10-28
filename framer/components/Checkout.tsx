@@ -250,7 +250,8 @@ export default function Checkout(props: Props) {
             tokenize: () => tokenizeCard(config.data, form),
             send: (opaqueData) =>
               callApi<CheckoutResponse>(base, 'POST', '/v1/checkout', {
-                body: { ...sending, payment: { opaqueData } },
+                // The name on the card is Authorize.Net's bill-to name (K10).
+                body: { ...sending, payment: { opaqueData, nameOnCard: form.nameOnCard.trim() } },
                 idempotencyKey: state.key,
                 timeoutMs: 60_000,
               }),
@@ -290,7 +291,10 @@ export default function Checkout(props: Props) {
         return;
       }
       const field = errorField(outcome.error);
-      if (field && !next.pinned) setErrors({ [field]: outcome.error.message });
+      // While a purchase is held only the card can change, so only its fields are marked.
+      if (field && (!next.pinned || CARD_FIELDS.includes(field))) {
+        setErrors({ [field]: outcome.error.message });
+      }
       const code = outcome.error.code;
       const here = `${window.location.pathname}${window.location.search}`;
       setBanner({

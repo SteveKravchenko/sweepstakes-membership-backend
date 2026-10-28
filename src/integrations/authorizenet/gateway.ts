@@ -291,10 +291,10 @@ export function chargeRequest(input: ChargeInput): Record<string, unknown> {
       order: { invoiceNumber: input.invoiceNumber, description: input.description.slice(0, 255) },
       customer: { type: 'individual', id: input.customerId, email: input.email },
       billTo: {
-        firstName: b.firstName.slice(0, 50),
-        lastName: b.lastName.slice(0, 50),
-        address: b.address.slice(0, 60),
-        city: b.city.slice(0, 40),
+        ...(b.firstName ? { firstName: cut(b.firstName, 50) } : {}),
+        lastName: cut(b.lastName, 50),
+        address: cut(b.address, 60),
+        city: cut(b.city, 40),
         state: b.state,
         zip: b.zip,
         country: 'US',
@@ -363,10 +363,10 @@ export function paymentProfileUpdateRequest(input: CardUpdateInput): Record<stri
   const received = input.previous.billTo;
   const values: Record<string, string | undefined> = {
     ...received,
-    firstName: ours.firstName.slice(0, 50),
-    lastName: ours.lastName.slice(0, 50),
-    address: ours.address.slice(0, 60),
-    city: ours.city.slice(0, 40),
+    firstName: cut(ours.firstName, 50),
+    lastName: cut(ours.lastName, 50),
+    address: cut(ours.address, 60),
+    city: cut(ours.city, 40),
     state: ours.state,
     zip: ours.zip,
     country: 'US',
@@ -396,12 +396,21 @@ export function paymentProfileUpdateRequest(input: CardUpdateInput): Record<stri
 }
 
 /** `billTo` from our address of record, in XSD order (no phone: optional, kept encrypted). */
+/**
+ * Cuts to `max` characters without splitting one (an emoji is two UTF-16 units; half of one
+ * would make the JSON request invalid).
+ */
+export function cut(value: string, max: number): string {
+  return Array.from(value).slice(0, max).join('');
+}
+
 function recordBillTo(b: BillTo): Record<string, string> {
   return {
-    firstName: b.firstName.slice(0, 50),
-    lastName: b.lastName.slice(0, 50),
-    address: b.address.slice(0, 60),
-    city: b.city.slice(0, 40),
+    // A one-word name on the card has no first name (K10): left out, not sent empty.
+    ...(b.firstName ? { firstName: cut(b.firstName, 50) } : {}),
+    lastName: cut(b.lastName, 50),
+    address: cut(b.address, 60),
+    city: cut(b.city, 40),
     state: b.state,
     zip: b.zip,
     country: 'US',
