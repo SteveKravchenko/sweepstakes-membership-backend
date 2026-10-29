@@ -14,7 +14,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from 'react';
-import { ControlType, RenderTarget, type PropertyControl } from 'framer';
+import { ControlType, RenderTarget, type ControlDescription } from 'framer';
 import {
   acceptCardData,
   acceptJsProblem,
@@ -65,7 +65,7 @@ export interface ServerProps {
 }
 
 /** "Server": Live on the real pages, Staging on Kirill's hidden test copies (D41). */
-export const serverControls: Record<string, PropertyControl> = {
+export const serverControls: Record<string, ControlDescription> = {
   server: {
     type: ControlType.Enum,
     title: 'Server',
@@ -103,7 +103,7 @@ export interface StyleProps {
 }
 
 /** Look and feel: Kirill matches the page design here (he never renames these properties). */
-export const styleControls: Record<string, PropertyControl> = {
+export const styleControls: Record<string, ControlDescription> = {
   font: {
     type: ControlType.Font,
     title: 'Font',
@@ -233,7 +233,7 @@ export function makeStyles(p: StyleProps): Styles {
 }
 
 /** A "Preview state" property: Kirill styles each state on the canvas without real data. */
-export function previewControl(options: string[], titles: string[]): PropertyControl {
+export function previewControl(options: string[], titles: string[]): ControlDescription {
   return {
     type: ControlType.Enum,
     title: 'Canvas shows',
