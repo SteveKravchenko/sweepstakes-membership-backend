@@ -19,7 +19,7 @@ declare module 'framer' {
     BorderRadius = 'borderradius',
   }
 
-  export interface PropertyControl {
+  export interface ControlDescription {
     type: ControlType;
     title?: string;
     description?: string;
@@ -30,7 +30,7 @@ declare module 'framer' {
 
   export function addPropertyControls(
     component: ComponentType<never>,
-    controls: Record<string, PropertyControl>,
+    controls: Record<string, ControlDescription>,
   ): void;
 
   export enum RenderTarget {
