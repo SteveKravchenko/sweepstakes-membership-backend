@@ -184,7 +184,16 @@ export function makeStyles(p: StyleProps): Styles {
   return {
     root: { ...font, color: text, display: 'flex', flexDirection: 'column', gap, width: '100%' },
     row: { display: 'flex', flexWrap: 'wrap', gap },
-    cell: { flex: '1 1 200px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 6 },
+    // A field box. In a row: at least 200px wide, side by side, wrapping when narrow. A 200px
+    // flex-basis would also make a field that sits in a column (email, password) 200px TALL, so the
+    // width floor is a min-width and the basis is 0 (no extra height in a column).
+    cell: {
+      flex: '1 1 0',
+      minWidth: 'min(200px, 100%)',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 6,
+    },
     label: { ...font, fontSize: '0.875em', color: p.labelColor ?? '#344054', textAlign: 'left' },
     input,
     inputError: { ...input, borderColor: error },
