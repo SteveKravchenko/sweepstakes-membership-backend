@@ -634,6 +634,30 @@ describe('email worker: edge cases from the review', () => {
     expect(jobs).toHaveLength(1);
   });
 
+  it('a change undone and skipped by the worker, then asked again, still gets its one email', async () => {
+    await app();
+    const a = await checkout();
+    await run();
+    const deps = { db: t.db, clock: t.clock, downgradesAllowed: true };
+    const plan = { tierCode: 'ambassador', billingPeriod: 'monthly' as const };
+    await requestPlanChange(deps, a.membershipId, plan);
+    await cancelPlanChange(deps, a.membershipId);
+    await run();
+    expect((await job('email.plan_changed'))?.lastError).toBe('skipped:change_undone');
+    // Asked again (staging, 2026-11-01: no email at all before this fix).
+    t.clock.set(ct('2027-04-10', '12:30:00'));
+    await requestPlanChange(deps, a.membershipId, plan);
+    await run();
+    expect(t.mailer.ofTemplate('plan_changed')).toHaveLength(1);
+    // Once it went out, undoing and redoing the same change sends no more.
+    await cancelPlanChange(deps, a.membershipId);
+    await requestPlanChange(deps, a.membershipId, plan);
+    await run();
+    expect(t.mailer.ofTemplate('plan_changed')).toHaveLength(1);
+    const jobs = await t.db.select().from(outbox).where(eq(outbox.type, 'email.plan_changed'));
+    expect(jobs).toHaveLength(1);
+  });
+
   it('a VIP confirmation still queued after the end is not sent', async () => {
     await app();
     const a = await checkout();
