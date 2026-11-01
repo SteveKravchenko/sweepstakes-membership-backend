@@ -12,6 +12,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import CardUpdate from '../components/CardUpdate.tsx';
 import Checkout from '../components/Checkout.tsx';
+import EntryHistory from '../components/EntryHistory.tsx';
+import LoginForm from '../components/LoginForm.tsx';
 import { withPickPatron } from '../components/CheckoutOverrides.tsx';
 import ResetPassword from '../components/ResetPassword.tsx';
 import { LOCKED_NOTE, PENDING_STORAGE_KEY } from '../components/VfgCore.tsx';
@@ -397,5 +399,44 @@ describe('ResetPassword: every copy on the page gets the token (Framer breakpoin
     const reset = sent.find((r) => r.path === '/v1/auth/password/reset')!;
     expect(reset.body.token).toBe(token);
     expect(page()).toContain('This link has expired or was already used');
+  });
+});
+
+describe('Logged out (MT3-12): a member page sends the visitor to log in, and back', () => {
+  const visit = (path: string) => window.history.replaceState(null, '', path);
+  const navigation = () => vi.spyOn(window.location, 'assign').mockImplementation(() => undefined);
+
+  it('a member page without a session goes to the login page, remembering where to return', async () => {
+    const assign = navigation();
+    visit('/test-account');
+    answers.push(() => apiError(401, 'UNAUTHORIZED', 'Please log in.'));
+    await mount(<EntryHistory server="custom" customServer={API} loginPath="/test-login" />);
+    expect(sent.map((r) => r.path)).toEqual(['/v1/me/entries']);
+    expect(assign).toHaveBeenCalledWith('/test-login?next=%2Ftest-account');
+  });
+
+  it('after logging in, the member lands on the page asked for', async () => {
+    const assign = navigation();
+    visit('/test-login?next=%2Ftest-account');
+    answers.push(() => apiError(401, 'UNAUTHORIZED')); // GET /v1/me: not logged in yet
+    answers.push(() => json(200, { ok: true })); // POST /v1/auth/login
+    await mount(<LoginForm server="custom" customServer={API} afterLoginPath="/test-dashboard" />);
+    await type('email', 'flow.member@example.com');
+    await type('password', 'correct horse 2028');
+    await press();
+    expect(sent.map((r) => r.path)).toEqual(['/v1/me', '/v1/auth/login']);
+    expect(assign).toHaveBeenLastCalledWith('/test-account');
+  });
+
+  it('a next= pointing to another site is ignored (no open redirect)', async () => {
+    const assign = navigation();
+    visit('/test-login?next=%2F%2Fevil.example');
+    answers.push(() => apiError(401, 'UNAUTHORIZED'));
+    answers.push(() => json(200, { ok: true }));
+    await mount(<LoginForm server="custom" customServer={API} afterLoginPath="/test-dashboard" />);
+    await type('email', 'flow.member@example.com');
+    await type('password', 'correct horse 2028');
+    await press();
+    expect(assign).toHaveBeenLastCalledWith('/test-dashboard');
   });
 });
