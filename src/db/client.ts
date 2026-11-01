@@ -13,7 +13,7 @@ export interface DbOptions {
    * the chain AND the host name (Supabase's `sslmode=verify-full` with `sslrootcert`).
    */
   caCertificate?: string;
-  /** Connections per instance. Supabase's serverless guidance: 1 behind the transaction pooler. */
+  /** Connections per instance: 1 (serverless; the session pooler has few slots). */
   maxConnections?: number;
 }
 
@@ -45,10 +45,14 @@ export function postgresSettings(
   return {
     url,
     options: {
-      // Supabase's transaction pooler (port 6543) doesn't support prepared statements.
+      // Use Supabase's SESSION pooler (port 5432), not the transaction pooler (6543): with the
+      // transaction pooler, a request that sends several queries at once on this connection
+      // hung 9 times in 10 on staging (D73). No prepared statements either way.
       prepare: false,
       max: options.maxConnections ?? 1,
       connect_timeout: 10,
+      // Each session-pooler connection holds a server slot: let an idle instance give it back.
+      idle_timeout: 20,
       ...(options.caCertificate
         ? { ssl: { ca: options.caCertificate, rejectUnauthorized: true } }
         : {}),

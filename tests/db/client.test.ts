@@ -1,20 +1,22 @@
 /**
- * Hosted database connection settings (staging deployment): Supabase transaction pooler with
+ * Hosted database connection settings (staging deployment): Supabase session pooler with
  * verified TLS. Only the settings are checked; nothing connects. Placeholder URLs, no real host.
  */
 import { describe, expect, it } from 'vitest';
 import { postgresSettings } from '../../src/db/client';
 
 const CA = '-----BEGIN CERTIFICATE-----\nplaceholder\n-----END CERTIFICATE-----\n';
-const POOLER = 'postgresql://postgres.projectref:pass%40word@pooler.example.test:6543/postgres';
+const POOLER = 'postgresql://postgres.projectref:pass%40word@pooler.example.test:5432/postgres';
 
 describe('postgresSettings', () => {
-  it('pins the CA with full verification, no prepared statements, one connection', () => {
+  it('pins the CA with full verification, no prepared statements, one connection (D73)', () => {
     const { url, options } = postgresSettings(POOLER, { caCertificate: CA });
     expect(url).toBe(POOLER);
     expect(options).toMatchObject({
       prepare: false,
       max: 1,
+      // An idle instance gives its session-pooler slot back.
+      idle_timeout: 20,
       ssl: { ca: CA, rejectUnauthorized: true },
     });
   });

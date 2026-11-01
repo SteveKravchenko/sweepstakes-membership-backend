@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  brandName,
   EMAIL_TEMPLATES,
   escapeHtml,
   renderCancellation,
@@ -113,7 +114,8 @@ describe('email templates', () => {
     expect(reminder!.text).toContain('$100.00');
     expect(cancel!.text).toContain('active through May 31, 2027');
     expect(cancel!.text).toContain('Entries from months you paid for stay');
-    expect(card!.text).toContain('MasterCard ending 0015');
+    // Authorize.Net's 'MasterCard' is shown as on the account page.
+    expect(card!.text).toContain('Mastercard ending 0015');
     expect(plan!.text).toContain('From June 10, 2027, your plan is Ambassador (monthly) at $50.00');
     expect(vip!.text).toContain('a member through June 30, 2027');
     expect(vip!.text).toContain('doubled entries you have already earned stay');
@@ -142,5 +144,13 @@ describe('email templates', () => {
       expect(`${e.text}${e.html}`, e.template).not.toMatch(/\d{13,19}/);
       expect(e.html, e.template).not.toMatch(/<img/i);
     }
+  });
+
+  it('names card brands as the account page does (Authorize.Net spellings normalized)', () => {
+    expect(brandName('MasterCard')).toBe('Mastercard');
+    expect(brandName('AmericanExpress')).toBe('American Express');
+    expect(brandName('Visa')).toBe('Visa');
+    expect(brandName('DinersClub')).toBe('DinersClub');
+    expect(brandName(null)).toBeNull();
   });
 });
