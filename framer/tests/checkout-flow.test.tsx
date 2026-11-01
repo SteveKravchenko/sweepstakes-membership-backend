@@ -14,6 +14,7 @@ import CardUpdate from '../components/CardUpdate.tsx';
 import Checkout from '../components/Checkout.tsx';
 import EntryHistory from '../components/EntryHistory.tsx';
 import LoginForm from '../components/LoginForm.tsx';
+import ProfileForm from '../components/ProfileForm.tsx';
 import { withPickPatron } from '../components/CheckoutOverrides.tsx';
 import ResetPassword from '../components/ResetPassword.tsx';
 import { LOCKED_NOTE, PENDING_STORAGE_KEY } from '../components/VfgCore.tsx';
@@ -438,5 +439,31 @@ describe('Logged out (MT3-12): a member page sends the visitor to log in, and ba
     await type('password', 'correct horse 2028');
     await press();
     expect(assign).toHaveBeenLastCalledWith('/test-dashboard');
+  });
+});
+
+describe('Account forms: a new attempt clears the last result (MT3-09)', () => {
+  it('ProfileForm: "Your details are saved." does not stay next to a refused state', async () => {
+    const profile = {
+      firstName: 'Avery',
+      lastName: 'Lane',
+      email: 'flow.member@example.com',
+      emailVerified: true,
+      phone: '+15125550142',
+      address: { addressLine1: '1 Test St', city: 'Austin', state: 'TX', zip: '78701' },
+    };
+    answers.push(() => json(200, { profile })); // GET /v1/me/profile
+    answers.push(() =>
+      json(200, { profile: { ...profile, address: { ...profile.address, zip: '78702' } } }),
+    );
+    await mount(<ProfileForm server="custom" customServer={API} />);
+    await type('zip', '78702');
+    await press();
+    expect(page()).toContain('Your details are saved.');
+    await type('state', 'NY');
+    await press();
+    expect(page()).toContain('residents of New York and Florida are not eligible');
+    expect(page()).not.toContain('Your details are saved.');
+    expect(sent.filter((r) => r.path === '/v1/me/profile')).toHaveLength(2); // GET + one PATCH, no second PATCH
   });
 });

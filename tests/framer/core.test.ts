@@ -39,6 +39,7 @@ import {
   INELIGIBLE_STATES,
   isAcceptJsUrl,
   loginRedirect,
+  withArticle,
   luhnValid,
   membershipStatusLabel,
   mustReuseKey,
@@ -818,5 +819,11 @@ describe('words and numbers', () => {
       drawDate: 'July 14, 2027',
       daysUntilDraw: '95',
     });
+  });
+
+  it('a plan name in a sentence gets a or an ("an Explorer member", MT3-05)', () => {
+    expect(withArticle('Explorer')).toBe('an Explorer');
+    expect(withArticle('Ambassador')).toBe('an Ambassador');
+    expect(withArticle('Patron')).toBe('a Patron');
   });
 });
