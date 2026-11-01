@@ -42,6 +42,7 @@ import {
   submitCheckout,
   UNCONFIRMED_MESSAGE,
   US_STATES,
+  withArticle,
   type CheckoutField,
   type CheckoutForm,
   type CheckoutKeyState,
@@ -352,7 +353,7 @@ export default function Checkout(props: Props) {
           <>
             <p style={s.muted}>
               {membership
-                ? `You're now a ${membership.tierName} member. Your next payment is on ${formatDate(membership.nextBillingDate)}.`
+                ? `You're now ${withArticle(membership.tierName)} member. Your next payment is on ${formatDate(membership.nextBillingDate)}.`
                 : "You're now a member."}
             </p>
             <Notice s={s} tone="info">

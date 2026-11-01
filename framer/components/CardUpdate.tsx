@@ -88,6 +88,7 @@ export default function CardUpdate(props: Props) {
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
     if (design) return;
+    setMessage(null); // a new attempt: no old result next to new errors
     const problems = cardProblems(card, ctToday());
     setErrors(problems);
     if (Object.keys(problems).length > 0) return;

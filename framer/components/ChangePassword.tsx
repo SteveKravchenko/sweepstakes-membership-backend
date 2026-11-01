@@ -54,6 +54,7 @@ export default function ChangePassword(props: Props) {
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
     if (design || !base) return;
+    setMessage(null); // a new attempt: no old result next to new errors
     const found: Partial<Record<Field, string>> = {
       current: values.current ? undefined : 'Please enter your current password.',
       next: passwordProblem(values.next) ?? undefined,

@@ -106,6 +106,8 @@ export default function ProfileForm(props: Props) {
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
     if (design || !base) return;
+    // A new attempt: the last result ("Your details are saved.") must not stay next to new errors.
+    setMessage(null);
     const problems = profileProblems(f);
     setErrors(problems);
     if (Object.keys(problems).length > 0) return;

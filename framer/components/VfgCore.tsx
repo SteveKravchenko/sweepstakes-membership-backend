@@ -1151,6 +1151,11 @@ export function formatUsd(cents: number): string {
 
 export const PERIOD_LABELS: Record<string, string> = { monthly: 'Monthly', annual: 'Annual' };
 
+/** "a Patron", "an Explorer", "an Ambassador": the article for a plan name in a sentence. */
+export function withArticle(name: string): string {
+  return `${/^[aeiou]/i.test(name.trim()) ? 'an' : 'a'} ${name}`;
+}
+
 export function planLabel(tierName: string, period: string): string {
   return `${tierName} · ${PERIOD_LABELS[period] ?? period}`;
 }
