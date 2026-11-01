@@ -68,6 +68,20 @@ function compose(
 
 const hi = (firstName: string) => `Hi ${firstName},`;
 
+/** The card brand as members know it and as the account page shows it: Authorize.Net's own
+ * spellings ("MasterCard", "AmericanExpress") would differ from the page. Unknown brands as given. */
+const BRAND_NAMES: Record<string, string> = {
+  visa: 'Visa',
+  mastercard: 'Mastercard',
+  discover: 'Discover',
+  americanexpress: 'American Express',
+  amex: 'American Express',
+};
+export function brandName(brand: string | null): string | null {
+  if (!brand) return null;
+  return BRAND_NAMES[brand.toLowerCase().replace(/[^a-z]/g, '')] ?? brand;
+}
+
 /** REQ-MAIL-1 + MAIL-8: the welcome email carries the set-password link (D40). */
 export function renderPasswordLink(m: {
   kind: 'set' | 'reset';
@@ -113,7 +127,7 @@ export function renderReceipt(m: {
   ];
   return compose('receipt', `Your Voyage for Good receipt: ${m.amount}`, hi(m.firstName), [
     `Thank you! We received ${m.amount} for ${what}.`,
-    `Plan: ${m.planName} (${m.period}). Paid on ${m.paidOn}${m.card ? ` with ${m.card.brand ?? 'your card'} ending ${m.card.last4}` : ''}.`,
+    `Plan: ${m.planName} (${m.period}). Paid on ${m.paidOn}${m.card ? ` with ${brandName(m.card.brand) ?? 'your card'} ending ${m.card.last4}` : ''}.`,
     ...(m.nextBillingDate ? [`Your next payment is due on ${m.nextBillingDate}.`] : []),
     'This membership is not a tax-deductible donation.',
     { button: 'View my account', url: m.accountUrl },
@@ -181,7 +195,7 @@ export function renderCardUpdated(m: {
   accountUrl: string;
 }): RenderedEmail {
   return compose('card_updated', 'Your card was updated', hi(m.firstName), [
-    `The card for your membership is now ${m.brand ?? 'the card'} ending ${m.last4}.`,
+    `The card for your membership is now ${brandName(m.brand) ?? 'the card'} ending ${m.last4}.`,
     `If you didn't make this change, please contact us right away at ${SUPPORT}.`,
     { button: 'View my account', url: m.accountUrl },
   ]);
