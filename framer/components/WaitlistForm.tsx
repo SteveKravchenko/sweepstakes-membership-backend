@@ -124,7 +124,8 @@ export default function WaitlistForm(props: Props) {
             if (problem) setProblem(null);
           }}
           error={fieldError}
-          style={{ flex: '1 1 220px' }}
+          // Same rule as the field box (VfgUi cell): a width floor, no 220px height when stacked.
+          style={{ flex: '1 1 0', minWidth: 'min(220px, 100%)' }}
         />
         <Button
           s={s}
