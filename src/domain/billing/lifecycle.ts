@@ -251,6 +251,8 @@ export async function requestPlanChange(
   });
   // REQ-MAIL-7: "your plan change is scheduled" (skipped by the worker if undone first). One
   // email per waiting plan and billing date: undoing and redoing the same change sends no more.
+  // But if the worker already SKIPPED it because it was undone, asking again re-arms that job:
+  // otherwise the member would have a scheduled change and no email at all (MT3-10).
   await deps.db
     .insert(outbox)
     .values({
@@ -258,7 +260,11 @@ export async function requestPlanChange(
       payload: { membershipId },
       dedupeKey: `email.plan_changed:${membershipId}:${plan.tierCode}:${plan.billingPeriod}:${effectiveOn}`,
     })
-    .onConflictDoNothing({ target: outbox.dedupeKey });
+    .onConflictDoUpdate({
+      target: outbox.dedupeKey,
+      set: { doneAt: null, attempts: 0, lastError: null, nextAttemptAt: sql`now()` },
+      setWhere: sql`${outbox.doneAt} is not null and ${outbox.lastError} = 'skipped:change_undone'`,
+    });
   return { effectiveOn };
 }
 
