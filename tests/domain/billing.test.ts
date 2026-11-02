@@ -21,6 +21,7 @@ import {
 } from '../../src/domain/billing/lifecycle';
 import { firstPeriod } from '../../src/domain/billing/periods';
 import {
+  loadBillingPolicy,
   chargeTry,
   fixDeadline,
   fixWindowEnd,
@@ -43,6 +44,7 @@ import { createTestApp, postJson, type TestApp } from '../helpers/app';
 import { cloneTestDb, createTestDb, type TestDb } from '../helpers/db';
 import { CLOSE, ct, Q2_2027, TIERS } from '../helpers/entries';
 import { insertMember } from '../helpers/factories';
+import { createSweepstakes } from '../../src/domain/sweepstakes/manage';
 
 let t: TestApp;
 let deps: BillingDeps;
@@ -675,6 +677,38 @@ describe('failed payments: day-3 retry and the 7-day fix window (A10)', () => {
     await runBilling(deps);
     expect((await membership(membershipId)).status).toBe('expired');
     expect(t.gateway.profileCharges).toHaveLength(1); // never charged after the close
+  });
+
+  it("a June charge keeps Q2's 7-day window when the next drawing is current and allows 14 (M4.0)", async () => {
+    await createSweepstakes(
+      t.db,
+      {
+        code: 'q3-2027',
+        name: 'Q3 2027 test drawing',
+        periodStartAt: ct('2027-07-01'),
+        periodEndAt: ct('2027-10-01'),
+        emailPeriodStartAt: ct('2027-07-01'),
+        emailPeriodEndAt: ct('2027-08-01'),
+        enrollmentStartAt: ct('2027-08-01'),
+        enrollmentEndAt: ct('2027-10-01'),
+        perPersonCap: 350,
+        drawDate: '2027-10-14',
+        rulesVersion: 'test',
+        settings: { failed_payment_cure_days: 14 },
+      },
+      'admin:test',
+      t.clock.now(),
+    );
+    const { membershipId } = await seed({ joined: '2027-05-28' });
+    t.gateway.onProfileCharge = () => t.gateway.decline();
+    at('2027-06-28');
+    expect(await runBilling(deps)).toMatchObject({ declined: 1 });
+    at('2027-07-06', '00:00:01'); // Q3 is current: the policy says 14 days, Q2's own say 7
+    const policy = await loadBillingPolicy(t.db, t.clock.now());
+    expect(policy.cureDays).toBe(14);
+    await runBilling({ ...deps, policy });
+    expect((await membership(membershipId)).status).toBe('expired');
+    expect(t.gateway.profileCharges).toHaveLength(1);
   });
 
   it('no fix starts in the last 2 minutes before the deadline (it could be approved after it)', async () => {

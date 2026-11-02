@@ -9,6 +9,7 @@ import type { Db } from '../../db/client.js';
 import { adminAuditLog, ruleSettings, sweepstakes } from '../../db/schema.js';
 import type { SweepstakesRow } from '../../db/queries/catalog.js';
 import { log } from '../../lib/log.js';
+import { ctDate, ctToInstant, isValidDate } from '../../lib/time.js';
 import { entrySettingsSchema, type EntrySettings } from '../entries/settings.js';
 
 export interface NewSweepstakes {
@@ -36,24 +37,43 @@ export class SweepstakesSetupError extends Error {
 
 const CODE = /^[a-z0-9][a-z0-9-]{1,40}$/;
 
+/** Taken by every change to sweepstakes dates (create now; date edits on the admin page, M4.2). */
+export const SWEEPSTAKES_LOCK = 'app.sweepstakes.dates';
+
 /** The end the engine uses: the sponsor's early end if it is earlier (REQ-ENT-11). */
 const endOf = (s: { periodEndAt: Date; effectiveEndAt: Date | null }) =>
   s.effectiveEndAt && s.effectiveEndAt < s.periodEndAt ? s.effectiveEndAt : s.periodEndAt;
 
+/** A boundary is a CT midnight (the rules' days end at 11:59 p.m. CT; ends are exclusive). */
+const isCtMidnight = (d: Date) => ctToInstant(ctDate(d)).getTime() === d.getTime();
+
 /**
- * Creates a sweepstakes with a full, valid copy of the rule settings, or nothing at all. Refused
- * before anything is written: a bad code, dates out of order, enrollment outside the period, a
- * period overlapping another sweepstakes (the current one is "the one that hasn't ended yet and
- * started first", so overlaps would make two drawings current at once), or settings that don't
- * parse (the same strict schema the billing run uses). The action goes to the admin audit log.
+ * Creates the NEXT sweepstakes with a full, valid copy of the rule settings, or nothing at all.
+ * Refused before anything is written: a bad code or draw date, a boundary that isn't a CT
+ * midnight, dates out of order, enrollment or the email period outside the period, a period that
+ * isn't in the future and after every existing drawing (a past or earlier one would become the
+ * current drawing at once: enrollment, billing settings and fix windows would follow it), or
+ * settings that don't parse (the same strict schema the billing run uses). Audited in full.
  */
 export async function createSweepstakes(
   db: Db,
   input: NewSweepstakes,
   actor: string,
+  now: Date,
 ): Promise<SweepstakesRow> {
   if (!CODE.test(input.code)) throw new SweepstakesSetupError('code: lowercase letters, digits, -');
   if (!input.name.trim()) throw new SweepstakesSetupError('name is required');
+  const boundaries = [
+    input.periodStartAt,
+    input.periodEndAt,
+    input.emailPeriodStartAt,
+    input.emailPeriodEndAt,
+    input.enrollmentStartAt,
+    input.enrollmentEndAt,
+  ];
+  if (!boundaries.every(isCtMidnight)) {
+    throw new SweepstakesSetupError('every date must be a day boundary (00:00 Central Time)');
+  }
   if (!(input.periodStartAt < input.periodEndAt)) throw new SweepstakesSetupError('period order');
   if (!(input.emailPeriodStartAt < input.emailPeriodEndAt)) {
     throw new SweepstakesSetupError('email period order');
@@ -64,19 +84,39 @@ export async function createSweepstakes(
   if (input.enrollmentStartAt < input.periodStartAt || input.enrollmentEndAt > input.periodEndAt) {
     throw new SweepstakesSetupError('enrollment must be inside the period');
   }
+  if (
+    input.emailPeriodStartAt < input.periodStartAt ||
+    input.emailPeriodEndAt > input.periodEndAt ||
+    input.emailPeriodStartAt > input.enrollmentStartAt
+  ) {
+    throw new SweepstakesSetupError(
+      'the email period must be inside the period, before enrollment',
+    );
+  }
   if (!Number.isInteger(input.perPersonCap) || input.perPersonCap <= 0) {
     throw new SweepstakesSetupError('per-person cap must be a positive whole number');
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.drawDate)) throw new SweepstakesSetupError('draw date');
+  if (!isValidDate(input.drawDate) || input.drawDate < ctDate(input.periodEndAt)) {
+    throw new SweepstakesSetupError('draw date must be a real date after the period');
+  }
+  if (!(input.periodStartAt > now))
+    throw new SweepstakesSetupError('the period must be in the future');
+  const changes = Object.entries(input.settings ?? {});
+  for (const [key, value] of changes) {
+    if (!Object.hasOwn(entrySettingsSchema.shape, key)) {
+      throw new SweepstakesSetupError(`unknown setting ${key}`);
+    }
+    if (value === undefined) throw new SweepstakesSetupError(`no value for ${key}`);
+  }
 
   return db.transaction(async (tx) => {
-    // One creation at a time, so two overlapping ones can't both pass the overlap check.
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtext('app.sweepstakes.create'))`);
+    // One creation at a time, so two overlapping ones can't both pass the checks below.
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${SWEEPSTAKES_LOCK}))`);
     const existing = await tx.select().from(sweepstakes).orderBy(asc(sweepstakes.periodStartAt));
     for (const s of existing) {
       if (s.code === input.code) throw new SweepstakesSetupError('code already used');
-      if (input.periodStartAt < endOf(s) && s.periodStartAt < input.periodEndAt) {
-        throw new SweepstakesSetupError(`period overlaps ${s.code}`);
+      if (input.periodStartAt < endOf(s)) {
+        throw new SweepstakesSetupError(`the period must start after ${s.code} ends`);
       }
     }
     const source = input.copySettingsFrom
@@ -88,10 +128,7 @@ export async function createSweepstakes(
       .from(ruleSettings)
       .where(eq(ruleSettings.sweepstakesId, source.id));
     const values: Record<string, unknown> = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-    for (const [key, value] of Object.entries(input.settings ?? {})) {
-      if (!(key in values)) throw new SweepstakesSetupError(`unknown setting ${key}`);
-      values[key] = value;
-    }
+    for (const [key, value] of changes) values[key] = value;
     const parsed = entrySettingsSchema.safeParse(values);
     if (!parsed.success) {
       const keys = [...new Set(parsed.error.issues.flatMap((i) => issueKeys(i)))];
@@ -130,12 +167,18 @@ export async function createSweepstakes(
       targetId: created!.id,
       after: {
         code: created!.code,
+        name: created!.name,
         periodStartAt: created!.periodStartAt.toISOString(),
         periodEndAt: created!.periodEndAt.toISOString(),
+        emailPeriodStartAt: created!.emailPeriodStartAt.toISOString(),
+        emailPeriodEndAt: created!.emailPeriodEndAt.toISOString(),
         enrollmentStartAt: created!.enrollmentStartAt.toISOString(),
         enrollmentEndAt: created!.enrollmentEndAt.toISOString(),
+        perPersonCap: created!.perPersonCap,
+        drawDate: created!.drawDate,
+        rulesVersion: created!.rulesVersion,
         settingsCopiedFrom: source.code,
-        changedSettings: input.settings ?? {},
+        changedSettings: Object.fromEntries(changes),
       },
     });
     return created!;
@@ -150,11 +193,19 @@ export interface SettingsProblem {
 
 /**
  * Every sweepstakes must have a complete, valid set of settings (the strict schema: no key
- * missing, none unknown). Logs one ALERT per sweepstakes that hasn't; [] when all are fine.
+ * missing, none unknown), and no two may overlap (a row added or edited by hand in SQL). Logs one
+ * ALERT per problem; [] when all are fine. Closed drawings are checked too: a stricter settings
+ * schema later needs a migration for the old drawings as well.
  */
-export async function checkSweepstakesSettings(db: Db): Promise<SettingsProblem[]> {
+export async function checkSweepstakes(db: Db): Promise<SettingsProblem[]> {
   const all = await db
-    .select({ id: sweepstakes.id, code: sweepstakes.code })
+    .select({
+      id: sweepstakes.id,
+      code: sweepstakes.code,
+      periodStartAt: sweepstakes.periodStartAt,
+      periodEndAt: sweepstakes.periodEndAt,
+      effectiveEndAt: sweepstakes.effectiveEndAt,
+    })
     .from(sweepstakes)
     .orderBy(desc(sweepstakes.periodStartAt));
   const rows = await db
@@ -172,6 +223,18 @@ export async function checkSweepstakesSettings(db: Db): Promise<SettingsProblem[
       : ['*'];
     problems.push({ sweepstakes: s.code, keys });
     log.error('ALERT: sweepstakes rule settings missing or invalid', { sweepstakes: s.code, keys });
+  }
+  // Newest first: each one must start after the one before it ends.
+  for (let i = 0; i + 1 < all.length; i++) {
+    const later = all[i]!;
+    const earlier = all[i + 1]!;
+    if (later.periodStartAt < endOf(earlier)) {
+      problems.push({ sweepstakes: later.code, keys: [`overlaps ${earlier.code}`] });
+      log.error('ALERT: sweepstakes periods overlap', {
+        sweepstakes: later.code,
+        other: earlier.code,
+      });
+    }
   }
   return problems;
 }

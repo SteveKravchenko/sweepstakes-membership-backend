@@ -20,7 +20,7 @@
  * Hardened after an independent review (D47).
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { and, eq, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
 import { findTier, getCurrentSweepstakes } from '../../db/queries/catalog.js';
 import {
@@ -270,7 +270,8 @@ export async function fixDeadline(
       end: sweepstakes.periodEndAt,
       early: sweepstakes.effectiveEndAt,
     })
-    .from(sweepstakes);
+    .from(sweepstakes)
+    .orderBy(asc(sweepstakes.periodStartAt)); // deterministic, even if two overlapped by mistake
   for (const s of ends) {
     const end = s.early && s.early < s.end ? s.early : s.end;
     if (due < s.start || due >= end) continue;
