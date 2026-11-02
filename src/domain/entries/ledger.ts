@@ -106,7 +106,7 @@ export async function loadRules(db: Db, sweepstakesId: string): Promise<Sweepsta
   };
 }
 
-function toEntrySweepstakes(s: SweepstakesRow): EntrySweepstakes {
+export function toEntrySweepstakes(s: SweepstakesRow): EntrySweepstakes {
   return {
     enrollmentStartAt: s.enrollmentStartAt,
     enrollmentEndAt: s.enrollmentEndAt,
