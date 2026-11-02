@@ -11,6 +11,7 @@ import { addPropertyControls, ControlType } from 'framer';
 import {
   isDesignMode,
   memberSettings,
+  DEFAULT_SERVER,
   serverControls,
   useApiBase,
   type ServerProps,
@@ -21,7 +22,7 @@ interface Props extends ServerProps {
 }
 
 export default function MemberSettings(props: Props) {
-  const { loginPath = '/login', server = 'live' } = props;
+  const { loginPath = '/login', server = DEFAULT_SERVER } = props;
   const base = useApiBase(props);
   const design = isDesignMode();
 
