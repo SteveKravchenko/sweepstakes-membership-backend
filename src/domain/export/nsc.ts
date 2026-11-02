@@ -1,36 +1,45 @@
 /**
- * The NSC file (M4.1, REQ-EXP-1…7). One CSV row per person with entries: contact details and the
+ * The NSC file (M4.1, REQ-EXP-1…7). One CSV row per account with entries: contact details and the
  * final total. Made by the admin from the close on (Jul 8, 2027 00:00 CT: after the Jun 30
- * deadline and the last 7-day fix window) once every member's run is final (the July 1 list is
- * in). The export takes the sweepstakes' export lock exclusively, so no recompute runs while it
- * reads; its record freezes the runs (post_export_policy). Re-made from the same data, the file is
- * byte-identical (same SHA-256). The file is never stored: only its hash, row count, who and when.
+ * deadline and the last 7-day fix window) once every result of this drawing is final (the July 1
+ * list is in) and made with the current rules. The export takes the sweepstakes' export lock
+ * exclusively, so no recompute runs while it reads; its record freezes the runs
+ * (post_export_policy). After that, a re-export reads the same frozen runs: the same data gives
+ * the same bytes (a member's later contact change gives a new file, flagged `sameAsFirst: false`).
+ * The file is never stored: only its hash, row count, who and when.
  *
  * Personal data: the CSV holds DOB, phone and address. It is handed to the admin over TLS and
- * sent on encrypted (export/encrypt.ts); nothing of it is logged. An internal report lists every
- * member with a run, with or without entries (T50), without DOB, phone or address.
+ * sent on encrypted (export/encrypt.ts); nothing of it is logged (member ids only). An internal
+ * report lists every member with a result, in the file or not and why (T50), without DOB, phone
+ * or address; it flags possible duplicate people (same name and date of birth, Q10).
+ *
+ * Keep this transaction READ COMMITTED: its reads must see what committed before the lock.
  */
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
 import {
   adminAuditLog,
+  entryLines,
   entryRuns,
   exports,
   members,
-  memberships,
   sweepstakes,
 } from '../../db/schema.js';
+import type { SweepstakesRow } from '../../db/queries/catalog.js';
 import { FieldCipher, sha256Hex, type FieldKey } from '../../lib/crypto.js';
 import { log } from '../../lib/log.js';
 import type { Clock } from '../../lib/time.js';
-import { closeAt } from '../entries/engine.js';
+import { closeAt, sweepstakesEnd } from '../entries/engine.js';
 import {
+  ENGINE_VERSION,
   exportLockKey,
   loadRules,
-  pendingEntryJobs,
+  markEntriesDirty,
   processEntryJobs,
+  RECOMPUTE_JOB,
   toEntrySweepstakes,
 } from '../entries/ledger.js';
+import type { EntrySettings } from '../entries/settings.js';
 import { formatUsPhone } from '../members/contact.js';
 
 export interface ExportDeps {
@@ -41,7 +50,12 @@ export interface ExportDeps {
   fieldKeys: FieldKey[];
 }
 
-/** REQ-EXP-2 (required columns first; NSC ignores the extra ones). */
+/**
+ * REQ-EXP-2: the required columns, then three extras NSC may ignore. The extras come from the
+ * frozen result, so they don't change after the close: the tier of the latest credited month,
+ * and Early Bird: `yes` (kept), `lost` (lost before Jun 30; doubled entries already earned stay
+ * in the total), `no`.
+ */
 export const NSC_COLUMNS = [
   'first_name',
   'last_name',
@@ -55,9 +69,7 @@ export const NSC_COLUMNS = [
   'total_entries',
   'member_id',
   'tier',
-  'billing_period',
   'early_bird',
-  'membership_status',
 ] as const;
 
 export const REPORT_COLUMNS = [
@@ -69,9 +81,10 @@ export const REPORT_COLUMNS = [
   'early_bird',
   'in_nsc_file',
   'reason',
+  'possible_duplicate',
 ] as const;
 
-export type ExportRefusal = 'NOT_FOUND' | 'TOO_EARLY' | 'JOBS_PENDING' | 'NOT_FINAL';
+export type ExportRefusal = 'NOT_FOUND' | 'TOO_EARLY' | 'JOBS_PENDING' | 'NOT_FINAL' | 'BAD_DATA';
 
 export class ExportRefusedError extends Error {
   override name = 'ExportRefusedError';
@@ -91,7 +104,7 @@ export interface NscExport {
   sha256: string;
   /** Same bytes as the first export of this sweepstakes (null for the first one). */
   sameAsFirst: boolean | null;
-  /** Everyone with a run (T50): who is in the file and why the others are not. */
+  /** Everyone with a result (T50): who is in the file and why the others are not. */
   reportCsv: string;
 }
 
@@ -100,12 +113,12 @@ export interface NscExport {
 // ---------------------------------------------------------------------------
 
 /**
- * A cell a spreadsheet could run as a formula gets a leading apostrophe (REQ-EXP-3; also tab and
- * carriage return, OWASP). Then RFC 4180 quoting when needed.
+ * A cell a spreadsheet could run as a formula gets a leading apostrophe (REQ-EXP-3; also tab,
+ * carriage return and the full-width ＝＋－＠ some locales treat the same). Then RFC 4180 quoting.
  */
 export function csvCell(value: string | number): string {
   let text = String(value);
-  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+  if (/^[=+\-@\t\r＝＋－＠]/.test(text)) text = `'${text}`;
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
@@ -113,7 +126,7 @@ export function csvLine(cells: readonly (string | number)[]): string {
   return cells.map(csvCell).join(',');
 }
 
-/** UTF-8 text, header row, CRLF after every row (RFC 4180). */
+/** UTF-8 text (no BOM), header row, CRLF after every row (RFC 4180). */
 export function csvText(header: readonly string[], rows: readonly (string | number)[][]): string {
   return [header, ...rows].map((r) => `${csvLine(r)}\r\n`).join('');
 }
@@ -128,124 +141,230 @@ export function usDate(iso: string): string {
 /** Code-point order, independent of the server's locale (same data → same file). */
 const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
+/** JSON with sorted keys, to compare a run's settings snapshot with the current settings. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+      byText(a, b),
+    );
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function chunks<T>(items: readonly T[], size = 1000): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
 // ---------------------------------------------------------------------------
-// The export
+// Readiness (first export only: after it the runs are frozen)
 // ---------------------------------------------------------------------------
 
 /** The first moment the file can be made: the close (03 §2), Jul 8, 2027 00:00 CT for Q2. */
 export async function exportNotBefore(db: Db, sweepstakesId: string): Promise<Date> {
-  const [s] = await db.select().from(sweepstakes).where(eq(sweepstakes.id, sweepstakesId));
-  if (!s) throw new ExportRefusedError('NOT_FOUND', 'No such sweepstakes');
+  const s = await findSweepstakes(db, sweepstakesId);
   const { settings } = await loadRules(db, s.id);
   return closeAt(toEntrySweepstakes(s), settings);
 }
 
+async function findSweepstakes(db: Db, id: string): Promise<SweepstakesRow> {
+  const [s] = await db.select().from(sweepstakes).where(eq(sweepstakes.id, id));
+  if (!s) throw new ExportRefusedError('NOT_FOUND', 'No such sweepstakes');
+  return s;
+}
+
+async function hasExport(db: Db, sweepstakesId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: exports.id })
+    .from(exports)
+    .where(eq(exports.sweepstakesId, sweepstakesId))
+    .limit(1);
+  return Boolean(row);
+}
+
+/** The members whose result this drawing needs: a membership started before its end, or a run. */
+const relevantMembers = (s: SweepstakesRow) => sql`(
+  select member_id from app.memberships where started_at < ${sweepstakesEnd(toEntrySweepstakes(s)).toISOString()}::timestamptz
+  union
+  select member_id from app.entry_runs where sweepstakes_id = ${s.id}
+)`;
+
+interface LatestRun {
+  id: string;
+  memberId: string;
+  status: 'provisional' | 'final' | 'ineligible';
+  total: number;
+  vipState: 'none' | 'pending' | 'kept' | 'lost';
+  rulesVersion: string;
+  settings: unknown;
+  computedAt: Date;
+}
+
+async function latestRuns(db: Db, sweepstakesId: string): Promise<LatestRun[]> {
+  return db
+    .selectDistinctOn([entryRuns.memberId], {
+      id: entryRuns.id,
+      memberId: entryRuns.memberId,
+      status: entryRuns.status,
+      total: entryRuns.total,
+      vipState: entryRuns.vipState,
+      rulesVersion: entryRuns.rulesVersion,
+      settings: entryRuns.settings,
+      computedAt: entryRuns.computedAt,
+    })
+    .from(entryRuns)
+    .where(eq(entryRuns.sweepstakesId, sweepstakesId))
+    .orderBy(entryRuns.memberId, desc(entryRuns.computedAt), desc(entryRuns.createdAt));
+}
+
 /**
- * Makes the NSC file and records it (refused before the close, while entry jobs are pending, or
- * while any member's result is not final). Works the due entry jobs first.
+ * Results made by another engine version or with other settings than this drawing has now (a
+ * setting changed in SQL): the nightly pass would redo them, an export must not freeze them
+ * first. Changes to tiers or drawing dates made on the admin page queue every member at once
+ * (M4.2), so they show up as pending jobs instead.
+ */
+function staleRuns(
+  s: SweepstakesRow,
+  settings: EntrySettings,
+  runs: readonly LatestRun[],
+): string[] {
+  const version = `${s.rulesVersion}+${ENGINE_VERSION}`;
+  const current = canonical(settings);
+  return runs
+    .filter((r) => r.rulesVersion !== version || canonical(r.settings) !== current)
+    .map((r) => r.memberId);
+}
+
+/** Refuses unless every relevant result is worked, final and made with the current rules. */
+async function assertReady(db: Db, s: SweepstakesRow, runs: readonly LatestRun[]): Promise<void> {
+  const [jobs] = await db
+    .select({
+      pending: sql<number>`count(*)::int`,
+      retried: sql<number>`(count(*) filter (where attempts > 0 or last_error is not null))::int`,
+    })
+    .from(sql`app.outbox`)
+    .where(
+      sql`type = ${RECOMPUTE_JOB} and done_at is null
+        and (payload->>'memberId')::uuid in ${relevantMembers(s)}`,
+    );
+  if (jobs && jobs.pending > 0) {
+    if (jobs.retried > 0) {
+      log.error('ALERT: entry recalculations keep failing; the NSC export waits for them', {
+        sweepstakes: s.code,
+        retried: jobs.retried,
+      });
+    }
+    throw new ExportRefusedError(
+      'JOBS_PENDING',
+      `${jobs.pending} entry recalculations are still waiting` +
+        (jobs.retried ? ` (${jobs.retried} after an error: see the alerts)` : '') +
+        '; try again in a few minutes',
+    );
+  }
+  const [unworked] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(sql`${relevantMembers(s)} as m`)
+    .where(
+      sql`not exists (select 1 from app.entry_runs r where r.member_id = m.member_id and r.sweepstakes_id = ${s.id})`,
+    );
+  const provisional = runs.filter((r) => r.status === 'provisional').length;
+  const missing = provisional + (unworked?.n ?? 0);
+  if (missing > 0) {
+    throw new ExportRefusedError(
+      'NOT_FINAL',
+      `${missing} members' entries are not final yet (is the July 1 email list uploaded?)`,
+    );
+  }
+  const { settings } = await loadRules(db, s.id);
+  const stale = staleRuns(s, settings, runs);
+  if (stale.length) {
+    throw new ExportRefusedError(
+      'JOBS_PENDING',
+      `${stale.length} results were made before the latest rule change and are being ` +
+        'recalculated; try again in a few minutes',
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The export
+// ---------------------------------------------------------------------------
+
+/**
+ * Makes the NSC file and records it. The first export of a drawing is refused before the close,
+ * while relevant entry jobs are pending, while any result is not final, or while results made
+ * under older rules are being recalculated (they are queued and worked here first). Later
+ * exports read the frozen results and skip those checks.
  */
 export async function createNscExport(
   deps: ExportDeps,
   sweepstakesId: string,
   actor: string,
 ): Promise<NscExport> {
-  const notBefore = await exportNotBefore(deps.db, sweepstakesId);
+  const s0 = await findSweepstakes(deps.db, sweepstakesId);
+  const notBefore = await exportNotBefore(deps.db, s0.id);
   if (deps.clock.now() < notBefore) {
     throw new ExportRefusedError(
       'TOO_EARLY',
       `The file can be made from ${notBefore.toISOString()} (the close)`,
     );
   }
-  await processEntryJobs(deps, { budgetMs: 20_000 });
+  if (!(await hasExport(deps.db, s0.id))) {
+    await processEntryJobs(deps, { budgetMs: 15_000 });
+    const { settings } = await loadRules(deps.db, s0.id);
+    const stale = staleRuns(s0, settings, await latestRuns(deps.db, s0.id));
+    if (stale.length) {
+      for (const memberId of stale) await markEntriesDirty(deps.db, memberId);
+      await processEntryJobs(deps, { budgetMs: 15_000 });
+    }
+  }
 
   return deps.db.transaction(async (tx) => {
     // Exclusive: every recompute holds this lock shared, so none runs while the file is read.
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${exportLockKey(sweepstakesId)}))`);
-    const pending = await pendingEntryJobs(tx);
-    if (pending > 0) {
-      throw new ExportRefusedError(
-        'JOBS_PENDING',
-        `${pending} entry recalculations are still waiting; try again in a few minutes`,
-      );
-    }
-    const [s] = await tx.select().from(sweepstakes).where(eq(sweepstakes.id, sweepstakesId));
-    const { settings } = await loadRules(tx, sweepstakesId);
+    const s = await findSweepstakes(tx, sweepstakesId);
+    const frozen = await hasExport(tx, s.id);
+    const runs = await latestRuns(tx, s.id);
+    if (!frozen) await assertReady(tx, s, runs);
 
-    // Every member's latest run for this sweepstakes.
-    const runs = await tx
-      .selectDistinctOn([entryRuns.memberId], {
-        memberId: entryRuns.memberId,
-        status: entryRuns.status,
-        total: entryRuns.total,
-        vipState: entryRuns.vipState,
-      })
-      .from(entryRuns)
-      .where(eq(entryRuns.sweepstakesId, sweepstakesId))
-      .orderBy(entryRuns.memberId, desc(entryRuns.computedAt), desc(entryRuns.createdAt));
-    // A member with a membership but no run was never worked (the nightly pass queues everyone
-    // with a membership or a run); a member without either has nothing to count.
-    const [{ n: unworked } = { n: 0 }] = await tx
-      .select({ n: sql<number>`count(distinct ${memberships.memberId})::int` })
-      .from(memberships)
-      .where(
-        sql`not exists (select 1 from ${entryRuns} r where r.member_id = ${memberships.memberId}
-          and r.sweepstakes_id = ${sweepstakesId})`,
-      );
-    const provisional = runs.filter((r) => r.status === 'provisional').length;
-    if (provisional > 0 || unworked > 0) {
-      throw new ExportRefusedError(
-        'NOT_FINAL',
-        `${provisional + unworked} members' entries are not final yet ` +
-          '(is the July 1 email list uploaded?)',
-      );
+    const { settings } = await loadRules(tx, s.id);
+    const tierOf = await tiersOfRuns(tx, runs);
+    const people = new Map<string, typeof members.$inferSelect>();
+    for (const part of chunks(runs.map((r) => r.memberId))) {
+      for (const p of await tx.select().from(members).where(inArray(members.id, part))) {
+        people.set(p.id, p);
+      }
     }
-
-    const people = runs.length
-      ? await tx
-          .select()
-          .from(members)
-          .where(
-            inArray(
-              members.id,
-              runs.map((r) => r.memberId),
-            ),
-          )
-      : [];
-    const latestMembership = new Map<
-      string,
-      { tierCode: string; billingPeriod: string; status: string }
-    >();
-    if (runs.length) {
-      const rows = await tx
-        .selectDistinctOn([memberships.memberId], {
-          memberId: memberships.memberId,
-          tierCode: memberships.tierCode,
-          billingPeriod: memberships.billingPeriod,
-          status: memberships.status,
-        })
-        .from(memberships)
-        .where(
-          inArray(
-            memberships.memberId,
-            runs.map((r) => r.memberId),
-          ),
-        )
-        .orderBy(memberships.memberId, desc(memberships.startedAt), desc(memberships.createdAt));
-      for (const r of rows) latestMembership.set(r.memberId, r);
-    }
-    const byId = new Map(people.map((p) => [p.id, p]));
     const cipher = new FieldCipher(deps.fieldKeys);
+    const dobOf = (p: typeof members.$inferSelect) => {
+      try {
+        return cipher.decrypt(p.dobEnc, 'members.dob');
+      } catch {
+        return null;
+      }
+    };
 
     const fileRows: (string | number)[][] = [];
-    const report: { sortKey: string[]; cells: (string | number)[] }[] = [];
+    const report: {
+      key: [string, string, string];
+      dupKey: string | null;
+      cells: (string | number)[];
+    }[] = [];
     for (const run of runs) {
-      const p = byId.get(run.memberId)!;
-      const earlyBird = run.vipState === 'kept' ? 'yes' : 'no';
+      const p = people.get(run.memberId)!;
+      const earlyBird = run.vipState === 'kept' ? 'yes' : run.vipState === 'lost' ? 'lost' : 'no';
       const inFile =
         run.status === 'final' && (run.total > 0 || settings.export_include_zero_entries);
       const reason = run.status === 'ineligible' ? 'ineligible' : inFile ? '' : 'no entries';
+      const dob = dobOf(p);
       report.push({
-        sortKey: [p.lastName, p.firstName, p.id],
+        key: [p.lastName, p.firstName, p.id],
+        dupKey: dob
+          ? `${p.firstName.trim().toLowerCase()}|${p.lastName.trim().toLowerCase()}|${dob}`
+          : null,
         cells: [
           p.id,
           p.firstName,
@@ -258,14 +377,27 @@ export async function createNscExport(
         ],
       });
       if (!inFile) continue;
-      if (run.total > s!.perPersonCap) {
+      if (run.total > s.perPersonCap) {
         // The engine caps every total; a larger one is a bug, never sent to NSC.
         log.error('ALERT: an entry total above the per-person cap; export stopped', {
           memberId: p.id,
         });
         throw new Error('Entry total above the per-person cap');
       }
-      const m = latestMembership.get(p.id);
+      let telephone: string;
+      let birth: string;
+      try {
+        telephone = formatUsPhone(cipher.decrypt(p.phoneEnc, 'members.phone'));
+        birth = usDate(dob ?? '');
+      } catch {
+        log.error('ALERT: a member has a phone or date of birth the NSC file cannot use', {
+          memberId: p.id,
+        });
+        throw new ExportRefusedError(
+          'BAD_DATA',
+          `Member ${p.id} has a phone or date of birth the file can't use; correct it first`,
+        );
+      }
       fileRows.push([
         p.firstName,
         p.lastName,
@@ -274,14 +406,12 @@ export async function createNscExport(
         p.state,
         p.zip,
         p.email,
-        formatUsPhone(cipher.decrypt(p.phoneEnc, 'members.phone')),
-        usDate(cipher.decrypt(p.dobEnc, 'members.dob')),
+        telephone,
+        birth,
         run.total,
         p.id,
-        m?.tierCode ?? '',
-        m?.billingPeriod ?? '',
+        tierOf.get(run.id) ?? '',
         earlyBird,
-        m?.status ?? '',
       ]);
     }
     // Last name, first name, member id: readable for NSC, stable for the same data.
@@ -293,44 +423,72 @@ export async function createNscExport(
     );
     report.sort(
       (a, b) =>
-        byText(a.sortKey[0]!, b.sortKey[0]!) ||
-        byText(a.sortKey[1]!, b.sortKey[1]!) ||
-        byText(a.sortKey[2]!, b.sortKey[2]!),
+        byText(a.key[0], b.key[0]) || byText(a.key[1], b.key[1]) || byText(a.key[2], b.key[2]),
     );
+    const seen = new Map<string, number>();
+    for (const r of report) if (r.dupKey) seen.set(r.dupKey, (seen.get(r.dupKey) ?? 0) + 1);
+    const reportRows = report.map((r) => [
+      ...r.cells,
+      r.dupKey && (seen.get(r.dupKey) ?? 0) > 1 ? 'yes' : '',
+    ]);
+
+    // A fact that committed since the checks above: refuse instead of freezing an old total.
+    if (!frozen) await assertReady(tx, s, await latestRuns(tx, s.id));
 
     const csv = csvText(NSC_COLUMNS, fileRows);
     const sha256 = sha256Hex(csv);
     const [first] = await tx
       .select({ sha256: exports.sha256 })
       .from(exports)
-      .where(eq(exports.sweepstakesId, sweepstakesId))
-      .orderBy(asc(exports.createdAt))
+      .where(eq(exports.sweepstakesId, s.id))
+      .orderBy(asc(exports.createdAt), asc(exports.id))
       .limit(1);
     const [recorded] = await tx
       .insert(exports)
-      .values({ sweepstakesId, createdBy: actor, rowCount: fileRows.length, sha256 })
+      .values({ sweepstakesId: s.id, createdBy: actor, rowCount: fileRows.length, sha256 })
       .returning({ id: exports.id });
     await tx.insert(adminAuditLog).values({
       actor,
       action: 'export.create',
       targetType: 'sweepstakes',
-      targetId: sweepstakesId,
+      targetId: s.id,
       after: { exportId: recorded!.id, rowCount: fileRows.length, sha256 },
     });
-    log.info('NSC export made', { sweepstakes: s!.code, rowCount: fileRows.length });
+    log.info('NSC export made', { sweepstakes: s.code, rowCount: fileRows.length });
     return {
       exportId: recorded!.id,
-      sweepstakesCode: s!.code,
+      sweepstakesCode: s.code,
       csv,
       rowCount: fileRows.length,
       sha256,
       sameAsFirst: first ? first.sha256 === sha256 : null,
-      reportCsv: csvText(
-        REPORT_COLUMNS,
-        report.map((r) => r.cells),
-      ),
+      reportCsv: csvText(REPORT_COLUMNS, reportRows),
     };
   });
+}
+
+/** The tier of each run's latest credited month (else its annual bonus), from the frozen lines. */
+async function tiersOfRuns(db: Db, runs: readonly LatestRun[]): Promise<Map<string, string>> {
+  const best = new Map<string, { month: string; tier: string }>();
+  for (const part of chunks(runs.map((r) => r.id))) {
+    const lines = await db
+      .select({
+        runId: entryLines.runId,
+        source: entryLines.source,
+        month: entryLines.month,
+        tier: entryLines.tierCode,
+      })
+      .from(entryLines)
+      .where(inArray(entryLines.runId, part));
+    for (const l of lines) {
+      if (!l.tier || (l.source !== 'monthly' && l.source !== 'annual_bonus')) continue;
+      // A monthly line outranks the bonus; among months, the latest; ties by tier code.
+      const key = l.source === 'monthly' ? `1${l.month ?? ''}${l.tier}` : `0${l.tier}`;
+      const had = best.get(l.runId);
+      if (!had || byText(had.month, key) < 0) best.set(l.runId, { month: key, tier: l.tier });
+    }
+  }
+  return new Map([...best].map(([runId, v]) => [runId, v.tier]));
 }
 
 /** Export history for the admin page (no personal data). */
@@ -344,6 +502,6 @@ export async function listExports(db: Db, sweepstakesId: string) {
       createdAt: exports.createdAt,
     })
     .from(exports)
-    .where(and(eq(exports.sweepstakesId, sweepstakesId)))
-    .orderBy(desc(exports.createdAt));
+    .where(eq(exports.sweepstakesId, sweepstakesId))
+    .orderBy(desc(exports.createdAt), desc(exports.id));
 }
