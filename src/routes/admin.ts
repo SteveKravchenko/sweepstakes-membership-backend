@@ -13,6 +13,7 @@ import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { renderSVG } from 'uqr';
+import { eq } from 'drizzle-orm';
 import { z } from 'zod';
 import type { AppDeps } from '../create-app.js';
 import { sweepstakes } from '../db/schema.js';
@@ -47,6 +48,8 @@ import {
 } from '../domain/admin/auth.js';
 import { otpauthUri, base32Encode } from '../domain/admin/totp.js';
 import {
+  adminDrawing,
+  type Drawing,
   auditEntries,
   chargeableForChargeback,
   markableRefunds,
@@ -110,7 +113,9 @@ const headers: MiddlewareHandler = async (c, next) => {
   );
   c.header('X-Frame-Options', 'DENY');
   c.header('X-Content-Type-Options', 'nosniff');
-  c.header('Referrer-Policy', 'no-referrer');
+  // `same-origin`, not `no-referrer`: under no-referrer browsers send `Origin: null` on the
+  // page's own form posts, which the origin check (rightly) refuses (security review of D77).
+  c.header('Referrer-Policy', 'same-origin');
   c.header('Cache-Control', 'no-store');
   c.header('X-Robots-Tag', 'noindex, nofollow');
 };
@@ -169,7 +174,8 @@ function takeFlash(c: Context): { kind: 'ok' | 'error'; text: string } | null {
 }
 
 async function formOf(c: Context): Promise<Record<string, string | File>> {
-  const out: Record<string, string | File> = {};
+  // No prototype: a field named __proto__ is just a field.
+  const out = Object.create(null) as Record<string, string | File>;
   for (const [key, value] of Object.entries(await c.req.parseBody())) {
     if (typeof value === 'string' || value instanceof File) out[key] = value;
   }
@@ -183,8 +189,14 @@ const str = (body: Record<string, string | File>, name: string): string => {
 const asText = (v: unknown): string =>
   typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' ? String(v) : '';
 
-const sameToken = (a: string, b: string) =>
-  a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+const sameToken = (a: string, b: string) => {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+};
+
+const isUuid = (v: string) => z.uuid().safeParse(v).success;
+const UPLOAD_PATHS = new Set(['/admin/waitlist/preview', '/admin/waitlist/confirm']);
 
 /** A business refusal shown to the admin (never an internal error's text). */
 function refusalText(error: unknown): string | null {
@@ -220,7 +232,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
   const smallBody = bodyLimit({ maxSize: FORM_LIMIT });
   const largeBody = bodyLimit({ maxSize: UPLOAD_LIMIT });
   const limits: MiddlewareHandler = (c, next) =>
-    (c.req.path === '/admin/waitlist/preview' ? largeBody : smallBody)(c, next);
+    (UPLOAD_PATHS.has(c.req.path) ? largeBody : smallBody)(c, next);
   // Every POST: this origin only.
   const originOnly: MiddlewareHandler = async (c, next) => {
     if (c.req.method === 'POST' && !sameOrigin(c)) {
@@ -228,12 +240,11 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
     }
     return next();
   };
-  // Only the admin paths: this app is mounted at the root next to the API.
-  for (const path of ['/admin', '/admin/*']) {
-    app.use(path, headers);
-    app.use(path, limits);
-    app.use(path, originOnly);
-  }
+  // Only the admin paths: this app is mounted at the root next to the API. Hono's
+  // '/admin/*' also matches '/admin' itself.
+  app.use('/admin/*', headers);
+  app.use('/admin/*', limits);
+  app.use('/admin/*', originOnly);
 
   app.get('/admin/assets/admin.css', (c) =>
     c.body(ADMIN_CSS, 200, { 'Content-Type': 'text/css; charset=utf-8' }),
@@ -311,7 +322,8 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
   app.post('/admin/login/code', async (c) => {
     const body = await formOf(c);
     try {
-      await adminCodeLogin(auth, tokenOf(c) ?? '', str(body, 'code'));
+      const { sessionToken } = await adminCodeLogin(auth, tokenOf(c) ?? '', str(body, 'code'));
+      setSession(c, sessionToken); // a new token for the signed-in session
       return c.redirect('/admin', 303);
     } catch (error) {
       if (error instanceof AdminAuthError && error.code === 'INVALID_CODE') {
@@ -395,7 +407,8 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
   app.post('/admin/setup/code', async (c) => {
     const body = await formOf(c);
     try {
-      await finishSetup(auth, tokenOf(c) ?? '', str(body, 'code'));
+      const { sessionToken } = await finishSetup(auth, tokenOf(c) ?? '', str(body, 'code'));
+      setSession(c, sessionToken);
       setFlash(c, 'ok', 'Your admin access is ready.');
       return c.redirect('/admin', 303);
     } catch (error) {
@@ -428,7 +441,6 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
     c.set('csrf', csrf);
     return next();
   };
-  app.use('/admin', signedIn);
   app.use('/admin/*', signedIn);
 
   const actor = (c: C) => c.get('admin').actor;
@@ -453,8 +465,22 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
   });
 
   // Overview -----------------------------------------------------------------
+  /** The drawing chosen with ?drawing=<code> (default: the latest that has started). */
+  const drawingOf = (c: C) => adminDrawing(deps.db, deps.clock.now(), c.req.query('drawing'));
+  const drawingPicker = (path: string, current: Drawing, all: Drawing[]) =>
+    all.length > 1
+      ? `<p class="muted">Drawing: ${all
+          .map((d) =>
+            d.id === current.id
+              ? `<strong>${e(d.code)}</strong>`
+              : `<a href="${path}?drawing=${encodeURIComponent(d.code)}">${e(d.code)}</a>`,
+          )
+          .join(' · ')}</p>`
+      : '';
+
   app.get('/admin', async (c) => {
-    const o = await overview(deps.db, deps.clock.now());
+    const { drawing, all } = await drawingOf(c);
+    const o = await overview(deps.db, drawing);
     const stat = (label: string, value: unknown) =>
       `<div class="stat"><span class="muted">${e(label)}</span><b>${e(value)}</b></div>`;
     const check = o.lastCheck;
@@ -466,7 +492,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
     return view(
       c,
       'Overview',
-      `${problems}<section><h2>${e(o.sweepstakes.name)}</h2><p class="muted">Drawing ${e(o.sweepstakes.code)}, draw date ${e(o.sweepstakes.drawDate)}</p>
+      `${problems}${drawingPicker('/admin', drawing, all)}<section><h2>${e(o.sweepstakes.name)}</h2><p class="muted">Drawing ${e(o.sweepstakes.code)}, draw date ${e(o.sweepstakes.drawDate)}</p>
       <div class="grid">${stat('Members', o.counts.members)}${stat('Live memberships', o.counts.live)}${stat('Payment missed (7 days to fix)', o.counts.pastDue)}${stat('Held for review', o.counts.held)}${stat('Renewal turned off', o.counts.renewalOff)}${stat('Waitlist sign-ups', o.counts.waitlist)}${stat('Entries so far', o.entries.total)}${stat('Final results', `${o.entries.final} of ${o.entries.members}`)}</div></section>
       <section><h2>Live memberships by plan</h2>${table(
         ['Tier', 'Billing', 'Count'],
@@ -481,15 +507,18 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
   });
 
   // Members ------------------------------------------------------------------
-  app.get('/admin/members', async (c) => {
-    const q = (c.req.query('q') ?? '').slice(0, 200);
+  // The search is a POST: a searched email or name never lands in a request log (REQ-SEC-5).
+  const membersPage = async (c: C, q: string) => {
     const rows = q ? await searchMembers(deps.db, q) : [];
     return view(
       c,
       'Members',
-      `<section><form method="get" action="/admin/members">
-      ${field('Search by email, name or member id', 'q', { value: q, attrs: 'autofocus' })}
-      <button type="submit">Search</button></form></section>
+      `<section>${form(
+        '/admin/members',
+        c.get('csrf'),
+        field('Search by email, name or member id', 'q', { value: q, attrs: 'autofocus' }),
+        'Search',
+      )}</section>
       ${
         q
           ? table(
@@ -507,16 +536,12 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
           : ''
       }`,
     );
-  });
+  };
+  app.get('/admin/members', (c) => membersPage(c, ''));
+  app.post('/admin/members', async (c) => membersPage(c, str(await formOf(c), 'q').slice(0, 200)));
 
   const memberPage = async (c: C, id: string, reveal: boolean) => {
-    const m = await memberDetail(
-      deps.db,
-      deps.config.FIELD_ENCRYPTION_KEYS,
-      id,
-      deps.clock.now(),
-      reveal,
-    );
+    const m = await memberDetail(deps.db, deps.config.FIELD_ENCRYPTION_KEYS, id, reveal);
     if (!m) return view(c, 'Member', '<p>No such member.</p>', 404);
     const csrf = c.get('csrf');
     const personal = m.personal
@@ -543,7 +568,9 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
         e(ct(x.currentPeriodEndAt)),
         e(x.nextBillingDate),
         x.cancelAtPeriodEnd ? 'off' : 'on',
-        ['active', 'past_due', 'pending_review'].includes(x.status) && !x.cancelAtPeriodEnd
+        ['active', 'past_due'].includes(x.status) &&
+        x.billingOwner === 'backend' &&
+        !x.cancelAtPeriodEnd
           ? form(
               `/admin/memberships/${x.id}/renewal-off`,
               csrf,
@@ -599,19 +626,19 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
             : '',
       ]),
     );
-    const entries = m.entries
-      ? `<p>${e(m.entries.sweepstakes)}: <strong>${e(m.entries.total)} entries</strong> (${e(m.entries.status)}), Early Bird: ${e(m.entries.vip)}${m.entries.vipLostReason ? ` (${e(m.entries.vipLostReason)})` : ''}, worked out ${e(ct(m.entries.computedAt))}.</p>
+    const entries = m.entries.length
+      ? m.entries
+          .map(
+            (
+              x,
+            ) => `<p>${e(x.sweepstakes)}: <strong>${e(x.total)} entries</strong> (${e(x.status)}), Early Bird: ${e(x.vip)}${x.vipLostReason ? ` (${e(x.vipLostReason)})` : ''}, worked out ${e(ct(x.computedAt))}.</p>
          ${table(
            ['Month', 'Source', 'Tier', 'Entries', 'Reason'],
-           m.entries.lines.map((l) => [
-             e(l.month),
-             e(l.source),
-             e(l.tierCode),
-             e(l.amount),
-             e(l.reason),
-           ]),
-         )}
-         <p class="muted">Entries are worked out from payments and the rules; they can't be edited here.</p>`
+           x.lines.map((l) => [e(l.month), e(l.source), e(l.tierCode), e(l.amount), e(l.reason)]),
+         )}`,
+          )
+          .join('') +
+        '<p class="muted">Entries are worked out from payments and the rules; they can\'t be edited here.</p>'
       : '<p class="muted">No entries worked out yet.</p>';
     const disqualify =
       m.eligibility === 'eligible'
@@ -664,7 +691,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
   app.post('/admin/members/:id/disqualify', async (c) => {
     const id = c.req.param('id');
     const body = await formOf(c);
-    return act(c, backToMember(id), 'The member is disqualified.', () =>
+    return act(c, backToMember(isUuid(id) ? id : null), 'The member is disqualified.', () =>
       adminDisqualify(actionDeps, actor(c), {
         memberId: id,
         code: str(body, 'code'),
@@ -701,15 +728,16 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
 
   // Waitlist and the July 1 list ----------------------------------------------
   app.get('/admin/waitlist', async (c) => {
-    const w = await waitlistStats(deps.db, deps.clock.now());
+    const { drawing, all } = await drawingOf(c);
+    const w = await waitlistStats(deps.db, drawing);
     return view(
       c,
       'Waitlist',
-      `<section><div class="grid">
+      `${drawingPicker('/admin/waitlist', drawing, all)}<section><div class="grid">
         <div class="stat"><span class="muted">Sign-ups</span><b>${e(w.total)}</b></div>
         <div class="stat"><span class="muted">Still subscribed</span><b>${e(w.subscribed)}</b></div>
         <div class="stat"><span class="muted">Signed up in the Early Bird window</span><b>${e(w.inEarlyBirdWindow)}</b></div></div>
-        <p class="muted">Early Bird window: ${e(ct(w.sweepstakes.emailPeriodStartAt))} to ${e(ct(w.sweepstakes.emailPeriodEndAt))} (server time).</p></section>
+        <p class="muted">Early Bird window of ${e(drawing.code)}: ${e(ct(drawing.emailPeriodStartAt))} to ${e(ct(drawing.emailPeriodEndAt))} (server time).</p></section>
       <section><h2>Sign-ups by week</h2>${table(
         ['Week of', 'Sign-ups'],
         w.byWeek.map((r) => [e(r.week), e(r.count)]),
@@ -718,9 +746,15 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
         ['Source', 'Events'],
         w.bySource.map((r) => [e(r.source), e(r.count)]),
       )}</section>
-      <section><h2>The July 1 email-list file (Early Bird check)</h2>
+      <section><h2>The July 1 email-list file for ${e(drawing.code)} (Early Bird check)</h2>
       <p>Upload the subscriber export from the email tool made on July 1. You see what it changes before anything is saved.</p>
-      ${form('/admin/waitlist/preview', c.get('csrf'), '<label>CSV file<input type="file" name="file" accept=".csv,text/csv" required></label>', 'Preview', { multipart: true })}
+      ${form(
+        '/admin/waitlist/preview',
+        c.get('csrf'),
+        `<input type="hidden" name="sweepstakes_id" value="${e(drawing.id)}"><label>CSV file<input type="file" name="file" accept=".csv,text/csv" required></label>`,
+        'Preview',
+        { multipart: true },
+      )}
       ${table(
         ['Uploaded', 'Rows', 'By'],
         w.uploads.map((u) => [e(ct(u.uploaded_at)), e(u.row_count), e(u.uploaded_by)]),
@@ -731,20 +765,30 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
 
   const waitlistDeps = { db: deps.db, clock: deps.clock, config: deps.config };
 
+  /** The uploaded file and the drawing it is for (the form carries the drawing's id). */
+  const uploadOf = async (c: C) => {
+    const body = await formOf(c);
+    const file = body.file;
+    const sweepstakesId = str(body, 'sweepstakes_id');
+    if (!(file instanceof File) || !file.size)
+      throw new AdminActionError('Choose the CSV file first');
+    if (!isUuid(sweepstakesId)) throw new AdminActionError('Unknown drawing');
+    const [drawing] = await deps.db
+      .select()
+      .from(sweepstakes)
+      .where(eq(sweepstakes.id, sweepstakesId));
+    if (!drawing) throw new AdminActionError('Unknown drawing');
+    return { body, drawing, csv: await file.text() };
+  };
+
   app.post('/admin/waitlist/preview', async (c) => {
-    const file = (await formOf(c)).file;
-    if (!(file instanceof File) || !file.size) {
-      setFlash(c, 'error', 'Choose the CSV file first.');
-      return c.redirect('/admin/waitlist', 303);
-    }
-    const csv = await file.text();
-    const s = await currentDrawing();
     try {
-      const p = await previewSubscriberList(waitlistDeps, s.id, csv);
+      const { drawing, csv } = await uploadOf(c);
+      const p = await previewSubscriberList(waitlistDeps, drawing.id, csv);
       return view(
         c,
         'Check the email-list file',
-        `<section>${table(
+        `<section><p>File for ${e(drawing.code)}.</p>${table(
           ['What', 'Count'],
           [
             ['Rows', e(p.rows)],
@@ -767,12 +811,16 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
           'None: every Early Bird member is on the list.',
         )}
         <p class="muted">Missing members keep the doubled entries they already earned (decision 4). Check their dates before you save.</p>
+        <h2>Save it</h2><p>To save, choose the <strong>same file</strong> again. Only the file you just checked is accepted.</p>
         ${form(
           '/admin/waitlist/confirm',
           c.get('csrf'),
-          `<input type="hidden" name="sha" value="${e(p.sha256)}"><textarea name="csv" hidden>${e(csv)}</textarea>`,
+          `<input type="hidden" name="sweepstakes_id" value="${e(drawing.id)}"><input type="hidden" name="sha" value="${e(p.sha256)}"><label>CSV file<input type="file" name="file" accept=".csv,text/csv" required></label>`,
           'Save this file',
-          { confirm: 'Save this file? Early Bird results are worked out from it.' },
+          {
+            multipart: true,
+            confirm: 'Save this file? Early Bird results are worked out from it.',
+          },
         )}</section>`,
       );
     } catch (error) {
@@ -783,17 +831,16 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
     }
   });
 
-  app.post('/admin/waitlist/confirm', async (c) => {
-    const body = await formOf(c);
-    const s = await currentDrawing();
-    return act(
+  app.post('/admin/waitlist/confirm', async (c) =>
+    act(
       c,
       '/admin/waitlist',
       'The file is saved; Early Bird results are being worked out.',
       async () => {
+        const { body, drawing, csv } = await uploadOf(c);
         const stored = await storeSubscriberList(waitlistDeps, {
-          sweepstakesId: s.id,
-          csvText: str(body, 'csv'),
+          sweepstakesId: drawing.id,
+          csvText: csv,
           uploadedBy: actor(c),
           previewSha256: str(body, 'sha'),
         });
@@ -802,16 +849,11 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
           action: 'waitlist.upload',
           targetType: 'subscriber_list_upload',
           targetId: stored.uploadId,
-          after: { rows: stored.stored, rearmed: stored.rearmed, sha256: str(body, 'sha') },
+          after: { sweepstakes: drawing.code, rows: stored.stored, rearmed: stored.rearmed },
         });
       },
-    );
-  });
-
-  const currentDrawing = async () => {
-    const { getCurrentSweepstakes } = await import('../db/queries/catalog.js');
-    return getCurrentSweepstakes(deps.db, deps.clock.now());
-  };
+    ),
+  );
 
   // Payment checks -------------------------------------------------------------
   app.get('/admin/payments', async (c) => {
@@ -910,7 +952,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
                      'Make the NSC file? From now on, the entries of this drawing no longer change.',
                  },
                )}
-               ${form(`/admin/export/${s.id}/report`, csrf, '', 'Download the internal report (everyone, with or without entries)')}`
+               ${form(`/admin/export/${s.id}/report`, csrf, `<input type="hidden" name="password" value="${e(password)}">`, 'Download the internal report (everyone, with or without entries; same password)')}`
             : '<p>Not yet.</p>'
         }
         ${table(
@@ -928,13 +970,19 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
     return view(c, 'NSC export', parts.join(''));
   });
 
-  app.post('/admin/export/:id', async (c) => {
+  /** The page's password and the drawing id, or a refusal sent back to the export page. */
+  const exportRequest = async (c: C) => {
     const password = str(await formOf(c), 'password');
     if (!/^[A-HJKMNP-Z2-9]{20}$/.test(password)) {
-      setFlash(c, 'error', 'Open the export page again to get a password.');
-      return c.redirect('/admin/export', 303);
+      throw new AdminActionError('Open the export page again to get a password.');
     }
+    if (!isUuid(c.req.param('id') ?? '')) throw new AdminActionError('Unknown drawing');
+    return password;
+  };
+
+  app.post('/admin/export/:id', async (c) => {
     try {
+      const password = await exportRequest(c);
       const file = await createNscExport(exportDeps(), c.req.param('id'), actor(c));
       const day = ctDate(deps.clock.now());
       const name = `voyage-nsc-${file.sweepstakesCode}-${day}`;
@@ -953,6 +1001,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
 
   app.post('/admin/export/:id/report', async (c) => {
     try {
+      const password = await exportRequest(c);
       const file = await createNscExport(exportDeps(), c.req.param('id'), actor(c), {
         record: false,
       });
@@ -963,9 +1012,11 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
         targetId: c.req.param('id'),
         after: { rows: file.reportCsv.split('\r\n').length - 2 },
       });
-      return c.body(file.reportCsv, 200, {
-        'Content-Type': 'text/csv; charset=utf-8',
-        'Content-Disposition': `attachment; filename="voyage-internal-report-${file.sweepstakesCode}.csv"`,
+      const name = `voyage-internal-report-${file.sweepstakesCode}`;
+      const zip = await encryptedZip(`${name}.csv`, file.reportCsv, password);
+      return c.body(Buffer.from(zip), 200, {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': `attachment; filename="${name}.zip"`,
       });
     } catch (error) {
       const text = refusalText(error);
@@ -977,7 +1028,9 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
 
   // Settings ---------------------------------------------------------------------
   app.get('/admin/settings', async (c) => {
-    const v = await settingsView(deps.db, deps.clock.now());
+    const { drawing, all } = await drawingOf(c);
+    const v = await settingsView(deps.db, drawing);
+    const picker = drawingPicker('/admin/settings', drawing, all);
     const csrf = c.get('csrf');
     const content = (
       key: keyof typeof CONTENT_SCHEMAS,
@@ -1069,7 +1122,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
         'Add the drawing',
         { confirm: 'Add this drawing? Its rule settings are copied from the latest one.' },
       )}</div>
-      <h2>Rule settings of ${e(v.current.code)}</h2><p class="muted">Each value is JSON: text in "quotes", true/false, or a number. A change is checked against the allowed values and everyone's entries are worked out again.</p>
+      <h2>Rule settings of ${e(v.current.code)}</h2>${picker}<p class="muted">Each value is JSON: text in "quotes", true/false, or a number. A change is checked against the allowed values and everyone's entries are worked out again.</p>
       ${table(
         ['Setting', 'Value', 'Question'],
         v.settings.map((s) => [

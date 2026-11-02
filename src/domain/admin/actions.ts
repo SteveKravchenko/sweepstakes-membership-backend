@@ -19,6 +19,8 @@ import {
   sweepstakes,
   tiers,
   DISQUALIFY_CODES,
+  exports,
+  reconciliationRuns,
 } from '../../db/schema.js';
 import { ApiError } from '../../lib/errors.js';
 import { ctDate, ctToInstant, isValidDate, type Clock } from '../../lib/time.js';
@@ -39,6 +41,22 @@ export interface ActionDeps {
 
 export class AdminActionError extends Error {
   override name = 'AdminActionError';
+}
+
+function requireId(id: string, what: string): string {
+  if (!z.uuid().safeParse(id).success) throw new AdminActionError(`${what} not found`);
+  return id;
+}
+
+/** Nothing about a drawing changes once its NSC file exists (the file is what NSC drew from). */
+async function assertNotExported(db: Db, sweepstakesId: string): Promise<void> {
+  const [made] = await db
+    .select({ id: exports.id })
+    .from(exports)
+    .where(eq(exports.sweepstakesId, sweepstakesId))
+    .limit(1);
+  if (made)
+    throw new AdminActionError('The NSC file of this drawing is made: it can no longer change');
 }
 
 async function audit(
@@ -74,8 +92,14 @@ export async function adminRenewalOff(
   actor: string,
   membershipId: string,
 ): Promise<void> {
-  const [m] = await deps.db.select().from(memberships).where(eq(memberships.id, membershipId));
+  const [m] = await deps.db
+    .select()
+    .from(memberships)
+    .where(eq(memberships.id, requireId(membershipId, 'Membership')));
   if (!m) throw new AdminActionError('Membership not found');
+  if (!['active', 'past_due'].includes(m.status) || m.billingOwner !== 'backend') {
+    throw new AdminActionError('Renewal can only be turned off on an active membership we bill');
+  }
   if (m.cancelAtPeriodEnd) throw new AdminActionError('Renewal is already off');
   await turnRenewalOff(deps, membershipId, actor);
   await audit(
@@ -98,6 +122,7 @@ export async function adminMarkBillingError(
   const text = reason.trim();
   if (!text || text.length > 500)
     throw new AdminActionError('A reason of 1–500 characters is needed');
+  requireId(refundPaymentId, 'Refund');
   try {
     await markRefundBillingError(deps, refundPaymentId, { by: actor, reason: text });
   } catch (error) {
@@ -110,7 +135,7 @@ export async function adminMarkBillingError(
     'payment.billing_error',
     { type: 'payment', id: refundPaymentId },
     null,
-    { reason: text },
+    { reasonLength: text.length }, // free text can hold personal details: stored on the payment only
   );
 }
 
@@ -120,10 +145,24 @@ export async function adminRecordChargeback(
   actor: string,
   paymentId: string,
 ): Promise<void> {
-  const [p] = await deps.db.select().from(payments).where(eq(payments.id, paymentId));
-  if (!p?.anetTransactionId || !['initial', 'recurring', 'recovery'].includes(p.kind)) {
+  const [p] = await deps.db
+    .select()
+    .from(payments)
+    .where(eq(payments.id, requireId(paymentId, 'Payment')));
+  if (
+    !p?.anetTransactionId ||
+    !['initial', 'recurring', 'recovery'].includes(p.kind) ||
+    !['captured', 'settled'].includes(p.status) ||
+    p.voidedAt
+  ) {
     throw new AdminActionError('Only a captured charge can have a chargeback');
   }
+  const [already] = await deps.db
+    .select({ id: payments.id })
+    .from(payments)
+    .where(and(eq(payments.kind, 'chargeback'), eq(payments.refersToPaymentId, p.id)))
+    .limit(1);
+  if (already) throw new AdminActionError('A chargeback is already recorded for this charge');
   let chargebackId: string;
   try {
     chargebackId = await recordChargeback(deps, {
@@ -151,6 +190,21 @@ export async function adminConfirmNotSettled(
   transId: string,
 ): Promise<void> {
   if (!/^\d{1,20}$/.test(transId)) throw new AdminActionError('Not a transaction id');
+  // Only a charge the payment check reported with a settlement error, still counted as paid.
+  const [reported] = await deps.db
+    .select({ id: reconciliationRuns.id })
+    .from(reconciliationRuns)
+    .where(
+      sql`${reconciliationRuns.findings} @> ${JSON.stringify([{ kind: 'settlement_error', transId }])}::jsonb`,
+    )
+    .limit(1);
+  const [p] = await deps.db
+    .select({ status: payments.status })
+    .from(payments)
+    .where(eq(payments.anetTransactionId, transId));
+  if (!reported || !p || !['captured', 'settled'].includes(p.status)) {
+    throw new AdminActionError('Only a paid charge the payment check reported can be confirmed');
+  }
   const result = await recordVoid(deps, { transId, at: deps.clock.now(), as: 'error' });
   await audit(deps.db, actor, 'payment.not_settled', { type: 'transaction', id: transId }, null, {
     outcome: result.outcome,
@@ -177,7 +231,12 @@ export async function adminDisqualify(
       disqualifiedNote: note || null,
       disqualifiedAt: now,
     })
-    .where(and(eq(members.id, input.memberId), eq(members.eligibilityStatus, 'eligible')))
+    .where(
+      and(
+        eq(members.id, requireId(input.memberId, 'Member')),
+        eq(members.eligibilityStatus, 'eligible'),
+      ),
+    )
     .returning({ id: members.id });
   if (!row) throw new AdminActionError('Member not found or already disqualified');
   await audit(
@@ -186,7 +245,7 @@ export async function adminDisqualify(
     'member.disqualify',
     { type: 'member', id: input.memberId },
     { eligibility: 'eligible' },
-    { eligibility: 'disqualified', code: code.data, note: note || null },
+    { eligibility: 'disqualified', code: code.data, noteLength: note.length },
   );
   if (input.renewalOff) {
     const live = await deps.db
@@ -195,10 +254,12 @@ export async function adminDisqualify(
       .where(
         and(
           eq(memberships.memberId, input.memberId),
-          sql`${memberships.status} in ('active','past_due','pending_review')`,
+          sql`${memberships.status} in ('active','past_due')`,
+          eq(memberships.billingOwner, 'backend'),
           eq(memberships.cancelAtPeriodEnd, false),
         ),
       );
+    // A payment held for review is approved or refused at Authorize.Net; nothing to turn off yet.
     for (const m of live) await adminRenewalOff(deps, actor, m.id);
   }
 }
@@ -313,8 +374,9 @@ export async function adminUpdateSetting(
   const rows = await deps.db
     .select({ key: ruleSettings.key, value: ruleSettings.value })
     .from(ruleSettings)
-    .where(eq(ruleSettings.sweepstakesId, input.sweepstakesId));
+    .where(eq(ruleSettings.sweepstakesId, requireId(input.sweepstakesId, 'Drawing')));
   if (!rows.length) throw new AdminActionError('Unknown drawing');
+  await assertNotExported(deps.db, input.sweepstakesId);
   const before = rows.find((r) => r.key === input.key)?.value;
   const all = { ...Object.fromEntries(rows.map((r) => [r.key, r.value])), [input.key]: value };
   const parsed = entrySettingsSchema.safeParse(all);
@@ -350,17 +412,32 @@ export async function adminUpdateDrawing(
   const now = deps.clock.now();
   await deps.db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${SWEEPSTAKES_LOCK}))`);
-    const [s] = await tx.select().from(sweepstakes).where(eq(sweepstakes.id, input.sweepstakesId));
+    const [s] = await tx
+      .select()
+      .from(sweepstakes)
+      .where(eq(sweepstakes.id, requireId(input.sweepstakesId, 'Drawing')));
     if (!s) throw new AdminActionError('Unknown drawing');
+    await assertNotExported(tx, s.id);
     let earlyEnd: Date | null = null;
     if (input.earlyEndDate) {
       if (!isValidDate(input.earlyEndDate)) throw new AdminActionError('Not a date');
       // The early end is the first day the drawing is over (00:00 CT that day).
       earlyEnd = ctToInstant(input.earlyEndDate);
-      if (earlyEnd <= s.periodStartAt || earlyEnd >= s.periodEndAt) {
+    }
+    const unchanged = (earlyEnd?.getTime() ?? null) === (s.effectiveEndAt?.getTime() ?? null);
+    if (!unchanged) {
+      // An early end that has passed is history: it can't be moved or cleared (that would reopen
+      // an ended drawing).
+      if (s.effectiveEndAt && s.effectiveEndAt <= now) {
+        throw new AdminActionError(
+          'The drawing has already ended early; that date can no longer change',
+        );
+      }
+      if (earlyEnd && (earlyEnd <= s.periodStartAt || earlyEnd >= s.periodEndAt)) {
         throw new AdminActionError('The early end must be inside the period');
       }
-      if (earlyEnd < now) throw new AdminActionError('The early end cannot be in the past');
+      if (earlyEnd && earlyEnd < now)
+        throw new AdminActionError('The early end cannot be in the past');
     }
     if (!isValidDate(input.drawDate)) throw new AdminActionError('Not a draw date');
     const end = earlyEnd ?? s.periodEndAt;

@@ -1,5 +1,5 @@
 {
-  "id": "f26faa28-081d-4ef0-bbe9-f80bee840595",
+  "id": "8d451ee4-d330-4238-9349-281dd9fc8c50",
   "prevId": "babd191f-cc4f-4467-a015-005cc94827c3",
   "version": "7",
   "dialect": "postgresql",
@@ -265,6 +265,13 @@
           "notNull": true,
           "default": 0
         },
+        "lockouts": {
+          "name": "lockouts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "locked_until": {
           "name": "locked_until",
           "type": "timestamp with time zone",
@@ -339,7 +346,7 @@
         },
         "admin_users_failed_attempts": {
           "name": "admin_users_failed_attempts",
-          "value": "\"app\".\"admin_users\".\"failed_attempts\" >= 0"
+          "value": "\"app\".\"admin_users\".\"failed_attempts\" >= 0 and \"app\".\"admin_users\".\"lockouts\" >= 0"
         }
       },
       "isRLSEnabled": true

@@ -17,5 +17,9 @@ export default defineConfig({
     // Sweepstakes time logic must never depend on the machine's zone (D20). Tests run in UTC,
     // like Vercel, so the result is the same on every machine.
     env: { TZ: 'UTC' },
+    // Each test file migrates its own in-memory Postgres (PGlite). With ~45 files in parallel on
+    // a small machine that can take longer than the 5 s / 10 s defaults: time, not a failure.
+    testTimeout: 30_000,
+    hookTimeout: 60_000,
   },
 });

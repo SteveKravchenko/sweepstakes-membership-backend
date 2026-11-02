@@ -18,7 +18,6 @@ import {
   waitlistEvents,
   waitlistSubscribers,
 } from '../../db/schema.js';
-import { getCurrentSweepstakes } from '../../db/queries/catalog.js';
 import { FieldCipher, type FieldKey } from '../../lib/crypto.js';
 import { maskEmail } from '../../lib/log.js';
 import { latestRun, pendingEntryJobs } from '../entries/ledger.js';
@@ -29,12 +28,31 @@ import { checkSweepstakes } from '../sweepstakes/manage.js';
 
 const n = (v: unknown) => Number(v ?? 0);
 
+export type Drawing = typeof sweepstakes.$inferSelect;
+
+/**
+ * The drawing an admin page works on: the one asked for (by code), else the latest that has
+ * started, else the first. Not "the current one" of the billing code, which moves to the next
+ * drawing as soon as one ends, while the admin still has the July 1 list and the export to do.
+ */
+export async function adminDrawing(
+  db: Db,
+  now: Date,
+  code?: string | null,
+): Promise<{ drawing: Drawing; all: Drawing[] }> {
+  const all = await db.select().from(sweepstakes).orderBy(asc(sweepstakes.periodStartAt));
+  const asked = code ? all.find((x) => x.code === code) : undefined;
+  const started = all.filter((x) => x.periodStartAt <= now);
+  const drawing = asked ?? started.at(-1) ?? all[0];
+  if (!drawing) throw new Error('No sweepstakes configured');
+  return { drawing, all };
+}
+
 // ---------------------------------------------------------------------------
 // Overview
 // ---------------------------------------------------------------------------
 
-export async function overview(db: Db, now: Date) {
-  const s = await getCurrentSweepstakes(db, now);
+export async function overview(db: Db, s: Drawing) {
   const [counts] = await db
     .select({
       members: sql<number>`(select count(*) from app.members)::int`,
@@ -151,7 +169,6 @@ export async function memberDetail(
   db: Db,
   fieldKeys: FieldKey[],
   memberId: string,
-  now: Date,
   reveal: boolean,
 ) {
   const [m] = await db.select().from(members).where(eq(members.id, memberId));
@@ -168,8 +185,23 @@ export async function memberDetail(
         .where(sql`${payments.membershipId} in ${ms.map((x) => x.id)}`)
         .orderBy(desc(payments.submittedAt), desc(payments.id))
     : [];
-  const s = await getCurrentSweepstakes(db, now);
-  const run = await latestRun(db, s.id, memberId);
+  const drawings = await db.select().from(sweepstakes).orderBy(desc(sweepstakes.periodStartAt));
+  const entries = [];
+  for (const s of drawings) {
+    const run = await latestRun(db, s.id, memberId);
+    if (!run) continue;
+    entries.push({
+      sweepstakes: s.code,
+      status: run.run.status,
+      total: run.run.total,
+      vip: run.run.vipState,
+      vipLostReason: run.run.vipLostReason,
+      computedAt: run.run.computedAt,
+      lines: [...run.lines].sort((a, b) =>
+        `${a.month ?? ''}${a.source}`.localeCompare(`${b.month ?? ''}${b.source}`),
+      ),
+    });
+  }
   let personal: PersonalDetails | null = null;
   if (reveal) {
     const cipher = new FieldCipher(fieldKeys);
@@ -204,19 +236,7 @@ export async function memberDetail(
     createdAt: m.createdAt,
     memberships: ms,
     payments: pays,
-    entries: run
-      ? {
-          sweepstakes: s.code,
-          status: run.run.status,
-          total: run.run.total,
-          vip: run.run.vipState,
-          vipLostReason: run.run.vipLostReason,
-          computedAt: run.run.computedAt,
-          lines: [...run.lines].sort((a, b) =>
-            `${a.month ?? ''}${a.source}`.localeCompare(`${b.month ?? ''}${b.source}`),
-          ),
-        }
-      : null,
+    entries,
     personal,
   };
 }
@@ -225,8 +245,7 @@ export async function memberDetail(
 // Waitlist, payment checks, exports, audit
 // ---------------------------------------------------------------------------
 
-export async function waitlistStats(db: Db, now: Date) {
-  const s = await getCurrentSweepstakes(db, now);
+export async function waitlistStats(db: Db, s: Drawing) {
   const [row] = await db
     .select({
       total: sql<number>`count(*)::int`,
@@ -299,8 +318,7 @@ export async function auditEntries(db: Db, limit = 200) {
 // Settings
 // ---------------------------------------------------------------------------
 
-export async function settingsView(db: Db, now: Date) {
-  const current = await getCurrentSweepstakes(db, now);
+export async function settingsView(db: Db, current: Drawing) {
   const drawings = await db.select().from(sweepstakes).orderBy(asc(sweepstakes.periodStartAt));
   const settings = await db
     .select({ key: ruleSettings.key, value: ruleSettings.value, question: ruleSettings.question })

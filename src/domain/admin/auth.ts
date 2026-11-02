@@ -26,7 +26,7 @@ import {
 } from '../../lib/password.js';
 import type { Clock } from '../../lib/time.js';
 import { normalizeEmail } from '../members/contact.js';
-import { hit, rateLimitKey, type RateLimitRule } from '../security/rate-limit.js';
+import { hit, overLimit, rateLimitKey, type RateLimitRule } from '../security/rate-limit.js';
 import { newTotpSecret, verifyTotp } from './totp.js';
 
 export interface AdminAuthDeps {
@@ -49,7 +49,8 @@ export const MAX_FAILURES = 5;
 export const LOCK_MINUTES = 15;
 
 const LOGIN_PER_IP: RateLimitRule = { limit: 20, windowSeconds: 15 * 60 };
-const LOGIN_PER_EMAIL: RateLimitRule = { limit: 10, windowSeconds: 15 * 60 };
+/** Wrong passwords per email and IP. */
+const PASSWORD_FAILURES: RateLimitRule = { limit: 5, windowSeconds: 15 * 60 };
 const SETUP_PER_IP: RateLimitRule = { limit: 20, windowSeconds: 15 * 60 };
 
 const MINUTE = 60_000;
@@ -66,7 +67,8 @@ export type AdminAuthErrorCode =
 const MESSAGES: Record<AdminAuthErrorCode, string> = {
   INVALID_LINK: 'This setup link is not valid any more. Ask for a new one.',
   WEAK_PASSWORD: `The password must be ${PASSWORD_MIN_LENGTH} to ${PASSWORD_MAX_LENGTH} characters.`,
-  INVALID_CREDENTIALS: "That email and password don't match.",
+  INVALID_CREDENTIALS:
+    "We couldn't sign you in. Check the email and password; after several tries, wait 15 minutes.",
   INVALID_CODE: "That code isn't right. Check the app and try again.",
   TOO_MANY: 'Too many attempts. Wait 15 minutes and try again.',
   NO_SESSION: 'Your sign-in has expired. Please sign in again.',
@@ -165,6 +167,7 @@ export async function inviteAdmin(
     totpEnabledAt: null,
     totpLastStep: null,
     failedAttempts: 0,
+    lockouts: 0,
     lockedUntil: null,
     setupTokenHash: setupHash(token),
     setupExpiresAt: expiresAt,
@@ -286,7 +289,7 @@ export async function finishSetup(
   deps: AdminAuthDeps,
   sessionToken: string,
   code: string,
-): Promise<void> {
+): Promise<{ sessionToken: string }> {
   const found = await pendingSession(deps, sessionToken);
   const now = deps.clock.now();
   if (
@@ -308,38 +311,41 @@ export async function finishSetup(
       setupTokenHash: null,
       setupExpiresAt: null,
       failedAttempts: 0,
+      lockouts: 0,
       lockedUntil: null,
       lastLoginAt: now,
     })
     .where(eq(adminUsers.id, found.admin.id));
-  await upgradeSession(deps, found.session.id);
+  const upgraded = await upgradeSession(deps, found.session.id);
   await audit(deps.db, actorOf(found.admin.id), 'admin.setup', found.admin.id);
+  return { sessionToken: upgraded };
 }
 
 // ---------------------------------------------------------------------------
 // Login
 // ---------------------------------------------------------------------------
 
-/** Step 1: email + password. One answer for "no such admin", "not set up" and "wrong password". */
+/**
+ * Step 1: email + password. One answer for every refusal (no such admin, not set up, wrong
+ * password, too many tries, locked), so the page never tells whether an email is an admin.
+ * Wrong passwords are limited per email AND IP (5 per 15 minutes): a stranger can't lock the
+ * admin out from elsewhere. The account itself is only locked by wrong authenticator codes.
+ */
 export async function adminPasswordLogin(
   deps: AdminAuthDeps,
   input: { email: string; password: string; ip: string },
 ): Promise<{ sessionToken: string }> {
   const now = deps.clock.now();
   const email = normalizeEmail(input.email);
-  const okIp = await hit(
-    deps.db,
-    rateLimitKey(deps.lookupKey, 'admin-login-ip', input.ip),
-    LOGIN_PER_IP,
-    now,
-  );
-  const okEmail = await hit(
-    deps.db,
-    rateLimitKey(deps.lookupKey, 'admin-login-email', email),
-    LOGIN_PER_EMAIL,
-    now,
-  );
-  if (!okIp || !okEmail) throw new AdminAuthError('TOO_MANY');
+  // The IP first: an IP over its limit adds no more rows.
+  const ipKey = rateLimitKey(deps.lookupKey, 'admin-login-ip', input.ip);
+  if (!(await hit(deps.db, ipKey, LOGIN_PER_IP, now))) {
+    throw new AdminAuthError('INVALID_CREDENTIALS');
+  }
+  const failKey = rateLimitKey(deps.lookupKey, 'admin-login-fail', `${email}|${input.ip}`);
+  if (await overLimit(deps.db, failKey, PASSWORD_FAILURES, now)) {
+    throw new AdminAuthError('INVALID_CREDENTIALS');
+  }
   const [admin] = await deps.db
     .select()
     .from(adminUsers)
@@ -349,10 +355,13 @@ export async function adminPasswordLogin(
     input.password.slice(0, PASSWORD_MAX_LENGTH),
     ready ? admin.passwordHash! : dummyHash(deps.passwordCost),
   );
-  if (!admin || !ready) throw new AdminAuthError('INVALID_CREDENTIALS');
-  if (admin.lockedUntil && admin.lockedUntil > now) throw new AdminAuthError('TOO_MANY');
-  if (!valid) return wrongPassword(deps, admin);
-  await deps.db.update(adminUsers).set({ failedAttempts: 0 }).where(eq(adminUsers.id, admin.id));
+  if (!admin || !ready || !valid) {
+    await hit(deps.db, failKey, PASSWORD_FAILURES, now);
+    throw new AdminAuthError('INVALID_CREDENTIALS');
+  }
+  if (admin.lockedUntil && admin.lockedUntil > now) {
+    throw new AdminAuthError('INVALID_CREDENTIALS');
+  }
   return { sessionToken: await newSession(deps, admin.id, PENDING_MINUTES) };
 }
 
@@ -366,28 +375,43 @@ const DUMMY_HASHES = new Map<number, string>([
 ]);
 const dummyHash = (cost: PasswordCost) => DUMMY_HASHES.get(cost.N) ?? DUMMY_HASHES.get(2 ** 17)!;
 
-async function wrongPassword(deps: AdminAuthDeps, admin: Admin): Promise<never> {
-  await countFailure(deps, admin);
-  throw new AdminAuthError('INVALID_CREDENTIALS');
-}
-
-/** Counts a wrong password or code; the fifth in a row locks the account for 15 minutes. */
-async function countFailure(deps: AdminAuthDeps, admin: Admin): Promise<void> {
+/**
+ * A wrong authenticator code (only reachable with the right password). Five in a row lock the
+ * account: 15 minutes, doubling with each lockout until a successful sign-in (at most 16 hours),
+ * with an ALERT. Signed-in sessions stay; only "password only" ones end.
+ */
+async function countCodeFailure(deps: AdminAuthDeps, admin: Admin): Promise<void> {
   const now = deps.clock.now();
   const [row] = await deps.db
     .update(adminUsers)
     .set({ failedAttempts: sql`${adminUsers.failedAttempts} + 1` })
     .where(eq(adminUsers.id, admin.id))
-    .returning({ failed: adminUsers.failedAttempts });
-  if ((row?.failed ?? 0) >= MAX_FAILURES) {
-    await deps.db
-      .update(adminUsers)
-      .set({ failedAttempts: 0, lockedUntil: new Date(now.getTime() + LOCK_MINUTES * MINUTE) })
-      .where(eq(adminUsers.id, admin.id));
-    await endSessions(deps.db, admin.id, now);
-    log.warn('Admin account locked after failed attempts', { adminId: admin.id });
-    await audit(deps.db, 'system', 'admin.locked', admin.id);
-  }
+    .returning({ failed: adminUsers.failedAttempts, lockouts: adminUsers.lockouts });
+  if (!row || row.failed < MAX_FAILURES) return;
+  const minutes = LOCK_MINUTES * 2 ** Math.min(row.lockouts, 6);
+  await deps.db
+    .update(adminUsers)
+    .set({
+      failedAttempts: 0,
+      lockouts: sql`${adminUsers.lockouts} + 1`,
+      lockedUntil: new Date(now.getTime() + minutes * MINUTE),
+    })
+    .where(eq(adminUsers.id, admin.id));
+  await deps.db
+    .update(adminSessions)
+    .set({ revokedAt: now })
+    .where(
+      and(
+        eq(adminSessions.adminId, admin.id),
+        isNull(adminSessions.revokedAt),
+        isNull(adminSessions.mfaPassedAt),
+      ),
+    );
+  log.error('ALERT: admin account locked after wrong authenticator codes (password known?)', {
+    adminId: admin.id,
+    minutes,
+  });
+  await audit(deps.db, 'system', 'admin.locked', admin.id, { minutes });
 }
 
 async function wrongCode(deps: AdminAuthDeps, session: Session, admin: Admin): Promise<never> {
@@ -395,7 +419,7 @@ async function wrongCode(deps: AdminAuthDeps, session: Session, admin: Admin): P
     .update(adminSessions)
     .set({ mfaAttempts: sql`${adminSessions.mfaAttempts} + 1` })
     .where(eq(adminSessions.id, session.id));
-  await countFailure(deps, admin);
+  await countCodeFailure(deps, admin);
   throw new AdminAuthError('INVALID_CODE');
 }
 
@@ -404,20 +428,21 @@ export async function adminCodeLogin(
   deps: AdminAuthDeps,
   sessionToken: string,
   code: string,
-): Promise<void> {
+): Promise<{ sessionToken: string }> {
   const found = await pendingSession(deps, sessionToken);
   const now = deps.clock.now();
   if (!found || !found.admin.totpEnabledAt || !found.admin.totpSecretEnc) {
     throw new AdminAuthError('NO_SESSION');
   }
-  if (found.admin.lockedUntil && found.admin.lockedUntil > now)
+  if (found.admin.lockedUntil && found.admin.lockedUntil > now) {
     throw new AdminAuthError('TOO_MANY');
+  }
   const step = verifyTotp(secretOf(deps, found.admin), code, now, found.admin.totpLastStep);
   if (step === null) return wrongCode(deps, found.session, found.admin);
   // Atomic: of two requests with the same code, only one moves the step forward.
   const [used] = await deps.db
     .update(adminUsers)
-    .set({ totpLastStep: step, failedAttempts: 0, lastLoginAt: now })
+    .set({ totpLastStep: step, failedAttempts: 0, lockouts: 0, lastLoginAt: now })
     .where(
       and(
         eq(adminUsers.id, found.admin.id),
@@ -426,20 +451,25 @@ export async function adminCodeLogin(
     )
     .returning({ id: adminUsers.id });
   if (!used) return wrongCode(deps, found.session, found.admin);
-  await upgradeSession(deps, found.session.id);
+  const upgraded = await upgradeSession(deps, found.session.id);
   await audit(deps.db, actorOf(found.admin.id), 'admin.login', found.admin.id);
+  return { sessionToken: upgraded };
 }
 
-async function upgradeSession(deps: AdminAuthDeps, sessionId: string): Promise<void> {
+/** Signed in: a NEW token for the full session (the password-only one stops working). */
+async function upgradeSession(deps: AdminAuthDeps, sessionId: string): Promise<string> {
   const now = deps.clock.now();
+  const token = randomBytes(32).toString('base64url');
   await deps.db
     .update(adminSessions)
     .set({
+      tokenHash: sessionHash(deps, token),
       mfaPassedAt: now,
       lastSeenAt: now,
       expiresAt: new Date(now.getTime() + SESSION_HOURS * 60 * MINUTE),
     })
     .where(eq(adminSessions.id, sessionId));
+  return token;
 }
 
 // ---------------------------------------------------------------------------

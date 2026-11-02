@@ -1047,7 +1047,10 @@ export const adminUsers = app
       totpEnabledAt: tstz('totp_enabled_at'),
       /** The last 30-second step a code was accepted for: a code is never accepted twice. */
       totpLastStep: integer('totp_last_step'),
+      /** Wrong authenticator codes in a row (wrong passwords are limited per email and IP). */
       failedAttempts: integer('failed_attempts').notNull().default(0),
+      /** Lockouts since the last sign-in: each one doubles the next lock (15 min … 16 h). */
+      lockouts: integer('lockouts').notNull().default(0),
       lockedUntil: tstz('locked_until'),
       /** SHA-256 of the one-time setup link token. */
       setupTokenHash: text('setup_token_hash').unique(),
@@ -1066,7 +1069,7 @@ export const adminUsers = app
         'admin_users_totp_enabled',
         sql`${t.totpEnabledAt} is null or (${t.totpSecretEnc} is not null and ${t.passwordHash} is not null)`,
       ),
-      check('admin_users_failed_attempts', sql`${t.failedAttempts} >= 0`),
+      check('admin_users_failed_attempts', sql`${t.failedAttempts} >= 0 and ${t.lockouts} >= 0`),
     ],
   )
   .enableRLS();
