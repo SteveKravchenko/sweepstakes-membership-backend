@@ -97,7 +97,8 @@ export class ExportRefusedError extends Error {
 }
 
 export interface NscExport {
-  exportId: string;
+  /** Null when built with `record: false`. */
+  exportId: string | null;
   sweepstakesCode: string;
   csv: string;
   rowCount: number;
@@ -303,7 +304,11 @@ export async function createNscExport(
   deps: ExportDeps,
   sweepstakesId: string,
   actor: string,
+  options: { record?: boolean } = {},
 ): Promise<NscExport> {
+  // `record: false` builds the same file and report without recording an export (the internal
+  // report download): nothing is frozen, the caller audits it.
+  const record = options.record ?? true;
   const s0 = await findSweepstakes(deps.db, sweepstakesId);
   const notBefore = await exportNotBefore(deps.db, s0.id);
   if (deps.clock.now() < notBefore) {
@@ -443,20 +448,24 @@ export async function createNscExport(
       .where(eq(exports.sweepstakesId, s.id))
       .orderBy(asc(exports.createdAt), asc(exports.id))
       .limit(1);
-    const [recorded] = await tx
-      .insert(exports)
-      .values({ sweepstakesId: s.id, createdBy: actor, rowCount: fileRows.length, sha256 })
-      .returning({ id: exports.id });
-    await tx.insert(adminAuditLog).values({
-      actor,
-      action: 'export.create',
-      targetType: 'sweepstakes',
-      targetId: s.id,
-      after: { exportId: recorded!.id, rowCount: fileRows.length, sha256 },
-    });
-    log.info('NSC export made', { sweepstakes: s.code, rowCount: fileRows.length });
+    let exportId: string | null = null;
+    if (record) {
+      const [recorded] = await tx
+        .insert(exports)
+        .values({ sweepstakesId: s.id, createdBy: actor, rowCount: fileRows.length, sha256 })
+        .returning({ id: exports.id });
+      exportId = recorded!.id;
+      await tx.insert(adminAuditLog).values({
+        actor,
+        action: 'export.create',
+        targetType: 'sweepstakes',
+        targetId: s.id,
+        after: { exportId, rowCount: fileRows.length, sha256 },
+      });
+      log.info('NSC export made', { sweepstakes: s.code, rowCount: fileRows.length });
+    }
     return {
-      exportId: recorded!.id,
+      exportId,
       sweepstakesCode: s.code,
       csv,
       rowCount: fileRows.length,

@@ -141,6 +141,13 @@
       "when": 1793076882004,
       "tag": "20261027045441_dashboard_prize_card",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1793642316262,
+      "tag": "20261102175836_admin_auth",
+      "breakpoints": true
     }
   ]
 }

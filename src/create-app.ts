@@ -10,6 +10,7 @@ import type { Mailer } from './integrations/mail/index.js';
 import { ApiError } from './lib/errors.js';
 import { log } from './lib/log.js';
 import type { Clock } from './lib/time.js';
+import { adminRoutes } from './routes/admin.js';
 import { authRoutes } from './routes/auth.js';
 import { checkoutRoutes } from './routes/checkout.js';
 import { cronRoutes } from './routes/cron.js';
@@ -54,6 +55,8 @@ export function createApp(deps: AppDeps): Hono {
   app.route('/v1', cronRoutes(deps));
   app.route('/v1', webhookRoutes(deps));
   app.route('/v1', waitlistRoutes(deps));
+  // The admin page (M4.2): /admin on this host, its own cookie, headers and CSRF rules.
+  app.route('/', adminRoutes(deps));
   const testPages = testPagesMode(deps.config);
   if (testPages) app.route('/', devRoutes(deps, testPages));
 

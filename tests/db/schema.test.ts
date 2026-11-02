@@ -45,6 +45,7 @@ describe('migrations (M1.2)', () => {
     );
     expect(tables.map((r) => r.tablename)).toEqual([
       'admin_audit_log',
+      'admin_sessions',
       'admin_users',
       'auth_tokens',
       'billing_events',
