@@ -66,13 +66,13 @@ export interface ServerProps {
 
 /**
  * The server a component talks to when its "Server" property is left as it is. **Staging until
- * launch**: a page whose setting was forgotten can't point at the live server before it exists.
- * At launch this one line becomes 'live' (go-live checklist) and every component left at the
- * default switches together.
+ * the live server is up**: a page whose setting was forgotten can't point at the live server before
+ * it exists. Before the site goes public (the waitlist, by Feb 1, 2027) this one line becomes
+ * 'live' (go-live checklist, D74) and every component left at the default switches together.
  */
 export const DEFAULT_SERVER: ServerChoice = 'staging';
 
-/** "Server": Staging (the default until launch), Live at launch, Custom only on Steve's request (D41). */
+/** "Server": Staging (the default until the live server is up), Live after that, Custom only on Steve's request (D41). */
 export const serverControls: Record<string, ControlDescription> = {
   server: {
     type: ControlType.Enum,

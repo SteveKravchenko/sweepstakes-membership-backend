@@ -353,7 +353,7 @@ describe('property names never change (Kirill: renaming wipes the settings)', ()
   });
 });
 
-describe('the Server property (until launch: Staging, D74)', () => {
+describe('the Server property (Staging until the live server is up, D74)', () => {
   it('every component that talks to the backend defaults to the staging server', () => {
     const components = {
       WaitlistForm,
