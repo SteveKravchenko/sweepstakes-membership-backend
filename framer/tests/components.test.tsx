@@ -352,3 +352,26 @@ describe('property names never change (Kirill: renaming wipes the settings)', ()
     expect(keys(MemberSettings)).toEqual(expected(['loginPath'], false));
   });
 });
+
+describe('the Server property (Staging until the live server is up, D74)', () => {
+  it('every component that talks to the backend defaults to the staging server', () => {
+    const components = {
+      WaitlistForm,
+      Checkout,
+      LoginForm,
+      ForgotPassword,
+      ResetPassword,
+      MemberSettings,
+      BillingHistory,
+      EntryHistory,
+      ManageSubscription,
+      CardUpdate,
+      ProfileForm,
+      ChangePassword,
+    };
+    for (const [name, component] of Object.entries(components)) {
+      const server = propertyControlsOf(component)?.server as { defaultValue?: string } | undefined;
+      expect(server?.defaultValue, name).toBe('staging');
+    }
+  });
+});

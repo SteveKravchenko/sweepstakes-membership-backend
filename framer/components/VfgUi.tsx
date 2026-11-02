@@ -64,14 +64,22 @@ export interface ServerProps {
   customServer?: string;
 }
 
-/** "Server": Live on the real pages, Staging on Kirill's hidden test copies (D41). */
+/**
+ * The server a component talks to when its "Server" property is left as it is. **Staging until
+ * the live server is up**: a page whose setting was forgotten can't point at the live server before
+ * it exists. Before the site goes public (the waitlist, by Feb 1, 2027) this one line becomes
+ * 'live' (go-live checklist, D74) and every component left at the default switches together.
+ */
+export const DEFAULT_SERVER: ServerChoice = 'staging';
+
+/** "Server": Staging (the default until the live server is up), Live after that, Custom only on Steve's request (D41). */
 export const serverControls: Record<string, ControlDescription> = {
   server: {
     type: ControlType.Enum,
     title: 'Server',
     options: ['live', 'staging', 'custom'],
     optionTitles: ['Live', 'Staging (test pages)', 'Custom'],
-    defaultValue: 'live',
+    defaultValue: DEFAULT_SERVER,
   },
   customServer: {
     type: ControlType.String,
@@ -83,7 +91,7 @@ export const serverControls: Record<string, ControlDescription> = {
 };
 
 export function useApiBase(props: ServerProps): string | null {
-  return apiBase(props.server ?? 'live', props.customServer ?? '');
+  return apiBase(props.server ?? DEFAULT_SERVER, props.customServer ?? '');
 }
 
 export interface StyleProps {
