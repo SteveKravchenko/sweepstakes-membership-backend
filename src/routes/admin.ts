@@ -61,6 +61,7 @@ import {
   waitlistStats,
 } from '../domain/admin/views.js';
 import { encryptedZip, forReading, phonePassword } from '../domain/export/encrypt.js';
+import { eraseMember, exportMemberData } from '../domain/admin/privacy.js';
 import {
   createNscExport,
   ExportRefusedError,
@@ -657,6 +658,28 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
             },
           )
         : `<p>Disqualified: ${e(m.disqualified?.code)} ${e(m.disqualified?.note)} (${e(ct(m.disqualified?.at))})</p>`;
+    const privacy = m.erasedAt
+      ? `<p>Personal details erased on ${e(ct(m.erasedAt))} (privacy request).</p>`
+      : form(
+          `/admin/members/${m.id}/privacy-export`,
+          csrf,
+          '',
+          'Download a copy of their data (JSON)',
+        ) +
+        form(
+          `/admin/members/${m.id}/privacy-delete`,
+          csrf,
+          field('Type DELETE to confirm', 'confirm_text', {
+            required: true,
+            attrs: 'autocomplete="off"',
+          }),
+          'Delete their personal data',
+          {
+            confirm:
+              "Delete this member's personal data? The membership ends now (no more charges), they leave the drawing, and this can't be undone.",
+            danger: true,
+          },
+        );
     return view(
       c,
       `Member ${m.name}`,
@@ -665,7 +688,8 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
       <section><h2>Membership</h2>${memberships}</section>
       <section><h2>Payments</h2>${paymentsTable}<p class="muted">Refunds and voids are made in Authorize.Net; they show here by themselves.</p></section>
       <section><h2>Entries</h2>${entries}</section>
-      <section><h2>Eligibility</h2>${disqualify}</section>`,
+      <section><h2>Eligibility</h2>${disqualify}</section>
+      <section><h2>Privacy request</h2><p class="muted">Requests come to support@voyageforgood.org. A copy goes to the member; a deletion keeps payments and entries without the name (decision 6).</p>${privacy}</section>`,
     );
   };
 
@@ -680,6 +704,56 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
     if (!z.uuid().safeParse(id).success) return view(c, 'Member', '<p>No such member.</p>', 404);
     await auditReveal(deps.db, actor(c), id);
     return memberPage(c, id, true);
+  });
+
+  const privacyDeps = {
+    db: deps.db,
+    clock: deps.clock,
+    fieldKeys: deps.config.FIELD_ENCRYPTION_KEYS,
+    lookupKey: deps.config.LOOKUP_HMAC_KEY,
+  };
+
+  app.post('/admin/members/:id/privacy-export', async (c) => {
+    const id = c.req.param('id');
+    try {
+      if (!isUuid(id)) throw new AdminActionError('Member not found');
+      const { fileName, json } = await exportMemberData(privacyDeps, actor(c), id);
+      return c.body(json, 200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${fileName}"`,
+      });
+    } catch (error) {
+      const text = refusalText(error);
+      if (!text) throw error;
+      setFlash(c, 'error', text);
+      return c.redirect(backToMember(isUuid(id) ? id : null), 303);
+    }
+  });
+
+  app.post('/admin/members/:id/privacy-delete', async (c) => {
+    const id = c.req.param('id');
+    const typed = str(await formOf(c), 'confirm_text').trim();
+    try {
+      if (!isUuid(id)) throw new AdminActionError('Member not found');
+      if (typed !== 'DELETE') throw new AdminActionError('Type DELETE to confirm the deletion');
+      const { customerProfileId } = await eraseMember(privacyDeps, actor(c), id);
+      return view(
+        c,
+        'Personal data deleted',
+        `<section><p>The membership has ended, the member is out of the drawing, and their personal details are erased.
+        Payments and entries stay without the name.</p>${
+          customerProfileId
+            ? `<p><strong>One step left, in Authorize.Net:</strong> delete the stored card profile <code>${e(customerProfileId)}</code>
+               (Customer Information Manager → search by Profile ID → Delete). This id is also in the audit log.</p>`
+            : '<p>No stored card profile to delete at Authorize.Net.</p>'
+        }<p>Then reply to the member that their data is deleted.</p><p><a href="/admin/members/${e(id)}">Back to the member</a></p></section>`,
+      );
+    } catch (error) {
+      const text = refusalText(error);
+      if (!text) throw error;
+      setFlash(c, 'error', text);
+      return c.redirect(backToMember(isUuid(id) ? id : null), 303);
+    }
   });
 
   const memberIdOf = async (c: C) => {

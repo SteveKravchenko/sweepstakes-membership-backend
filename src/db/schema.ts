@@ -149,6 +149,8 @@ export const DISQUALIFY_CODES = [
   'under_age',
   'employee_or_family',
   'fraud_or_tampering',
+  /** The member asked us to delete their data (M4.3, decision 6): out of the drawing. */
+  'privacy_request',
   'other',
 ] as const;
 /** `login_code` is kept for old rows only; login is by password since D40. */
@@ -297,6 +299,8 @@ export const members = app
       disqualifiedCode: text('disqualified_code', { enum: DISQUALIFY_CODES }),
       disqualifiedNote: text('disqualified_note'),
       disqualifiedAt: tstz('disqualified_at'),
+      /** Personal details erased on a privacy request (M4.3); the row stays for the records. */
+      erasedAt: tstz('erased_at'),
       createdAt: createdAt(),
       updatedAt: updatedAt(),
     },

@@ -1,0 +1,3 @@
+ALTER TABLE "app"."members" DROP CONSTRAINT "members_disqualified_code";--> statement-breakpoint
+ALTER TABLE "app"."members" ADD COLUMN "erased_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "app"."members" ADD CONSTRAINT "members_disqualified_code" CHECK ("app"."members"."disqualified_code" is null or "app"."members"."disqualified_code" in ('duplicate_account', 'automated_entry', 'ineligible_state', 'under_age', 'employee_or_family', 'fraud_or_tampering', 'privacy_request', 'other'));

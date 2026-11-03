@@ -228,6 +228,7 @@ export async function memberDetail(
     email: maskEmail(m.email),
     state: m.state,
     emailConfirmed: Boolean(m.emailVerifiedAt),
+    erasedAt: m.erasedAt,
     eligibility: m.eligibilityStatus,
     disqualified: m.disqualifiedCode
       ? { code: m.disqualifiedCode, note: m.disqualifiedNote, at: m.disqualifiedAt }

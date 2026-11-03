@@ -361,9 +361,19 @@ export async function createNscExport(
     for (const run of runs) {
       const p = people.get(run.memberId)!;
       const earlyBird = run.vipState === 'kept' ? 'yes' : run.vipState === 'lost' ? 'lost' : 'no';
+      // A member who asked for deletion (M4.3) is never sent, even from a frozen result.
+      const erased = Boolean(p.erasedAt);
       const inFile =
-        run.status === 'final' && (run.total > 0 || settings.export_include_zero_entries);
-      const reason = run.status === 'ineligible' ? 'ineligible' : inFile ? '' : 'no entries';
+        !erased &&
+        run.status === 'final' &&
+        (run.total > 0 || settings.export_include_zero_entries);
+      const reason = erased
+        ? 'erased'
+        : run.status === 'ineligible'
+          ? 'ineligible'
+          : inFile
+            ? ''
+            : 'no entries';
       const dob = dobOf(p);
       report.push({
         key: [p.lastName, p.firstName, p.id],

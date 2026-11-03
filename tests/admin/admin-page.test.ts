@@ -834,3 +834,37 @@ describe('the account command (scripts/admin.ts)', () => {
     expect(row).toMatchObject({ passwordHash: null, totpSecretEnc: null, totpEnabledAt: null });
   });
 });
+
+describe('privacy requests on the member page (M4.3, MT4-06)', () => {
+  it('a copy downloads as JSON; the deletion needs DELETE typed, shows the card profile to delete, and the page then says erased', async () => {
+    const b = await signedInAdmin();
+    const a = await join({ email: 'ana.zeta@example.com', firstName: 'Ana', lastName: 'Zeta' });
+    await t.db
+      .update(members)
+      .set({ anetCustomerProfileId: '900333' })
+      .where(eq(members.id, a.memberId));
+    const page = await b.page(`/admin/members/${a.memberId}`);
+    expect(page).toContain('Download a copy of their data');
+    const copy = await b.post(`/admin/members/${a.memberId}/privacy-export`);
+    expect(copy.headers.get('content-type')).toContain('application/json');
+    expect(copy.headers.get('content-disposition')).toMatch(/voyage-member-data-2027-04-15\.json/);
+    expect(JSON.parse(await copy.text())).toMatchObject({
+      profile: { email: 'ana.zeta@example.com' },
+    });
+
+    await b.post(`/admin/members/${a.memberId}/privacy-delete`, { confirm_text: 'delete' });
+    expect(await b.flash(`/admin/members/${a.memberId}`)).toContain('Type DELETE');
+    const done = await b.postPage(`/admin/members/${a.memberId}/privacy-delete`, {
+      confirm_text: 'DELETE',
+    });
+    expect(done).toContain('<code>900333</code>');
+    const after = await b.page(`/admin/members/${a.memberId}`);
+    expect(after).toContain('Personal details erased on');
+    expect(after).not.toContain('Download a copy');
+    const [ms] = await t.db.select().from(memberships).where(eq(memberships.id, a.membershipId));
+    expect(ms).toMatchObject({ status: 'terminated', endReason: 'deleted' });
+    expect(await auditActions()).toEqual(
+      expect.arrayContaining(['member.privacy_export', 'member.privacy_delete']),
+    );
+  });
+});

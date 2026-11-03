@@ -20,6 +20,7 @@ import { loadBillingPolicy, runBilling } from '../domain/billing/renewals.js';
 import { processDueBillingEvents, sweepHeldCheckouts } from '../domain/billing/webhooks.js';
 import { processEmailJobs, queueRenewalReminders } from '../domain/email/worker.js';
 import { processEntryJobs, rearmAllEntries } from '../domain/entries/ledger.js';
+import { purgeCheckoutPayloads } from '../domain/admin/privacy.js';
 import { checkSweepstakes } from '../domain/sweepstakes/manage.js';
 import { ApiError } from '../lib/errors.js';
 import { log } from '../lib/log.js';
@@ -145,10 +146,12 @@ export function cronRoutes(deps: AppDeps): Hono {
   app.get('/cron/entries-nightly', async (c) => {
     guard(c, deps.config.CRON_SECRET);
     const settingsProblems = await checkSweepstakes(deps.db);
+    // Retention (D35, M4.3): finished checkouts' kept payloads are erased after 30 days.
+    const purgedPayloads = await purgeCheckoutPayloads(deps.db, deps.clock.now());
     const rearmed = await rearmAllEntries(deps.db);
     const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 50_000 });
     const ok = settingsProblems.length === 0;
-    return c.json({ ok, rearmed, entries, settingsProblems }, ok ? 200 : 500);
+    return c.json({ ok, rearmed, entries, settingsProblems, purgedPayloads }, ok ? 200 : 500);
   });
 
   return app;

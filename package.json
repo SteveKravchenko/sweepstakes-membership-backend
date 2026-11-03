@@ -20,9 +20,11 @@
     "db:generate": "drizzle-kit generate",
     "db:query": "tsx --env-file-if-exists=.env.local scripts/db-query.ts",
     "db:check": "tsx --env-file-if-exists=.env.staging.local scripts/db-check.ts",
+    "db:check:production": "tsx --env-file-if-exists=.env.production.local scripts/db-check.ts",
     "anet:check": "tsx --env-file-if-exists=.env.local scripts/anet-check.ts",
     "admin:local": "tsx --env-file-if-exists=.env.local scripts/admin.ts",
     "admin:staging": "tsx --env-file-if-exists=.env.staging.local scripts/admin.ts",
+    "admin:production": "tsx --env-file-if-exists=.env.production.local scripts/admin.ts",
     "billing:transition": "tsx --env-file-if-exists=.env.local scripts/billing-transition.ts",
     "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test"
   },
