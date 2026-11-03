@@ -418,7 +418,10 @@ describe('signing in (decision 1, REQ-SEC-7, MT4-04)', () => {
   it('the admin headers and checks apply to /admin only; the API is unchanged', async () => {
     const res = await t.app.request('/v1/plans');
     expect(res.status).toBe(200);
-    expect(res.headers.get('content-security-policy')).toBeNull();
+    // The API's own JSON policy (M4.4), not the admin page's.
+    expect(res.headers.get('content-security-policy')).toBe(
+      "default-src 'none'; frame-ancestors 'none'",
+    );
   });
 });
 

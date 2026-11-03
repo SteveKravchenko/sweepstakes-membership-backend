@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { HTTPException } from 'hono/http-exception';
@@ -44,6 +44,16 @@ export function createApp(deps: AppDeps): Hono {
       maxAge: 600,
     }),
   );
+  // JSON only (M4.4): no content sniffing, never framed, no referrer. The admin page and the
+  // staging test pages set their own headers.
+  const apiHeaders: MiddlewareHandler = async (c, next) => {
+    await next();
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Referrer-Policy', 'no-referrer');
+    c.header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+  };
+  app.use('/v1/*', apiHeaders);
+  app.use('/health', apiHeaders);
   app.use('/v1/*', bodyLimit({ maxSize: 32 * 1024 }));
   app.use('/v1/*', csrfGuard(deps.config.ALLOWED_ORIGINS));
 

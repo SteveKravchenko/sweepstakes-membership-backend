@@ -71,3 +71,25 @@ describe('app skeleton (M1.1)', () => {
     expect(JSON.stringify(consoleError.mock.calls)).not.toContain('jane.doe');
   });
 });
+
+describe('API security headers (M4.4)', () => {
+  it('JSON answers say nosniff, no referrer, never framed; the admin page keeps its own policy', async () => {
+    const { createTestApp } = await import('./helpers/app');
+    const t = await createTestApp();
+    try {
+      for (const path of ['/health', '/v1/plans', '/v1/nothing-here']) {
+        const res = await t.app.request(path);
+        expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+        expect(res.headers.get('referrer-policy')).toBe('no-referrer');
+        expect(res.headers.get('content-security-policy')).toBe(
+          "default-src 'none'; frame-ancestors 'none'",
+        );
+      }
+      const admin = await t.app.request('/admin/login');
+      expect(admin.headers.get('content-security-policy')).toContain("script-src 'self'");
+      expect(admin.headers.get('referrer-policy')).toBe('same-origin');
+    } finally {
+      await t.pg.close();
+    }
+  });
+});
