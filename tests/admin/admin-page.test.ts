@@ -794,6 +794,7 @@ describe('NSC export, July 1 list, settings, payment checks', () => {
     const html = await b.page('/admin/payments');
     expect(html).toContain('settlement error');
     expect(html).toContain('Confirm not settled');
+    expect(html).toContain(`href="/admin/members/${a.memberId}"`); // the alert's member
     await b.post('/admin/payments/not-settled', { trans_id: other.transId });
     expect(await b.flash('/admin/payments')).toContain(
       'Only a paid charge the payment check reported',

@@ -1010,7 +1010,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
 
   // Payment checks -------------------------------------------------------------
   app.get('/admin/payments', async (c) => {
-    const { runs, doubleCharges } = await paymentChecks(deps.db);
+    const { runs, doubleCharges, memberOfTrans } = await paymentChecks(deps.db);
     const csrf = c.get('csrf');
     const rows = runs.flatMap((r) =>
       (r.findings as { kind: string; severity: string; transId?: string | null; detail?: string }[])
@@ -1020,6 +1020,9 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
           e(f.kind.replaceAll('_', ' ')),
           e(f.transId),
           e(f.detail),
+          f.transId && memberOfTrans.has(f.transId)
+            ? `<a href="/admin/members/${e(memberOfTrans.get(f.transId))}">member</a>`
+            : '',
           f.kind === 'settlement_error' && f.transId
             ? form(
                 '/admin/payments/not-settled',
@@ -1052,7 +1055,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
         }),
         'No payment check has run yet.',
       )}</section>
-      <section><h2>Alerts</h2>${table(['When', 'What', 'Transaction', 'Detail', ''], rows, 'No alerts.')}<p class="muted">What each alert means and what to do: the operations guide.</p></section>
+      <section><h2>Alerts</h2>${table(['When', 'What', 'Transaction', 'Detail', 'Member', ''], rows, 'No alerts.')}<p class="muted">What each alert means and what to do: the operations guide.</p></section>
       <section><h2>Checkouts charged twice</h2>${table(
         ['Checkout', 'Member', 'When'],
         doubleCharges.map((d) => [

@@ -304,7 +304,27 @@ export async function doubleCharges(db: Db) {
 }
 
 export async function paymentChecks(db: Db) {
-  return { runs: await latestReconciliations(db, 14), doubleCharges: await doubleCharges(db) };
+  const runs = await latestReconciliations(db, 14);
+  // Each alert's member, from its transaction (e.g. a "chargeback to record" opens their page).
+  const transIds = [
+    ...new Set(
+      runs.flatMap((r) =>
+        (r.findings as { transId?: string | null }[]).flatMap((f) =>
+          f.transId ? [f.transId] : [],
+        ),
+      ),
+    ),
+  ];
+  const memberOfTrans = new Map<string, string>();
+  if (transIds.length) {
+    const rows = await db
+      .select({ transId: payments.anetTransactionId, memberId: memberships.memberId })
+      .from(payments)
+      .innerJoin(memberships, eq(memberships.id, payments.membershipId))
+      .where(sql`${payments.anetTransactionId} in ${transIds}`);
+    for (const r of rows) if (r.transId) memberOfTrans.set(r.transId, r.memberId);
+  }
+  return { runs, doubleCharges: await doubleCharges(db), memberOfTrans };
 }
 
 export async function auditEntries(db: Db, limit = 200) {
