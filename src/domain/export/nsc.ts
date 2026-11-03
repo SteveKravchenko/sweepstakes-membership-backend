@@ -374,7 +374,7 @@ export async function createNscExport(
           : inFile
             ? ''
             : 'no entries';
-      const dob = dobOf(p);
+      const dob = p.erasedAt ? null : dobOf(p);
       report.push({
         key: [p.lastName, p.firstName, p.id],
         dupKey: dob

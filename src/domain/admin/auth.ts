@@ -51,6 +51,8 @@ export const LOCK_MINUTES = 15;
 const LOGIN_PER_IP: RateLimitRule = { limit: 20, windowSeconds: 15 * 60 };
 /** Wrong passwords per email and IP. */
 const PASSWORD_FAILURES: RateLimitRule = { limit: 5, windowSeconds: 15 * 60 };
+/** Wrong passwords for one account from anywhere: above this, an ALERT (no lock: no lock-out). */
+const PASSWORD_FAILURES_PER_ACCOUNT: RateLimitRule = { limit: 20, windowSeconds: 60 * 60 };
 const SETUP_PER_IP: RateLimitRule = { limit: 20, windowSeconds: 15 * 60 };
 
 const MINUTE = 60_000;
@@ -357,6 +359,14 @@ export async function adminPasswordLogin(
   );
   if (!admin || !ready || !valid) {
     await hit(deps.db, failKey, PASSWORD_FAILURES, now);
+    if (admin) {
+      const accountKey = rateLimitKey(deps.lookupKey, 'admin-login-fail-account', email);
+      if (!(await hit(deps.db, accountKey, PASSWORD_FAILURES_PER_ACCOUNT, now))) {
+        log.error('ALERT: many wrong admin passwords for one account from several places', {
+          adminId: admin.id,
+        });
+      }
+    }
     throw new AdminAuthError('INVALID_CREDENTIALS');
   }
   if (admin.lockedUntil && admin.lockedUntil > now) {

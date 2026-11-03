@@ -61,7 +61,13 @@ import {
   waitlistStats,
 } from '../domain/admin/views.js';
 import { encryptedZip, forReading, phonePassword } from '../domain/export/encrypt.js';
-import { eraseMember, exportMemberData } from '../domain/admin/privacy.js';
+import {
+  eraseMember,
+  eraseWaitlistPerson,
+  exportMemberData,
+  exportWaitlistData,
+  findPerson,
+} from '../domain/admin/privacy.js';
 import {
   createNscExport,
   ExportRefusedError,
@@ -689,7 +695,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
       <section><h2>Payments</h2>${paymentsTable}<p class="muted">Refunds and voids are made in Authorize.Net; they show here by themselves.</p></section>
       <section><h2>Entries</h2>${entries}</section>
       <section><h2>Eligibility</h2>${disqualify}</section>
-      <section><h2>Privacy request</h2><p class="muted">Requests come to support@voyageforgood.org. A copy goes to the member; a deletion keeps payments and entries without the name (decision 6).</p>${privacy}</section>`,
+      <section><h2>Privacy request</h2><p class="muted">Requests come to support@voyageforgood.org. Act only on a request sent from the email address on file, and reply only to that address. A deletion keeps payments and entries without the name (decision 6).</p>${privacy}</section>`,
     );
   };
 
@@ -746,7 +752,8 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
             ? `<p><strong>One step left, in Authorize.Net:</strong> delete the stored card profile <code>${e(customerProfileId)}</code>
                (Customer Information Manager → search by Profile ID → Delete). This id is also in the audit log.</p>`
             : '<p>No stored card profile to delete at Authorize.Net.</p>'
-        }<p>Then reply to the member that their data is deleted.</p><p><a href="/admin/members/${e(id)}">Back to the member</a></p></section>`,
+        }<p>Also, by hand: delete the sign-up notice emails about this person in the info@ inbox, and their contact in the email tool (once one is connected). Postmark removes its copies of sent emails by itself after its retention period.</p>
+        <p>Then reply to the member that their data is deleted.</p><p><a href="/admin/members/${e(id)}">Back to the member</a></p></section>`,
       );
     } catch (error) {
       const text = refusalText(error);
@@ -820,6 +827,9 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
         ['Source', 'Events'],
         w.bySource.map((r) => [e(r.source), e(r.count)]),
       )}</section>
+      <section><h2>Privacy request from a waitlist sign-up</h2>
+      <p class="muted">For someone who signed up for the waitlist but is not a member. (A member: use the member's page.) Act only on a request sent from that address.</p>
+      ${form('/admin/waitlist/privacy', c.get('csrf'), field('Their email address', 'email', { type: 'email', required: true }), 'Look up')}</section>
       <section><h2>The July 1 email-list file for ${e(drawing.code)} (Early Bird check)</h2>
       <p>Upload the subscriber export from the email tool made on July 1. You see what it changes before anything is saved.</p>
       ${form(
@@ -838,6 +848,75 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
   });
 
   const waitlistDeps = { db: deps.db, clock: deps.clock, config: deps.config };
+  const personDeps = {
+    db: deps.db,
+    clock: deps.clock,
+    fieldKeys: deps.config.FIELD_ENCRYPTION_KEYS,
+    lookupKey: deps.config.LOOKUP_HMAC_KEY,
+  };
+
+  // A waitlist-only person's privacy request (the email is posted, never in an address or a log).
+  app.post('/admin/waitlist/privacy', async (c) => {
+    const email = str(await formOf(c), 'email')
+      .trim()
+      .slice(0, 320);
+    const found = await findPerson(personDeps, email);
+    const csrf = c.get('csrf');
+    const hidden = `<input type="hidden" name="email" value="${e(email)}">`;
+    const body =
+      found.kind === 'member'
+        ? `<p>This address belongs to a member: open <a href="/admin/members/${e(found.memberId)}">their member page</a> and use its Privacy request section.</p>`
+        : found.kind === 'none'
+          ? '<p>No waitlist sign-up or member has this address. Nothing is stored about it.</p>'
+          : `<p>Waitlist sign-up since ${e(ct(found.firstSignedUpAt))}, now ${e(found.status)} (${e(found.events)} recorded events).</p>
+             ${form('/admin/waitlist/privacy/export', csrf, hidden, 'Download a copy of their data (JSON)')}
+             ${form(
+               '/admin/waitlist/privacy/delete',
+               csrf,
+               hidden +
+                 field('Type DELETE to confirm', 'confirm_text', {
+                   required: true,
+                   attrs: 'autocomplete="off"',
+                 }),
+               'Delete their sign-up',
+               {
+                 confirm: "Delete this person's waitlist sign-up? This can't be undone.",
+                 danger: true,
+               },
+             )}
+             <p class="muted">Also by hand: their sign-up notice email in the info@ inbox, and their contact in the email tool (once connected).</p>`;
+    return view(
+      c,
+      'Waitlist privacy request',
+      `<section>${body}<p><a href="/admin/waitlist">Back</a></p></section>`,
+    );
+  });
+
+  app.post('/admin/waitlist/privacy/export', async (c) => {
+    const email = str(await formOf(c), 'email');
+    try {
+      const { fileName, json } = await exportWaitlistData(personDeps, actor(c), email);
+      return c.body(json, 200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${fileName}"`,
+      });
+    } catch (error) {
+      const text = refusalText(error);
+      if (!text) throw error;
+      setFlash(c, 'error', text);
+      return c.redirect('/admin/waitlist', 303);
+    }
+  });
+
+  app.post('/admin/waitlist/privacy/delete', async (c) => {
+    const body = await formOf(c);
+    return act(c, '/admin/waitlist', 'The waitlist sign-up is deleted.', async () => {
+      if (str(body, 'confirm_text').trim() !== 'DELETE') {
+        throw new AdminActionError('Type DELETE to confirm the deletion');
+      }
+      await eraseWaitlistPerson(personDeps, actor(c), str(body, 'email'));
+    });
+  });
 
   /** The uploaded file and the drawing it is for (the form carries the drawing's id). */
   const uploadOf = async (c: C) => {

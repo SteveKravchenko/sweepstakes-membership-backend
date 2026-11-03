@@ -1,35 +1,42 @@
 /**
- * Privacy requests (M4.3, REQ-SEC-6, decision 6). Members email support@voyageforgood.org; the
- * admin runs the request on the member's admin page. Both are audited (no personal data in the
- * audit row).
+ * Privacy requests (M4.3, REQ-SEC-6, decision 6). People email support@voyageforgood.org; the
+ * admin checks the request comes from the address on file and runs it on the admin page. Every
+ * request is audited (no personal data in the audit row).
  *
- * - **Copy of the data:** everything we hold about the member, as one JSON file for the admin to
- *   send them: profile, memberships, payments (card brand and last 4 only), entries, waitlist
- *   record, emails sent, account changes.
- * - **Deletion:** the membership ends now (no further charges), the member leaves the current
- *   drawing (disqualified with the reason `privacy_request`: their result becomes ineligible), and
- *   their personal details are erased: name, email, phone, date of birth, address, password,
- *   stored-card details, sessions and links, waitlist rows, checkout payloads. Payment and entry
- *   records stay, without the name, for the retention period (4 years, to confirm with counsel,
- *   A18/Q13). The stored card at Authorize.Net (its customer profile) is deleted there by hand:
- *   the page shows its id once (runbook §9).
+ * - **Copy of the data:** everything we hold about a member, as one JSON file: profile,
+ *   consents (with the IP and browser recorded at checkout), memberships, payments (card brand
+ *   and last 4 only), account changes, entries per drawing and their adjustments, waitlist
+ *   record, emails sent, sessions. A waitlist-only person gets their sign-up record.
+ * - **Deletion:** refused while a payment is still open (held for review, being charged, or a
+ *   checkout in progress): it is decided at Authorize.Net first, so nothing can be captured or
+ *   stored for an erased person. Then, in one transaction under the same locks the billing run
+ *   and the checkout take: the membership ends now (no further charges), the member leaves the
+ *   current drawing (disqualified, `privacy_request`), and their personal details are erased
+ *   everywhere we hold them; queued emails to them are cancelled. Payments, entries and the
+ *   membership history stay, without the name, for the retention period (4 years, to confirm
+ *   with counsel, A18/Q13). The stored card at Authorize.Net (the customer profile) is deleted
+ *   there by hand: its id is shown once and kept in the audit row (runbook §9).
  *
- * After the NSC file, a deleted member's frozen result stays as it was sent; a re-export leaves
- * them out (export/nsc.ts reads `erasedAt`).
+ * After the NSC file, an erased member's frozen result stays as it was sent; any later export
+ * leaves them out (export/nsc.ts reads `erasedAt`).
  */
-import { and, eq, inArray, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
 import {
   adminAuditLog,
   authTokens,
   checkoutAttempts,
+  consents,
   emailLog,
+  entryAdjustments,
   entryLines,
   entryRuns,
   members,
   membershipChanges,
   memberships,
+  outbox,
   payments,
+  renewalAttempts,
   sessions,
   stagingMailbox,
   subscriberListEmails,
@@ -40,14 +47,14 @@ import {
 import { FieldCipher, type FieldKey } from '../../lib/crypto.js';
 import type { Clock } from '../../lib/time.js';
 import { emailLookupHmac } from '../entries/ledger.js';
-import { formatUsPhone } from '../members/contact.js';
+import { formatUsPhone, normalizeEmail } from '../members/contact.js';
 import { AdminActionError } from './actions.js';
 
 export interface PrivacyDeps {
   db: Db;
   clock: Clock;
   fieldKeys: FieldKey[];
-  /** LOOKUP_HMAC_KEY: finds the member's waitlist rows by email. */
+  /** LOOKUP_HMAC_KEY: finds the person's waitlist rows by email. */
   lookupKey: Buffer;
 }
 
@@ -61,12 +68,50 @@ export const ERASED = {
   city: 'Erased',
   state: 'XX',
   zip: '00000',
+  text: '(erased)',
   email: (memberId: string) => `erased-${memberId}@erased.invalid`,
 } as const;
 
+/** Checkout states that are over: anything else may still charge or store a card. */
+const FINISHED_CHECKOUTS = ['completed', 'declined', 'failed'];
+
 const iso = (d: Date | null | undefined) => (d ? d.toISOString() : null);
 
-/** The member's data as one JSON document (REQ-SEC-6 access request). */
+function reader(cipher: FieldCipher) {
+  return (value: string | null, context: string) => {
+    if (!value) return null;
+    try {
+      return cipher.decrypt(value, context);
+    } catch {
+      return null;
+    }
+  };
+}
+
+async function waitlistOf(db: Db, hmac: string) {
+  const [subscriber] = await db
+    .select()
+    .from(waitlistSubscribers)
+    .where(eq(waitlistSubscribers.emailHmac, hmac));
+  if (!subscriber) return null;
+  const history = await db
+    .select()
+    .from(waitlistEvents)
+    .where(eq(waitlistEvents.subscriberId, subscriber.id));
+  return {
+    firstSignedUpAt: iso(subscriber.firstSubscribedAt),
+    status: subscriber.status,
+    history: history.map((e) => ({
+      at: iso(e.occurredAt),
+      type: e.type,
+      source: e.source,
+      page: e.sourcePage,
+      browser: e.userAgent,
+    })),
+  };
+}
+
+/** A member's data as one JSON document (REQ-SEC-6 access request). */
 export async function exportMemberData(
   deps: PrivacyDeps,
   actor: string,
@@ -75,7 +120,7 @@ export async function exportMemberData(
   const [m] = await deps.db.select().from(members).where(eq(members.id, memberId));
   if (!m) throw new AdminActionError('Member not found');
   if (m.erasedAt) throw new AdminActionError('This member’s details were erased');
-  const cipher = new FieldCipher(deps.fieldKeys);
+  const read = reader(new FieldCipher(deps.fieldKeys));
   const ms = await deps.db.select().from(memberships).where(eq(memberships.memberId, memberId));
   const ids = ms.map((x) => x.id);
   const pays = ids.length
@@ -87,6 +132,12 @@ export async function exportMemberData(
         .from(membershipChanges)
         .where(inArray(membershipChanges.membershipId, ids))
     : [];
+  const consentRows = await deps.db.select().from(consents).where(eq(consents.memberId, memberId));
+  const adjustments = await deps.db
+    .select()
+    .from(entryAdjustments)
+    .where(eq(entryAdjustments.memberId, memberId));
+  const sessionRows = await deps.db.select().from(sessions).where(eq(sessions.memberId, memberId));
   const runs = await deps.db
     .selectDistinctOn([entryRuns.sweepstakesId], {
       id: entryRuns.id,
@@ -115,26 +166,9 @@ export async function exportMemberData(
           ),
         )
     : [];
-  const hmac = emailLookupHmac(deps.lookupKey, m.emailNormalized);
-  const [waitlist] = await deps.db
-    .select()
-    .from(waitlistSubscribers)
-    .where(eq(waitlistSubscribers.emailHmac, hmac));
-  const waitlistHistory = waitlist
-    ? await deps.db
-        .select()
-        .from(waitlistEvents)
-        .where(eq(waitlistEvents.subscriberId, waitlist.id))
-    : [];
   const emails = await deps.db.select().from(emailLog).where(eq(emailLog.memberId, memberId));
+  const phone = read(m.phoneEnc, 'members.phone');
 
-  const read = (run: () => string) => {
-    try {
-      return run();
-    } catch {
-      return null;
-    }
-  };
   const document = {
     madeAt: deps.clock.now().toISOString(),
     about: 'The personal data Voyage for Good LLC holds about you (membership and sweepstakes).',
@@ -143,8 +177,8 @@ export async function exportMemberData(
       lastName: m.lastName,
       email: m.email,
       emailConfirmedAt: iso(m.emailVerifiedAt),
-      phone: read(() => formatUsPhone(cipher.decrypt(m.phoneEnc, 'members.phone'))),
-      dateOfBirth: read(() => cipher.decrypt(m.dobEnc, 'members.dob')),
+      phone: phone ? formatUsPhone(phone) : null,
+      dateOfBirth: read(m.dobEnc, 'members.dob'),
       address: {
         line1: m.addressLine1,
         city: m.city,
@@ -156,8 +190,19 @@ export async function exportMemberData(
         ? { brand: m.cardBrand, last4: m.cardLast4, expires: m.cardExp }
         : null,
       eligibility: m.eligibilityStatus,
+      disqualification: m.disqualifiedCode
+        ? { reason: m.disqualifiedCode, at: iso(m.disqualifiedAt) }
+        : null,
       createdAt: iso(m.createdAt),
     },
+    consents: consentRows.map((c) => ({
+      kind: c.kind,
+      wording: c.text,
+      version: c.textVersion,
+      acceptedAt: iso(c.acceptedAt),
+      ipAddress: read(c.ipEnc, 'consents.ip'),
+      browser: c.userAgent,
+    })),
     memberships: ms.map((x) => ({
       tier: x.tierCode,
       billingPeriod: x.billingPeriod,
@@ -193,21 +238,21 @@ export async function exportMemberData(
         .filter((l) => l.runId === r.id)
         .map((l) => ({ month: l.month, source: l.source, tier: l.tierCode, entries: l.amount })),
     })),
-    waitlist: waitlist
-      ? {
-          firstSignedUpAt: iso(waitlist.firstSubscribedAt),
-          status: waitlist.status,
-          history: waitlistHistory.map((e) => ({
-            at: iso(e.occurredAt),
-            source: e.source,
-            type: e.type,
-          })),
-        }
-      : null,
+    entryCorrections: adjustments.map((a) => ({
+      amount: a.amount,
+      reason: a.reason,
+      at: iso(a.createdAt),
+    })),
+    waitlist: await waitlistOf(deps.db, emailLookupHmac(deps.lookupKey, m.emailNormalized)),
     emailsSent: emails.map((e) => ({
       template: e.template,
       sentAt: iso(e.sentAt),
       status: e.status,
+    })),
+    signIns: sessionRows.map((s) => ({
+      startedAt: iso(s.createdAt),
+      lastSeenAt: iso(s.lastSeenAt),
+      browser: s.userAgent,
     })),
   };
   await deps.db.insert(adminAuditLog).values({
@@ -221,8 +266,8 @@ export async function exportMemberData(
 }
 
 /**
- * Erases a member's personal details (REQ-SEC-6 deletion request, decision 6), in one transaction.
- * Returns the Authorize.Net customer profile id to delete by hand (null if none).
+ * Erases a member's personal details (REQ-SEC-6 deletion request, decision 6), in one
+ * transaction. Returns the Authorize.Net customer profile id to delete by hand (null if none).
  */
 export async function eraseMember(
   deps: PrivacyDeps,
@@ -235,6 +280,52 @@ export async function eraseMember(
     const [m] = await tx.select().from(members).where(eq(members.id, memberId)).for('update');
     if (!m) throw new AdminActionError('Member not found');
     if (m.erasedAt) throw new AdminActionError('This member’s details were already erased');
+    const ms = await tx
+      .select({ id: memberships.id, status: memberships.status })
+      .from(memberships)
+      .where(eq(memberships.memberId, memberId));
+    // The same locks as the billing run and the checkout: nothing charges while we decide.
+    for (const x of ms) {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`renewal:${x.id}`}))`);
+    }
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtext(${`checkout:${m.emailNormalized}`}))`,
+    );
+
+    // 0. Nothing may still be open at Authorize.Net.
+    const ids = ms.map((x) => x.id);
+    const held = ms.some((x) => x.status === 'pending_review');
+    const [openTry] = ids.length
+      ? await tx
+          .select({ id: renewalAttempts.id })
+          .from(renewalAttempts)
+          .where(
+            and(
+              inArray(renewalAttempts.membershipId, ids),
+              inArray(renewalAttempts.state, ['charging', 'held']),
+            ),
+          )
+          .limit(1)
+      : [];
+    const [openCheckout] = await tx
+      .select({ id: checkoutAttempts.id })
+      .from(checkoutAttempts)
+      .where(
+        and(
+          or(
+            eq(checkoutAttempts.memberId, memberId),
+            eq(checkoutAttempts.emailNormalized, m.emailNormalized),
+          ),
+          sql`${checkoutAttempts.state} not in ${FINISHED_CHECKOUTS}`,
+        ),
+      )
+      .limit(1);
+    if (held || openTry || openCheckout) {
+      throw new AdminActionError(
+        'A payment of this member is still open (held for review or being processed). Approve or ' +
+          'decline it in Authorize.Net, or wait a few minutes, then delete.',
+      );
+    }
 
     // 1. No further charges: the live membership ends now.
     const live = await tx
@@ -253,7 +344,7 @@ export async function eraseMember(
       .where(
         and(
           eq(memberships.memberId, memberId),
-          sql`${memberships.status} in ('active','past_due','pending_review')`,
+          sql`${memberships.status} in ('active','past_due')`,
         ),
       )
       .returning({ id: memberships.id });
@@ -294,22 +385,53 @@ export async function eraseMember(
         cardExp: null,
         eligibilityStatus: 'disqualified',
         disqualifiedCode: m.disqualifiedCode ?? 'privacy_request',
-        disqualifiedNote: m.disqualifiedCode ? m.disqualifiedNote : null,
+        disqualifiedNote: null,
         disqualifiedAt: m.disqualifiedAt ?? now,
         erasedAt: now,
       })
       .where(eq(members.id, memberId));
     await tx.delete(sessions).where(eq(sessions.memberId, memberId));
     await tx.delete(authTokens).where(eq(authTokens.memberId, memberId));
-    await tx
+    const attempts = await tx
       .update(checkoutAttempts)
-      .set({ payloadEnc: null, emailNormalized: placeholder })
+      .set({
+        payloadEnc: null,
+        emailNormalized: placeholder,
+        // The masked card number, its type and the profile ids go: only the charge's facts stay.
+        charge: sql`case when ${checkoutAttempts.charge} is null then null
+          else ${checkoutAttempts.charge} - 'accountNumber' - 'accountType' - 'profile' end`,
+      })
       .where(
         or(
           eq(checkoutAttempts.memberId, memberId),
           eq(checkoutAttempts.emailNormalized, m.emailNormalized),
         ),
+      )
+      .returning({ id: checkoutAttempts.id });
+    await tx
+      .update(consents)
+      .set({ ipEnc: null, userAgent: null })
+      .where(
+        attempts.length
+          ? or(
+              eq(consents.memberId, memberId),
+              inArray(
+                consents.checkoutAttemptId,
+                attempts.map((a) => a.id),
+              ),
+            )
+          : eq(consents.memberId, memberId),
       );
+    if (ids.length) {
+      await tx
+        .update(payments)
+        .set({ billingErrorReason: ERASED.text })
+        .where(
+          and(inArray(payments.membershipId, ids), sql`${payments.billingErrorReason} is not null`),
+        );
+    }
+    // Entry adjustments are append-only developer records (a trigger forbids changes); by rule
+    // their reason never holds personal details, so they stay as they are.
     const subscribers = await tx
       .select({ id: waitlistSubscribers.id })
       .from(waitlistSubscribers)
@@ -320,6 +442,31 @@ export async function eraseMember(
     }
     await tx.delete(subscriberListEmails).where(eq(subscriberListEmails.emailHmac, hmac));
     await tx.delete(stagingMailbox).where(eq(stagingMailbox.toEmail, m.email));
+
+    // 4. Queued emails to them are cancelled (receipts, reminders, the welcome link…).
+    const paymentIds = ids.length
+      ? (
+          await tx
+            .select({ id: payments.id })
+            .from(payments)
+            .where(inArray(payments.membershipId, ids))
+        ).map((p) => p.id)
+      : [];
+    const refs = [memberId, ...ids, ...paymentIds];
+    const cancelled = await tx
+      .update(outbox)
+      .set({ doneAt: now, lastError: 'skipped:erased' })
+      .where(
+        and(
+          isNull(outbox.doneAt),
+          sql`${outbox.type} like 'email.%'`,
+          sql`(${outbox.payload}->>'memberId' in ${refs}
+            or ${outbox.payload}->>'membershipId' in ${refs}
+            or ${outbox.payload}->>'paymentId' in ${refs})`,
+        ),
+      )
+      .returning({ id: outbox.id });
+
     await tx.insert(adminAuditLog).values({
       actor,
       action: 'member.privacy_delete',
@@ -327,10 +474,102 @@ export async function eraseMember(
       targetId: memberId,
       after: {
         membershipsEnded: live.length,
+        emailsCancelled: cancelled.length,
         customerProfileToDelete: m.anetCustomerProfileId,
       },
     });
     return { customerProfileId: m.anetCustomerProfileId };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Waitlist-only people (no membership): found by the email HMAC
+// ---------------------------------------------------------------------------
+
+export type PersonLookup =
+  | { kind: 'member'; memberId: string }
+  | { kind: 'subscriber'; firstSignedUpAt: string | null; status: string; events: number }
+  | { kind: 'none' };
+
+/** Who an email belongs to: a member (use the member page), a waitlist sign-up, or nobody. */
+export async function findPerson(deps: PrivacyDeps, email: string): Promise<PersonLookup> {
+  const normalized = normalizeEmail(email);
+  const [member] = await deps.db
+    .select({ id: members.id })
+    .from(members)
+    .where(eq(members.emailNormalized, normalized));
+  if (member) return { kind: 'member', memberId: member.id };
+  const record = await waitlistOf(deps.db, emailLookupHmac(deps.lookupKey, normalized));
+  if (!record) return { kind: 'none' };
+  return {
+    kind: 'subscriber',
+    firstSignedUpAt: record.firstSignedUpAt,
+    status: record.status,
+    events: record.history.length,
+  };
+}
+
+async function subscriberId(deps: PrivacyDeps, email: string): Promise<string> {
+  const hmac = emailLookupHmac(deps.lookupKey, normalizeEmail(email));
+  const [s] = await deps.db
+    .select({ id: waitlistSubscribers.id })
+    .from(waitlistSubscribers)
+    .where(eq(waitlistSubscribers.emailHmac, hmac));
+  if (!s) throw new AdminActionError('No waitlist sign-up with that email');
+  return s.id;
+}
+
+/** A waitlist-only person's sign-up record as JSON. */
+export async function exportWaitlistData(
+  deps: PrivacyDeps,
+  actor: string,
+  email: string,
+): Promise<{ fileName: string; json: string }> {
+  if ((await findPerson(deps, email)).kind === 'member') {
+    throw new AdminActionError('This is a member: use the member page');
+  }
+  const id = await subscriberId(deps, email);
+  const normalized = normalizeEmail(email);
+  const document = {
+    madeAt: deps.clock.now().toISOString(),
+    about: 'The personal data Voyage for Good LLC holds about you (the waitlist).',
+    email: normalized,
+    waitlist: await waitlistOf(deps.db, emailLookupHmac(deps.lookupKey, normalized)),
+  };
+  await deps.db.insert(adminAuditLog).values({
+    actor,
+    action: 'waitlist.privacy_export',
+    targetType: 'waitlist_subscriber',
+    targetId: id,
+  });
+  const day = deps.clock.now().toISOString().slice(0, 10);
+  return { fileName: `voyage-waitlist-data-${day}.json`, json: JSON.stringify(document, null, 2) };
+}
+
+/** Deletes a waitlist-only person's sign-up: the record, its history and the list hashes. */
+export async function eraseWaitlistPerson(
+  deps: PrivacyDeps,
+  actor: string,
+  email: string,
+): Promise<void> {
+  if ((await findPerson(deps, email)).kind === 'member') {
+    throw new AdminActionError('This is a member: use the member page');
+  }
+  const id = await subscriberId(deps, email);
+  const normalized = normalizeEmail(email);
+  const hmac = emailLookupHmac(deps.lookupKey, normalized);
+  await deps.db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`waitlist:${hmac}`}))`);
+    await tx.delete(waitlistEvents).where(eq(waitlistEvents.subscriberId, id));
+    await tx.delete(waitlistSubscribers).where(eq(waitlistSubscribers.id, id));
+    await tx.delete(subscriberListEmails).where(eq(subscriberListEmails.emailHmac, hmac));
+    await tx.delete(stagingMailbox).where(eq(stagingMailbox.toEmail, normalized));
+    await tx.insert(adminAuditLog).values({
+      actor,
+      action: 'waitlist.privacy_delete',
+      targetType: 'waitlist_subscriber',
+      targetId: id,
+    });
   });
 }
 

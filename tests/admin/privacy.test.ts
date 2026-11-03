@@ -10,11 +10,16 @@ import {
   adminAuditLog,
   authTokens,
   checkoutAttempts,
+  consents,
   entryRuns,
   members,
   memberships,
   payments,
+  outbox,
+  renewalAttempts,
   sessions,
+  stagingMailbox,
+  subscriberListEmails,
   subscriberListUploads,
   sweepstakes,
   waitlistEvents,
@@ -22,7 +27,10 @@ import {
 } from '../../src/db/schema';
 import {
   eraseMember,
+  eraseWaitlistPerson,
   exportMemberData,
+  exportWaitlistData,
+  findPerson,
   purgeCheckoutPayloads,
 } from '../../src/domain/admin/privacy';
 import { runBilling } from '../../src/domain/billing/renewals';
@@ -32,6 +40,10 @@ import { createNscExport } from '../../src/domain/export/nsc';
 import { planVariant } from '../../src/domain/plans';
 import { joinWaitlist } from '../../src/domain/waitlist';
 import { ctDate } from '../../src/lib/time';
+import { FieldCipher } from '../../src/lib/crypto';
+import { TEST_PASSWORD_COST } from '../../src/lib/password';
+import { sendWelcomePasswordLink } from '../../src/domain/auth';
+import { emailLookupHmac } from '../../src/domain/entries/ledger';
 import { createTestApp, type TestApp } from '../helpers/app';
 import { cloneTestDb, createTestDb, type TestDb } from '../helpers/db';
 import { ct } from '../helpers/entries';
@@ -233,7 +245,11 @@ describe('deletion (decision 6)', () => {
       .select()
       .from(adminAuditLog)
       .where(eq(adminAuditLog.action, 'member.privacy_delete'));
-    expect(audit!.after).toEqual({ membershipsEnded: 1, customerProfileToDelete: '900111' });
+    expect(audit!.after).toEqual({
+      membershipsEnded: 1,
+      emailsCancelled: 0,
+      customerProfileToDelete: '900111',
+    });
     // Once only; no copy of erased data.
     await expect(eraseMember(deps(), 'admin:test', memberId)).rejects.toThrow(/already erased/);
     await expect(exportMemberData(deps(), 'admin:test', memberId)).rejects.toThrow(/erased/);
@@ -293,5 +309,225 @@ describe('checkout payload retention (D35)', () => {
     const rows = await t.db.select().from(checkoutAttempts);
     expect(rows.find((r) => r.memberId === memberId)!.payloadEnc).toBeNull();
     expect(rows.find((r) => r.idempotencyKey === 'k-open')!.payloadEnc).toBe('still-needed');
+  });
+});
+
+describe('deletion: the review cases (M4.3)', () => {
+  const EMAIL = 'ana.zeta@example.com';
+
+  it('is refused while a payment is open: a held first payment, a held renewal, a checkout in progress', async () => {
+    const { memberId, membershipId } = await member();
+    const refused = /still open/;
+
+    await t.db
+      .update(memberships)
+      .set({ status: 'pending_review' })
+      .where(eq(memberships.id, membershipId));
+    await expect(eraseMember(deps(), 'admin:test', memberId)).rejects.toThrow(refused);
+    await t.db
+      .update(memberships)
+      .set({ status: 'active' })
+      .where(eq(memberships.id, membershipId));
+
+    const [held] = await t.db
+      .insert(renewalAttempts)
+      .values({
+        membershipId,
+        dueDate: '2027-05-01',
+        kind: 'due',
+        tierCode: 'explorer',
+        billingPeriod: 'monthly',
+        amountCents: 1000,
+        periodStartAt: ct('2027-05-01'),
+        periodEndAt: ct('2027-06-01'),
+        invoiceNumber: 'VFRTESTHELD000001',
+        state: 'held',
+      })
+      .returning({ id: renewalAttempts.id });
+    await expect(eraseMember(deps(), 'admin:test', memberId)).rejects.toThrow(refused);
+    await t.db
+      .update(renewalAttempts)
+      .set({ state: 'declined' })
+      .where(eq(renewalAttempts.id, held!.id));
+
+    // A new checkout for the same email (no member id yet) still charging.
+    await t.db.insert(checkoutAttempts).values({
+      idempotencyKey: 'k-open-same-email',
+      requestHash: 'r'.repeat(64),
+      emailNormalized: EMAIL,
+      tierCode: 'explorer',
+      billingPeriod: 'monthly',
+      amountCents: 1000,
+      invoiceNumber: 'VFRTESTOPEN000002',
+      state: 'charging',
+    });
+    await expect(eraseMember(deps(), 'admin:test', memberId)).rejects.toThrow(refused);
+    await t.db
+      .update(checkoutAttempts)
+      .set({ state: 'failed' })
+      .where(eq(checkoutAttempts.idempotencyKey, 'k-open-same-email'));
+    // Nothing was changed by the refusals.
+    const [m] = await t.db.select().from(members).where(eq(members.id, memberId));
+    expect(m!.erasedAt).toBeNull();
+    await eraseMember(deps(), 'admin:test', memberId);
+    const [attempt] = await t.db
+      .select()
+      .from(checkoutAttempts)
+      .where(eq(checkoutAttempts.idempotencyKey, 'k-open-same-email'));
+    expect(attempt!.emailNormalized).toBe(`erased-${memberId}@erased.invalid`);
+  });
+
+  it('cancels queued emails and sends nothing (no new set-password link) to the erased member', async () => {
+    const { memberId, membershipId } = await member();
+    const [pay] = await t.db.select().from(payments).where(eq(payments.membershipId, membershipId));
+    await t.db.insert(outbox).values([
+      { type: 'email.receipt', payload: { paymentId: pay!.id }, dedupeKey: 'test:receipt' },
+      { type: 'email.welcome', payload: { memberId }, dedupeKey: 'test:welcome' },
+      { type: 'entries.recompute', payload: { memberId }, dedupeKey: 'test:not-an-email' },
+    ]);
+    await eraseMember(deps(), 'admin:test', memberId);
+    const jobs = await t.db.select().from(outbox);
+    const byKey = (k: string) => jobs.find((j) => j.dedupeKey === k)!;
+    expect(byKey('test:receipt')).toMatchObject({ lastError: 'skipped:erased' });
+    expect(byKey('test:welcome')).toMatchObject({ lastError: 'skipped:erased' });
+    expect(byKey('test:receipt').doneAt).not.toBeNull();
+    expect(byKey('test:not-an-email').lastError).toBeNull();
+    const sent = await sendWelcomePasswordLink(
+      {
+        db: t.db,
+        mailer: t.mailer,
+        sessionSecret: t.config.SESSION_SECRET,
+        resetPageUrl: 'https://voyageforgood.org/reset-password',
+        passwordCost: TEST_PASSWORD_COST,
+      },
+      memberId,
+      t.clock.now(),
+    );
+    expect(sent).toBe(false);
+    expect(await t.db.select().from(authTokens)).toHaveLength(0);
+  });
+
+  it('consents: the IP and browser are in the copy, then erased; the wording and time stay', async () => {
+    const { memberId } = await member();
+    const cipher = new FieldCipher(t.config.FIELD_ENCRYPTION_KEYS);
+    const [attempt] = await t.db
+      .select()
+      .from(checkoutAttempts)
+      .where(eq(checkoutAttempts.memberId, memberId));
+    await t.db.insert(consents).values({
+      checkoutAttemptId: attempt!.id,
+      memberId,
+      kind: 'age_residency',
+      text: 'I am 21 or older and live in an eligible state.',
+      textVersion: 'v1',
+      acceptedAt: ct('2027-04-01', '10:00:00'),
+      ipEnc: cipher.encrypt('203.0.113.9', 'consents.ip'),
+      userAgent: 'Mozilla/5.0 (test)',
+    });
+    const copy = JSON.parse((await exportMemberData(deps(), 'admin:test', memberId)).json) as {
+      consents: { ipAddress: string; browser: string; wording: string }[];
+    };
+    expect(copy.consents[0]).toMatchObject({
+      ipAddress: '203.0.113.9',
+      browser: 'Mozilla/5.0 (test)',
+    });
+    await eraseMember(deps(), 'admin:test', memberId);
+    const [c] = await t.db.select().from(consents).where(eq(consents.memberId, memberId));
+    expect(c).toMatchObject({ ipEnc: null, userAgent: null, textVersion: 'v1' });
+    expect(c!.acceptedAt).toEqual(ct('2027-04-01', '10:00:00'));
+    // Still append-only otherwise: the wording of a consent can never change.
+    await expect(
+      t.db.update(consents).set({ text: 'something else' }).where(eq(consents.memberId, memberId)),
+    ).rejects.toThrow();
+  });
+
+  it('removes the July 1 list hash and the staging mailbox copies, erases notes, and the email can join again', async () => {
+    const { memberId, membershipId } = await member();
+    const [q2] = await t.db.select().from(sweepstakes).where(eq(sweepstakes.code, 'q2-2027'));
+    const [upload] = await t.db
+      .insert(subscriberListUploads)
+      .values({
+        sweepstakesId: q2!.id,
+        fileSha256: 'd'.repeat(64),
+        rowCount: 1,
+        uploadedAt: ct('2027-07-01', '12:00:00'),
+        uploadedBy: 'admin:test',
+      })
+      .returning({ id: subscriberListUploads.id });
+    await t.db.insert(subscriberListEmails).values({
+      uploadId: upload!.id,
+      emailHmac: emailLookupHmac(t.config.LOOKUP_HMAC_KEY, EMAIL),
+    });
+    await t.db.insert(stagingMailbox).values({
+      toEmail: EMAIL,
+      template: 'receipt',
+      subject: 'Your receipt',
+      body: 'Hi Ana',
+    });
+    await t.db
+      .update(members)
+      .set({
+        eligibilityStatus: 'disqualified',
+        disqualifiedCode: 'other',
+        disqualifiedNote: 'Ana Zeta, second account',
+        disqualifiedAt: ct('2027-04-10'),
+      })
+      .where(eq(members.id, memberId));
+    const [pay] = await t.db.select().from(payments).where(eq(payments.membershipId, membershipId));
+    await t.db
+      .update(payments)
+      .set({ billingErrorReason: 'Ana asked twice' })
+      .where(eq(payments.id, pay!.id));
+
+    await eraseMember(deps(), 'admin:test', memberId);
+    expect(await t.db.select().from(subscriberListEmails)).toHaveLength(0);
+    expect(await t.db.select().from(stagingMailbox)).toHaveLength(0);
+    const [m] = await t.db.select().from(members).where(eq(members.id, memberId));
+    expect(m).toMatchObject({ disqualifiedCode: 'other', disqualifiedNote: null });
+    const [p] = await t.db.select().from(payments).where(eq(payments.id, pay!.id));
+    expect(p!.billingErrorReason).toBe('(erased)');
+    // The address is free again: the same person can join later.
+    const again = await insertMember(t.db, t.config, { email: EMAIL });
+    expect(again.id).not.toBe(memberId);
+  });
+});
+
+describe('a waitlist-only person (no membership)', () => {
+  it('is found by email; gets a copy; is deleted with the list hashes; a member is sent to the member page', async () => {
+    const waitlist = { db: t.db, clock: t.clock, config: t.config };
+    await joinWaitlist(waitlist, {
+      email: 'wl.only@example.com',
+      sourcePage: '/join',
+      ip: '203.0.113.20',
+      userAgent: 'Mozilla/5.0 (test)',
+    });
+    expect(await findPerson(deps(), 'nobody@example.com')).toEqual({ kind: 'none' });
+    expect(await findPerson(deps(), 'WL.Only@example.com')).toMatchObject({
+      kind: 'subscriber',
+      status: 'subscribed',
+    });
+    const copy = JSON.parse(
+      (await exportWaitlistData(deps(), 'admin:test', 'wl.only@example.com')).json,
+    ) as {
+      email: string;
+      waitlist: { history: { source: string }[] };
+    };
+    expect(copy.email).toBe('wl.only@example.com');
+    expect(copy.waitlist.history[0]).toMatchObject({ source: 'website' });
+    await eraseWaitlistPerson(deps(), 'admin:test', 'wl.only@example.com');
+    expect(await findPerson(deps(), 'wl.only@example.com')).toEqual({ kind: 'none' });
+    expect(await t.db.select().from(waitlistEvents)).toHaveLength(0);
+    const audit = await t.db.select().from(adminAuditLog);
+    expect(audit.map((a) => a.action)).toEqual([
+      'waitlist.privacy_export',
+      'waitlist.privacy_delete',
+    ]);
+    expect(JSON.stringify(audit)).not.toContain('wl.only');
+
+    const { memberId } = await member();
+    expect(await findPerson(deps(), 'ana.zeta@example.com')).toEqual({ kind: 'member', memberId });
+    await expect(eraseWaitlistPerson(deps(), 'admin:test', 'ana.zeta@example.com')).rejects.toThrow(
+      /member page/,
+    );
   });
 });
