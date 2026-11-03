@@ -70,7 +70,12 @@ export function createApp(deps: AppDeps): Hono {
   const testPages = testPagesMode(deps.config);
   if (testPages) app.route('/', devRoutes(deps, testPages));
 
-  app.notFound((c) => c.json(new ApiError(404, 'NOT_FOUND', 'Not found').toBody(), 404));
+  app.notFound((c) => {
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Referrer-Policy', 'no-referrer');
+    c.header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+    return c.json(new ApiError(404, 'NOT_FOUND', 'Not found').toBody(), 404);
+  });
 
   app.onError((err, c) => {
     if (err instanceof ApiError) {

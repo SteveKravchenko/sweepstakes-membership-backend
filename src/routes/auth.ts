@@ -14,6 +14,7 @@ import {
 import { contactFields, normalizeEmail } from '../domain/members/contact.js';
 import { enforce, RATE_LIMITS, rateLimitKey } from '../domain/security/rate-limit.js';
 import {
+  afterAnswer,
   clearSessionCookie,
   clientIp,
   readJson,
@@ -82,12 +83,14 @@ export function authRoutes(deps: AppDeps): Hono<AppEnv> {
       now,
     );
     // A failed email (Postmark down) must not change the answer: an error only for real members
-    // would tell who is one. Its link was cancelled; the member can ask again (M3.2).
-    await requestPasswordReset(auth, email, now).catch((error: unknown) => {
+    // would tell who is one. Its link was cancelled; the member can ask again (M3.2). Nor may the
+    // time it takes: on Vercel the answer goes first (M4.4, D81).
+    const work = requestPasswordReset(auth, email, now).catch((error: unknown) => {
       log.error('Password reset email not sent', {
         code: error instanceof EmailSendError ? error.code : 'error',
       });
     });
+    await afterAnswer(Boolean(deps.config.VERCEL), work);
     return c.json({ ok: true }, 202);
   });
 

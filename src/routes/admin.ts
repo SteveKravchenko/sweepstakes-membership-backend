@@ -249,6 +249,16 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
   };
   // Only the admin paths: this app is mounted at the root next to the API. Hono's
   // '/admin/*' also matches '/admin' itself.
+  // Only on its own host when ADMIN_HOST is set: not on old deployment URLs or aliases.
+  const adminHostOnly: MiddlewareHandler = async (c, next) => {
+    const wanted = deps.config.ADMIN_HOST;
+    if (wanted) {
+      const host = (c.req.header('x-forwarded-host') ?? c.req.header('host') ?? '').toLowerCase();
+      if (host !== wanted) return c.text('Not found', 404);
+    }
+    return next();
+  };
+  app.use('/admin/*', adminHostOnly);
   app.use('/admin/*', headers);
   app.use('/admin/*', limits);
   app.use('/admin/*', originOnly);
