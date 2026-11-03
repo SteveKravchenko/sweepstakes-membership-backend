@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { desc, eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { findTier } from '../../src/db/queries/catalog';
-import { entryRuns, members, memberships, outbox, payments } from '../../src/db/schema';
+import { entryRuns, exports, members, memberships, outbox, payments } from '../../src/db/schema';
 import { firstPeriod } from '../../src/domain/billing/periods';
 import { dueDate } from '../../src/domain/billing/schedule';
 import { makeRenewalDue } from '../../src/dev/tools';
@@ -261,6 +261,29 @@ describe('entries preview and reconciliation', () => {
     expect((await get(`/dev/tools/entries-preview?email=${email}&asOf=07/08/2027`)).status).toBe(
       400,
     );
+  });
+
+  it('rehearses the NSC file and the report as of a date, in memory: nothing recorded or frozen (M4.5)', async () => {
+    await app();
+    const { email } = await member();
+    const runsBefore = await t.db.select().from(entryRuns);
+    const res = await get('/dev/tools/export-rehearsal?asOf=2027-07-08');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('text/csv');
+    expect(res.headers.get('content-disposition')).toContain(
+      'rehearsal-nsc-q2-2027-2027-07-08.csv',
+    );
+    const csv = await res.text();
+    expect(csv).toMatch(
+      /^first_name,last_name,address,city,state,zip,email,telephone,date_of_birth,total_entries/,
+    );
+    expect(csv).toContain(`,${email},`);
+    expect(csv).toContain(',25,'); // April, paid at checkout
+    const report = await (await get('/dev/tools/export-rehearsal?asOf=2027-07-08&report=1')).text();
+    expect(report).toMatch(/^member_id,first_name,last_name,status,total_entries/);
+    expect(await t.db.select().from(exports)).toHaveLength(0);
+    expect(await t.db.select().from(entryRuns)).toEqual(runsBefore);
+    expect((await get('/dev/tools/export-rehearsal?asOf=soon')).status).toBe(400);
   });
 
   it('runs the reconciliation now (never charges)', async () => {

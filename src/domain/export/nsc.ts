@@ -337,121 +337,31 @@ export async function createNscExport(
 
     const { settings } = await loadRules(tx, s.id);
     const tierOf = await tiersOfRuns(tx, runs);
-    const people = new Map<string, typeof members.$inferSelect>();
+    const people = new Map<string, Member>();
     for (const part of chunks(runs.map((r) => r.memberId))) {
       for (const p of await tx.select().from(members).where(inArray(members.id, part))) {
         people.set(p.id, p);
       }
     }
-    const cipher = new FieldCipher(deps.fieldKeys);
-    const dobOf = (p: typeof members.$inferSelect) => {
-      try {
-        return cipher.decrypt(p.dobEnc, 'members.dob');
-      } catch {
-        return null;
-      }
-    };
-
-    const fileRows: (string | number)[][] = [];
-    const report: {
-      key: [string, string, string];
-      dupKey: string | null;
-      cells: (string | number)[];
-    }[] = [];
-    for (const run of runs) {
-      const p = people.get(run.memberId)!;
-      const earlyBird = run.vipState === 'kept' ? 'yes' : run.vipState === 'lost' ? 'lost' : 'no';
-      // A member who asked for deletion (M4.3) is never sent, even from a frozen result.
-      const erased = Boolean(p.erasedAt);
-      const inFile =
-        !erased &&
-        run.status === 'final' &&
-        (run.total > 0 || settings.export_include_zero_entries);
-      const reason = erased
-        ? 'erased'
-        : run.status === 'ineligible'
-          ? 'ineligible'
-          : inFile
-            ? ''
-            : 'no entries';
-      const dob = p.erasedAt ? null : dobOf(p);
-      report.push({
-        key: [p.lastName, p.firstName, p.id],
-        dupKey: dob
-          ? `${p.firstName.trim().toLowerCase()}|${p.lastName.trim().toLowerCase()}|${dob}`
-          : null,
-        cells: [
-          p.id,
-          p.firstName,
-          p.lastName,
-          run.status,
-          run.total,
-          earlyBird,
-          inFile ? 'yes' : 'no',
-          reason,
-        ],
-      });
-      if (!inFile) continue;
-      if (run.total > s.perPersonCap) {
-        // The engine caps every total; a larger one is a bug, never sent to NSC.
-        log.error('ALERT: an entry total above the per-person cap; export stopped', {
-          memberId: p.id,
-        });
-        throw new Error('Entry total above the per-person cap');
-      }
-      let telephone: string;
-      let birth: string;
-      try {
-        telephone = formatUsPhone(cipher.decrypt(p.phoneEnc, 'members.phone'));
-        birth = usDate(dob ?? '');
-      } catch {
-        log.error('ALERT: a member has a phone or date of birth the NSC file cannot use', {
-          memberId: p.id,
-        });
-        throw new ExportRefusedError(
-          'BAD_DATA',
-          `Member ${p.id} has a phone or date of birth the file can't use; correct it first`,
-        );
-      }
-      fileRows.push([
-        p.firstName,
-        p.lastName,
-        p.addressLine1,
-        p.city,
-        p.state,
-        p.zip,
-        p.email,
-        telephone,
-        birth,
-        run.total,
-        p.id,
-        tierOf.get(run.id) ?? '',
-        earlyBird,
-      ]);
-    }
-    // Last name, first name, member id: readable for NSC, stable for the same data.
-    fileRows.sort(
-      (a, b) =>
-        byText(String(a[1]), String(b[1])) ||
-        byText(String(a[0]), String(b[0])) ||
-        byText(String(a[10]), String(b[10])),
+    const files = buildNscFiles(
+      runs.map((run) => ({
+        member: people.get(run.memberId)!,
+        status: run.status,
+        total: run.total,
+        vipState: run.vipState,
+        tier: tierOf.get(run.id) ?? '',
+      })),
+      {
+        includeZero: settings.export_include_zero_entries,
+        perPersonCap: s.perPersonCap,
+        fieldKeys: deps.fieldKeys,
+      },
     );
-    report.sort(
-      (a, b) =>
-        byText(a.key[0], b.key[0]) || byText(a.key[1], b.key[1]) || byText(a.key[2], b.key[2]),
-    );
-    const seen = new Map<string, number>();
-    for (const r of report) if (r.dupKey) seen.set(r.dupKey, (seen.get(r.dupKey) ?? 0) + 1);
-    const reportRows = report.map((r) => [
-      ...r.cells,
-      r.dupKey && (seen.get(r.dupKey) ?? 0) > 1 ? 'yes' : '',
-    ]);
 
     // A fact that committed since the checks above: refuse instead of freezing an old total.
     if (!frozen) await assertReady(tx, s, await latestRuns(tx, s.id));
 
-    const csv = csvText(NSC_COLUMNS, fileRows);
-    const sha256 = sha256Hex(csv);
+    const { csv, sha256, rowCount, reportCsv } = files;
     const [first] = await tx
       .select({ sha256: exports.sha256 })
       .from(exports)
@@ -462,7 +372,7 @@ export async function createNscExport(
     if (record) {
       const [recorded] = await tx
         .insert(exports)
-        .values({ sweepstakesId: s.id, createdBy: actor, rowCount: fileRows.length, sha256 })
+        .values({ sweepstakesId: s.id, createdBy: actor, rowCount, sha256 })
         .returning({ id: exports.id });
       exportId = recorded!.id;
       await tx.insert(adminAuditLog).values({
@@ -470,25 +380,168 @@ export async function createNscExport(
         action: 'export.create',
         targetType: 'sweepstakes',
         targetId: s.id,
-        after: { exportId, rowCount: fileRows.length, sha256 },
+        after: { exportId, rowCount, sha256 },
       });
-      log.info('NSC export made', { sweepstakes: s.code, rowCount: fileRows.length });
+      log.info('NSC export made', { sweepstakes: s.code, rowCount });
     }
     return {
       exportId,
       sweepstakesCode: s.code,
       csv,
-      rowCount: fileRows.length,
+      rowCount,
       sha256,
       sameAsFirst: first ? first.sha256 === sha256 : null,
-      reportCsv: csvText(REPORT_COLUMNS, reportRows),
+      reportCsv,
     };
   });
 }
 
+type Member = typeof members.$inferSelect;
+
+/** One member's result, as the file builder needs it (from a stored run, or computed in memory). */
+export interface ExportResult {
+  member: Member;
+  status: 'provisional' | 'final' | 'ineligible';
+  total: number;
+  vipState: 'none' | 'pending' | 'kept' | 'lost';
+  tier: string;
+}
+
+/**
+ * The NSC file and the internal report from members' results (pure: no database). Used by the
+ * export and by the staging rehearsal (dev/tools.ts), so both make exactly the same file.
+ * `rehearsal`: provisional results count too (the rehearsal runs before anything is final).
+ */
+export function buildNscFiles(
+  results: readonly ExportResult[],
+  opts: { includeZero: boolean; perPersonCap: number; fieldKeys: FieldKey[]; rehearsal?: boolean },
+): { csv: string; reportCsv: string; rowCount: number; sha256: string } {
+  const cipher = new FieldCipher(opts.fieldKeys);
+  const dobOf = (p: Member) => {
+    try {
+      return cipher.decrypt(p.dobEnc, 'members.dob');
+    } catch {
+      return null;
+    }
+  };
+  const fileRows: (string | number)[][] = [];
+  const report: {
+    key: [string, string, string];
+    dupKey: string | null;
+    cells: (string | number)[];
+  }[] = [];
+  for (const r of results) {
+    const p = r.member;
+    const earlyBird = r.vipState === 'kept' ? 'yes' : r.vipState === 'lost' ? 'lost' : 'no';
+    // A member who asked for deletion (M4.3) is never sent, even from a frozen result.
+    const erased = Boolean(p.erasedAt);
+    const counted = opts.rehearsal ? r.status !== 'ineligible' : r.status === 'final';
+    const inFile = !erased && counted && (r.total > 0 || opts.includeZero);
+    const reason = erased
+      ? 'erased'
+      : r.status === 'ineligible'
+        ? 'ineligible'
+        : inFile
+          ? ''
+          : 'no entries';
+    const dob = erased ? null : dobOf(p);
+    report.push({
+      key: [p.lastName, p.firstName, p.id],
+      dupKey: dob
+        ? `${p.firstName.trim().toLowerCase()}|${p.lastName.trim().toLowerCase()}|${dob}`
+        : null,
+      cells: [
+        p.id,
+        p.firstName,
+        p.lastName,
+        r.status,
+        r.total,
+        earlyBird,
+        inFile ? 'yes' : 'no',
+        reason,
+      ],
+    });
+    if (!inFile) continue;
+    if (r.total > opts.perPersonCap) {
+      // The engine caps every total; a larger one is a bug, never sent to NSC.
+      log.error('ALERT: an entry total above the per-person cap; export stopped', {
+        memberId: p.id,
+      });
+      throw new Error('Entry total above the per-person cap');
+    }
+    let telephone: string;
+    let birth: string;
+    try {
+      telephone = formatUsPhone(cipher.decrypt(p.phoneEnc, 'members.phone'));
+      birth = usDate(dob ?? '');
+    } catch {
+      log.error('ALERT: a member has a phone or date of birth the NSC file cannot use', {
+        memberId: p.id,
+      });
+      throw new ExportRefusedError(
+        'BAD_DATA',
+        `Member ${p.id} has a phone or date of birth the file can't use; correct it first`,
+      );
+    }
+    fileRows.push([
+      p.firstName,
+      p.lastName,
+      p.addressLine1,
+      p.city,
+      p.state,
+      p.zip,
+      p.email,
+      telephone,
+      birth,
+      r.total,
+      p.id,
+      r.tier,
+      earlyBird,
+    ]);
+  }
+  // Last name, first name, member id: readable for NSC, stable for the same data.
+  fileRows.sort(
+    (a, b) =>
+      byText(String(a[1]), String(b[1])) ||
+      byText(String(a[0]), String(b[0])) ||
+      byText(String(a[10]), String(b[10])),
+  );
+  report.sort(
+    (a, b) =>
+      byText(a.key[0], b.key[0]) || byText(a.key[1], b.key[1]) || byText(a.key[2], b.key[2]),
+  );
+  const seen = new Map<string, number>();
+  for (const r of report) if (r.dupKey) seen.set(r.dupKey, (seen.get(r.dupKey) ?? 0) + 1);
+  const reportRows = report.map((r) => [
+    ...r.cells,
+    r.dupKey && (seen.get(r.dupKey) ?? 0) > 1 ? 'yes' : '',
+  ]);
+  const csv = csvText(NSC_COLUMNS, fileRows);
+  return {
+    csv,
+    reportCsv: csvText(REPORT_COLUMNS, reportRows),
+    rowCount: fileRows.length,
+    sha256: sha256Hex(csv),
+  };
+}
+
+/** The tier of the latest credited month (else the annual bonus's), from entry lines. */
+export function pickTier(
+  lines: readonly { source: string; month: string | null; tier: string | null }[],
+): string {
+  let best: { key: string; tier: string } | null = null;
+  for (const l of lines) {
+    if (!l.tier || (l.source !== 'monthly' && l.source !== 'annual_bonus')) continue;
+    // A monthly line outranks the bonus; among months, the latest; ties by tier code.
+    const key = l.source === 'monthly' ? `1${l.month ?? ''}${l.tier}` : `0${l.tier}`;
+    if (!best || byText(best.key, key) < 0) best = { key, tier: l.tier };
+  }
+  return best?.tier ?? '';
+}
+
 /** The tier of each run's latest credited month (else its annual bonus), from the frozen lines. */
 async function tiersOfRuns(db: Db, runs: readonly LatestRun[]): Promise<Map<string, string>> {
-  const best = new Map<string, { month: string; tier: string }>();
+  const byRun = new Map<string, { source: string; month: string | null; tier: string | null }[]>();
   for (const part of chunks(runs.map((r) => r.id))) {
     const lines = await db
       .select({
@@ -499,15 +552,9 @@ async function tiersOfRuns(db: Db, runs: readonly LatestRun[]): Promise<Map<stri
       })
       .from(entryLines)
       .where(inArray(entryLines.runId, part));
-    for (const l of lines) {
-      if (!l.tier || (l.source !== 'monthly' && l.source !== 'annual_bonus')) continue;
-      // A monthly line outranks the bonus; among months, the latest; ties by tier code.
-      const key = l.source === 'monthly' ? `1${l.month ?? ''}${l.tier}` : `0${l.tier}`;
-      const had = best.get(l.runId);
-      if (!had || byText(had.month, key) < 0) best.set(l.runId, { month: key, tier: l.tier });
-    }
+    for (const l of lines) byRun.set(l.runId, [...(byRun.get(l.runId) ?? []), l]);
   }
-  return new Map([...best].map(([runId, v]) => [runId, v.tier]));
+  return new Map([...byRun].map(([runId, lines]) => [runId, pickTier(lines)]));
 }
 
 /** Export history for the admin page (no personal data). */

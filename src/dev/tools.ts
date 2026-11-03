@@ -16,8 +16,16 @@ import {
   renewalAttempts,
 } from '../db/schema.js';
 import { dueDate, billingDay } from '../domain/billing/schedule.js';
-import { computeEntries } from '../domain/entries/engine.js';
-import { latestRun, loadEntryInput, type LedgerDeps } from '../domain/entries/ledger.js';
+import { computeEntries, sweepstakesEnd } from '../domain/entries/engine.js';
+import { buildNscFiles, pickTier, type ExportResult } from '../domain/export/nsc.js';
+import type { FieldKey } from '../lib/crypto.js';
+import {
+  latestRun,
+  loadEntryInput,
+  loadRules,
+  toEntrySweepstakes,
+  type LedgerDeps,
+} from '../domain/entries/ledger.js';
 import { normalizeEmail } from '../domain/members/contact.js';
 import { ApiError } from '../lib/errors.js';
 import { log, maskEmail } from '../lib/log.js';
@@ -251,4 +259,56 @@ export async function makeRenewalDue(
     log.warn('TEST TOOL: renewal date moved', { membershipId: m.id, nextBillingDate: today });
     return { membershipId: m.id, nextBillingDate: today };
   });
+}
+
+/**
+ * Staging rehearsal of the NSC file (M4.5): the file and the internal report as they would be on
+ * `asOf`, computed in memory from today's facts with the real file builder. Nothing is recorded,
+ * nothing is frozen, the entry ledger is not touched. Provisional results count (nothing is
+ * final before the close and the July 1 list). Test only (the staging test-page password).
+ */
+export async function rehearseNscExport(
+  deps: LedgerDeps & { fieldKeys: FieldKey[] },
+  asOf: Date,
+): Promise<{ sweepstakes: string; asOf: string; rows: number; csv: string; reportCsv: string }> {
+  const s = await getCurrentSweepstakes(deps.db, asOf);
+  const rules = await loadRules(deps.db, s.id);
+  const end = sweepstakesEnd(toEntrySweepstakes(s)).toISOString();
+  const ids = (
+    await deps.db
+      .selectDistinct({ id: members.id })
+      .from(members)
+      .where(
+        sql`exists (select 1 from app.memberships ms where ms.member_id = ${members.id}
+          and ms.started_at < ${end}::timestamptz)`,
+      )
+  ).map((r) => r.id);
+  const results: ExportResult[] = [];
+  for (const id of ids) {
+    const [member] = await deps.db.select().from(members).where(eq(members.id, id));
+    const input = await loadEntryInput(deps.db, deps.lookupKey, s, id, asOf, rules);
+    const result = computeEntries(input);
+    results.push({
+      member: member!,
+      status: result.status,
+      total: result.total,
+      vipState: result.vip.state,
+      tier: pickTier(
+        result.lines.map((l) => ({ source: l.source, month: l.month, tier: l.tierCode })),
+      ),
+    });
+  }
+  const files = buildNscFiles(results, {
+    includeZero: rules.settings.export_include_zero_entries,
+    perPersonCap: s.perPersonCap,
+    fieldKeys: deps.fieldKeys,
+    rehearsal: true,
+  });
+  return {
+    sweepstakes: s.code,
+    asOf: asOf.toISOString(),
+    rows: files.rowCount,
+    csv: files.csv,
+    reportCsv: files.reportCsv,
+  };
 }
