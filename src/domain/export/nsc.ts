@@ -343,14 +343,17 @@ export async function createNscExport(
         people.set(p.id, p);
       }
     }
+    // A member removed meanwhile by the retention clean-up (D86) was erased: never in the file.
     const files = buildNscFiles(
-      runs.map((run) => ({
-        member: people.get(run.memberId)!,
-        status: run.status,
-        total: run.total,
-        vipState: run.vipState,
-        tier: tierOf.get(run.id) ?? '',
-      })),
+      runs
+        .filter((run) => people.has(run.memberId))
+        .map((run) => ({
+          member: people.get(run.memberId)!,
+          status: run.status,
+          total: run.total,
+          vipState: run.vipState,
+          tier: tierOf.get(run.id) ?? '',
+        })),
       {
         includeZero: settings.export_include_zero_entries,
         perPersonCap: s.perPersonCap,

@@ -749,6 +749,54 @@ describe('NSC export, July 1 list, settings, payment checks', () => {
     );
   });
 
+  it('privacy retention (decision 6, D85): 4 years by default, changed and audited, 1 to 10 only', async () => {
+    const b = await signedInAdmin();
+    const page = await b.page('/admin/settings');
+    expect(page).toContain('Years kept after a deletion (1 to 10)');
+    expect(page).toMatch(/name="years"[^>]*value="4"|value="4"[^>]*name="years"/);
+    for (const years of ['0', '11', '2.5', 'four', '', '1e1', '0x5']) {
+      await b.post('/admin/settings/retention', { years });
+      expect(await b.flash('/admin/settings'), years).toContain('whole number from 1 to 10');
+    }
+    expect(
+      await t.db.select().from(contentConfig).where(eq(contentConfig.key, 'privacy_retention')),
+    ).toEqual([]);
+    // A member erased two years ago: lowering the value to 1 says what tonight’s clean-up removes.
+    const old = await insertMember(t.db, t.config, { email: 'erased.long.ago@example.com' });
+    await t.db
+      .update(members)
+      .set({ erasedAt: new Date(t.clock.now().getTime() - 2 * 365 * 24 * 3600 * 1000) })
+      .where(eq(members.id, old.id));
+    await b.post('/admin/settings/retention', { years: '1' });
+    expect(await b.flash('/admin/settings')).toContain(
+      'Saved: 1 year. Tonight’s clean-up will remove the kept records of 1 deleted member for good.',
+    );
+    await b.post('/admin/settings/retention', { years: '6' });
+    expect(await b.flash('/admin/settings')).toContain(
+      'Saved: 6 years. Tonight’s clean-up removes no one.',
+    );
+    expect(await b.page('/admin/settings')).toContain(
+      'removes the kept records of 0 deleted members',
+    );
+    const [row] = await t.db
+      .select()
+      .from(contentConfig)
+      .where(eq(contentConfig.key, 'privacy_retention'));
+    expect(row!.value).toEqual({ years: 6 });
+    expect(await b.page('/admin/settings')).toMatch(
+      /name="years"[^>]*value="6"|value="6"[^>]*name="years"/,
+    );
+    const [audit] = await t.db
+      .select()
+      .from(adminAuditLog)
+      .where(eq(adminAuditLog.action, 'privacy.retention'));
+    expect(audit).toMatchObject({
+      targetId: 'privacy_retention',
+      before: { years: 4, default: true },
+      after: { years: 1 },
+    });
+  });
+
   it('a passed early end can only keep its date; after the NSC file, dates and rules no longer change', async () => {
     const b = await signedInAdmin();
     const s = await q2();
