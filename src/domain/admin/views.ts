@@ -113,8 +113,9 @@ export interface MemberListRow {
 const maskedName = (first: string, last: string) => `${first} ${last.slice(0, 1)}.`;
 
 /**
- * Search by email (exact, or the start of it), last name (start), or member id. At most 50,
- * masked: first name + last initial, the email masked, the state.
+ * Search by email (exact, or the start of it, with or without the @ part), first or last name
+ * (start), or member id. At most 50, masked: first name + last initial, the email masked, the
+ * state.
  */
 export async function searchMembers(db: Db, query: string): Promise<MemberListRow[]> {
   const q = query.trim();
@@ -125,7 +126,12 @@ export async function searchMembers(db: Db, query: string): Promise<MemberListRo
     ? eq(members.id, q.toLowerCase())
     : q.includes('@')
       ? or(eq(members.emailNormalized, normalizeEmail(q)), ilike(members.emailNormalized, like))
-      : or(ilike(members.lastName, like), ilike(members.firstName, like));
+      : // Without an @ it may still be the start of an email ("jane.doe"), as people type it.
+        or(
+          ilike(members.lastName, like),
+          ilike(members.firstName, like),
+          ilike(members.emailNormalized, like),
+        );
   const rows = await db
     .select({
       id: members.id,
