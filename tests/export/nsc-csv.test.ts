@@ -30,6 +30,7 @@ import {
 } from '../../src/domain/entries/ledger';
 import { encryptedZip, forReading, phonePassword } from '../../src/domain/export/encrypt';
 import {
+  buildNscFiles,
   createNscExport,
   csvCell,
   ExportRefusedError,
@@ -239,6 +240,17 @@ describe('the NSC file (REQ-EXP-1…5)', () => {
     expect(csvCell('＝SUM(1)')).toBe("'＝SUM(1)");
     expect(csvCell('line\nbreak')).toBe('"line\nbreak"');
     expect(csvCell(350)).toBe('350');
+  });
+
+  it('a rehearsal before the July 1 list says Early Bird "pending", never "no" next to doubled entries (MT4-01)', async () => {
+    const { id } = await insertMember(t.db, { FIELD_ENCRYPTION_KEYS: fieldKeys } as never, ana);
+    const [member] = await t.db.select().from(members).where(eq(members.id, id));
+    const out = buildNscFiles(
+      [{ member: member!, status: 'provisional', total: 100, vipState: 'pending', tier: 'patron' }],
+      { includeZero: false, perPersonCap: 350, fieldKeys, rehearsal: true },
+    );
+    expect(out.csv.split('\r\n')[1]).toMatch(/,100,[0-9a-f-]{36},patron,pending$/);
+    expect(out.reportCsv).toContain(`${id},Ana,Zeta,provisional,100,pending,yes,,`);
   });
 
   it('includes members with 0 entries when the setting says so, recalculating results made with the old setting first', async () => {
