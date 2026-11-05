@@ -54,7 +54,7 @@ export interface ExportDeps {
  * REQ-EXP-2: the required columns, then three extras NSC may ignore. The extras come from the
  * frozen result, so they don't change after the close: the tier of the latest credited month,
  * and Early Bird: `yes` (kept), `lost` (lost before Jun 30; doubled entries already earned stay
- * in the total), `no`.
+ * in the total), `no`; `pending` only in a staging rehearsal before the July 1 list.
  */
 export const NSC_COLUMNS = [
   'first_name',
@@ -432,7 +432,17 @@ export function buildNscFiles(
   }[] = [];
   for (const r of results) {
     const p = r.member;
-    const earlyBird = r.vipState === 'kept' ? 'yes' : r.vipState === 'lost' ? 'lost' : 'no';
+    // `pending` (not settled before the July 1 list) only shows up in a rehearsal: the real file
+    // takes final results, where VIP is kept, lost or none. Never written as `no`, since the total
+    // may already include doubled entries.
+    const earlyBird =
+      r.vipState === 'kept'
+        ? 'yes'
+        : r.vipState === 'lost'
+          ? 'lost'
+          : r.vipState === 'pending'
+            ? 'pending'
+            : 'no';
     // A member who asked for deletion (M4.3) is never sent, even from a frozen result.
     const erased = Boolean(p.erasedAt);
     const counted = opts.rehearsal ? r.status !== 'ineligible' : r.status === 'final';

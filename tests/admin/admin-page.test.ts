@@ -441,6 +441,9 @@ describe('members (REQ-ADMIN-1…4, MT4-05)', () => {
     expect(results).toContain('a***@example.com');
     expect(results).not.toContain('ana.zeta@example.com');
     expect(await b.postPage('/admin/members', { q: 'ana.zeta@example.com' })).toContain('Ana Z.');
+    // The start of an email without the @ part, as people type it (MT4-01 finding).
+    expect(await b.postPage('/admin/members', { q: 'ana.ze' })).toContain('Ana Z.');
+    expect(await b.postPage('/admin/members', { q: 'nobody.here' })).toContain('No member matches');
     const masked = await b.page(`/admin/members/${memberId}`);
     expect(masked).not.toMatch(/555-0101|1990-01-02|Zeta/);
     const revealed = await b.postPage(`/admin/members/${memberId}/reveal`);
