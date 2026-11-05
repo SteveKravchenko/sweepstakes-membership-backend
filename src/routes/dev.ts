@@ -8,7 +8,7 @@ import { outbox } from '../db/schema.js';
 import { checkoutKitHtml } from '../dev/checkout-kit.js';
 import { createDemoMember } from '../dev/demo-member.js';
 import { mailboxHtml } from '../dev/mailbox.js';
-import { inspectMember, makeRenewalDue, previewEntries } from '../dev/tools.js';
+import { inspectMember, makeRenewalDue, previewEntries, rehearseNscExport } from '../dev/tools.js';
 import { reconcile } from '../domain/billing/reconcile.js';
 import { runBilling, loadBillingPolicy } from '../domain/billing/renewals.js';
 import { queueRenewalReminders } from '../domain/email/worker.js';
@@ -112,6 +112,24 @@ export function devRoutes(deps: AppDeps, mode: TestPagesMode): Hono {
     // Noon Central Time on that day.
     const at = ctToInstant(asOf, '12:00:00');
     return c.json(await previewEntries(ledgerDepsFrom(deps), emailQuery(c.req.query('email')), at));
+  });
+
+  // M4.5 rehearsal: the NSC file (or ?report=1 the internal report) as of a date, in memory.
+  // Staging test data only; nothing is recorded or frozen.
+  routes.get('/dev/tools/export-rehearsal', async (c) => {
+    const asOf = c.req.query('asOf') ?? '';
+    if (!isValidDate(asOf))
+      throw new ApiError(400, 'VALIDATION', 'asOf must be YYYY-MM-DD', 'asOf');
+    const out = await rehearseNscExport(
+      { ...ledgerDepsFrom(deps), fieldKeys: deps.config.FIELD_ENCRYPTION_KEYS },
+      ctToInstant(asOf, '12:00:00'),
+    );
+    const report = c.req.query('report') === '1';
+    c.header('Cache-Control', 'no-store');
+    return c.body(report ? out.reportCsv : out.csv, 200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': `attachment; filename="rehearsal-${report ? 'report' : 'nsc'}-${out.sweepstakes}-${asOf}.csv"`,
+    });
   });
 
   // inDays 5 = the renewal reminder is due now (M3 staging demo). The reminder promises a

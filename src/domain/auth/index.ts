@@ -171,11 +171,12 @@ export async function sendWelcomePasswordLink(
       email: members.email,
       firstName: members.firstName,
       passwordHash: members.passwordHash,
+      erasedAt: members.erasedAt,
     })
     .from(members)
     .where(eq(members.id, memberId))
     .limit(1);
-  if (!member || member.passwordHash) return false;
+  if (!member || member.passwordHash || member.erasedAt) return false;
 
   const [open] = await deps.db
     .select({ id: authTokens.id })

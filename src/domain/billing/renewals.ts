@@ -20,7 +20,7 @@
  * Hardened after an independent review (D47).
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { and, eq, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
 import { findTier, getCurrentSweepstakes } from '../../db/queries/catalog.js';
 import {
@@ -44,6 +44,7 @@ import { log } from '../../lib/log.js';
 import { addDays, ctDate, ctToInstant, type Clock } from '../../lib/time.js';
 import { DEFAULT_ENTRY_SETTINGS, parseEntrySettings } from '../entries/settings.js';
 import { planVariant } from '../plans/index.js';
+import { sweepstakesCureDays } from '../sweepstakes/manage.js';
 import type { BillingPeriod } from './periods.js';
 import { billingDay, nextRenewal, planName, type Plan } from './schedule.js';
 
@@ -260,23 +261,29 @@ export async function fixDeadline(
   dueDate: string,
   policy: BillingPolicy,
 ): Promise<Date> {
-  const windowEnd = fixWindowEnd(await fixWindowStart(db, membershipId, dueDate), policy);
+  const windowStart = await fixWindowStart(db, membershipId, dueDate);
   const due = ctToInstant(dueDate);
   const ends = await db
     .select({
+      id: sweepstakes.id,
       start: sweepstakes.periodStartAt,
       end: sweepstakes.periodEndAt,
       early: sweepstakes.effectiveEndAt,
     })
-    .from(sweepstakes);
+    .from(sweepstakes)
+    .orderBy(asc(sweepstakes.periodStartAt)); // deterministic, even if two overlapped by mistake
   for (const s of ends) {
     const end = s.early && s.early < s.end ? s.early : s.end;
     if (due < s.start || due >= end) continue;
+    // The window and the close use the cure days of the sweepstakes this charge belongs to, not
+    // the current one's (M4.0): a later drawing with other settings doesn't change an old charge.
+    const cureDays = await sweepstakesCureDays(db, s.id);
+    const windowEnd = fixWindowEnd(windowStart, { ...policy, cureDays });
     const lastDay = ctDate(new Date(end.getTime() - 1));
-    const close = ctToInstant(addDays(lastDay, policy.cureDays + 1));
+    const close = ctToInstant(addDays(lastDay, cureDays + 1));
     return close < windowEnd ? close : windowEnd;
   }
-  return windowEnd;
+  return fixWindowEnd(windowStart, policy);
 }
 
 /**

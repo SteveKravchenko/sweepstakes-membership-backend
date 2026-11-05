@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { HTTPException } from 'hono/http-exception';
@@ -10,6 +10,7 @@ import type { Mailer } from './integrations/mail/index.js';
 import { ApiError } from './lib/errors.js';
 import { log } from './lib/log.js';
 import type { Clock } from './lib/time.js';
+import { adminRoutes } from './routes/admin.js';
 import { authRoutes } from './routes/auth.js';
 import { checkoutRoutes } from './routes/checkout.js';
 import { cronRoutes } from './routes/cron.js';
@@ -43,6 +44,16 @@ export function createApp(deps: AppDeps): Hono {
       maxAge: 600,
     }),
   );
+  // JSON only (M4.4): no content sniffing, never framed, no referrer. The admin page and the
+  // staging test pages set their own headers.
+  const apiHeaders: MiddlewareHandler = async (c, next) => {
+    await next();
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Referrer-Policy', 'no-referrer');
+    c.header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+  };
+  app.use('/v1/*', apiHeaders);
+  app.use('/health', apiHeaders);
   app.use('/v1/*', bodyLimit({ maxSize: 32 * 1024 }));
   app.use('/v1/*', csrfGuard(deps.config.ALLOWED_ORIGINS));
 
@@ -54,10 +65,17 @@ export function createApp(deps: AppDeps): Hono {
   app.route('/v1', cronRoutes(deps));
   app.route('/v1', webhookRoutes(deps));
   app.route('/v1', waitlistRoutes(deps));
+  // The admin page (M4.2): /admin on this host, its own cookie, headers and CSRF rules.
+  app.route('/', adminRoutes(deps));
   const testPages = testPagesMode(deps.config);
   if (testPages) app.route('/', devRoutes(deps, testPages));
 
-  app.notFound((c) => c.json(new ApiError(404, 'NOT_FOUND', 'Not found').toBody(), 404));
+  app.notFound((c) => {
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Referrer-Policy', 'no-referrer');
+    c.header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+    return c.json(new ApiError(404, 'NOT_FOUND', 'Not found').toBody(), 404);
+  });
 
   app.onError((err, c) => {
     if (err instanceof ApiError) {

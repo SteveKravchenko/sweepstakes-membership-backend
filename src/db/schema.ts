@@ -149,6 +149,8 @@ export const DISQUALIFY_CODES = [
   'under_age',
   'employee_or_family',
   'fraud_or_tampering',
+  /** The member asked us to delete their data (M4.3, decision 6): out of the drawing. */
+  'privacy_request',
   'other',
 ] as const;
 /** `login_code` is kept for old rows only; login is by password since D40. */
@@ -297,6 +299,8 @@ export const members = app
       disqualifiedCode: text('disqualified_code', { enum: DISQUALIFY_CODES }),
       disqualifiedNote: text('disqualified_note'),
       disqualifiedAt: tstz('disqualified_at'),
+      /** Personal details erased on a privacy request (M4.3); the row stays for the records. */
+      erasedAt: tstz('erased_at'),
       createdAt: createdAt(),
       updatedAt: updatedAt(),
     },
@@ -1025,15 +1029,78 @@ export const exports = app
   })
   .enableRLS();
 
+/**
+ * The admin page's users (M4.2, REQ-SEC-7): an allow-list. Login = email + password + a 6-digit
+ * authenticator code (TOTP, RFC 6238). An account is made or reset by a human with
+ * `pnpm admin:invite`, which sets a one-time setup link; the password and the authenticator are
+ * set on that page. Secrets are never stored in clear: scrypt hash, AES-GCM TOTP secret, link hash.
+ */
 export const adminUsers = app
-  .table('admin_users', {
-    id: id(),
-    emailNormalized: text('email_normalized').notNull().unique(),
-    name: text('name').notNull(),
-    active: boolean('active').notNull().default(true),
-    createdAt: createdAt(),
-    updatedAt: updatedAt(),
-  })
+  .table(
+    'admin_users',
+    {
+      id: id(),
+      emailNormalized: text('email_normalized').notNull().unique(),
+      name: text('name').notNull(),
+      active: boolean('active').notNull().default(true),
+      /** scrypt hash (D40 format). Null until set on the setup page. */
+      passwordHash: text('password_hash'),
+      passwordUpdatedAt: tstz('password_updated_at'),
+      /** AES-256-GCM (context 'admin_users.totp'). */
+      totpSecretEnc: text('totp_secret_enc'),
+      totpEnabledAt: tstz('totp_enabled_at'),
+      /** The last 30-second step a code was accepted for: a code is never accepted twice. */
+      totpLastStep: integer('totp_last_step'),
+      /** Wrong authenticator codes in a row (wrong passwords are limited per email and IP). */
+      failedAttempts: integer('failed_attempts').notNull().default(0),
+      /** Lockouts since the last sign-in: each one doubles the next lock (15 min … 16 h). */
+      lockouts: integer('lockouts').notNull().default(0),
+      lockedUntil: tstz('locked_until'),
+      /** SHA-256 of the one-time setup link token. */
+      setupTokenHash: text('setup_token_hash').unique(),
+      setupExpiresAt: tstz('setup_expires_at'),
+      lastLoginAt: tstz('last_login_at'),
+      createdAt: createdAt(),
+      updatedAt: updatedAt(),
+    },
+    (t) => [
+      check('admin_users_email_lower', sql`${t.emailNormalized} = lower(${t.emailNormalized})`),
+      check(
+        'admin_users_setup_pair',
+        sql`(${t.setupTokenHash} is null) = (${t.setupExpiresAt} is null)`,
+      ),
+      check(
+        'admin_users_totp_enabled',
+        sql`${t.totpEnabledAt} is null or (${t.totpSecretEnc} is not null and ${t.passwordHash} is not null)`,
+      ),
+      check('admin_users_failed_attempts', sql`${t.failedAttempts} >= 0 and ${t.lockouts} >= 0`),
+    ],
+  )
+  .enableRLS();
+
+/**
+ * Admin sessions (M4.2): the cookie token's SHA-256 only. A session is first "password only"
+ * (5 minutes, nothing but the code page), then full after the authenticator code: 12 hours at
+ * most, 30 minutes idle.
+ */
+export const adminSessions = app
+  .table(
+    'admin_sessions',
+    {
+      id: id(),
+      adminId: uuid('admin_id')
+        .notNull()
+        .references(() => adminUsers.id),
+      tokenHash: text('token_hash').notNull().unique(),
+      mfaPassedAt: tstz('mfa_passed_at'),
+      mfaAttempts: integer('mfa_attempts').notNull().default(0),
+      expiresAt: tstz('expires_at').notNull(),
+      lastSeenAt: tstz('last_seen_at').notNull(),
+      revokedAt: tstz('revoked_at'),
+      createdAt: createdAt(),
+    },
+    (t) => [index('admin_sessions_admin_id').on(t.adminId)],
+  )
   .enableRLS();
 
 export const adminAuditLog = app

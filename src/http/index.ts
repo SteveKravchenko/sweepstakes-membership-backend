@@ -2,6 +2,7 @@
 import type { Context, MiddlewareHandler } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import type { z } from 'zod';
+import { waitUntil } from '@vercel/functions';
 import { ApiError } from '../lib/errors.js';
 
 /** Typed context variables set by middleware. */
@@ -84,4 +85,17 @@ export function readSessionCookie(c: Context): string | undefined {
 
 export function clearSessionCookie(c: Context): void {
   deleteCookie(c, SESSION_COOKIE, { prefix: 'host', path: '/', secure: true });
+}
+
+/**
+ * Work whose duration must not show in the answer (M4.4: "forgot password" took Postmark's round
+ * trip only for real members). On Vercel the answer goes first and the function stays alive
+ * until the work ends (waitUntil); elsewhere (tests, local) it is awaited.
+ */
+export async function afterAnswer(onVercel: boolean, work: Promise<unknown>): Promise<void> {
+  if (onVercel) {
+    waitUntil(work);
+    return;
+  }
+  await work;
 }

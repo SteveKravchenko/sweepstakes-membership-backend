@@ -27,7 +27,27 @@ const SALT_BYTES = 16;
  */
 const MAX_MEMORY_BYTES = 256 * 1024 * 1024;
 
+/** Concurrent scrypt computations per instance (M4.4): the rest wait their turn. */
+const MAX_CONCURRENT = 2;
+let running = 0;
+const waiting: (() => void)[] = [];
+
+async function withSlot<T>(work: () => Promise<T>): Promise<T> {
+  if (running >= MAX_CONCURRENT) await new Promise<void>((resolve) => waiting.push(resolve));
+  running += 1;
+  try {
+    return await work();
+  } finally {
+    running -= 1;
+    waiting.shift()?.();
+  }
+}
+
 function scrypt(password: string, salt: Buffer, cost: PasswordCost): Promise<Buffer> {
+  return withSlot(() => scryptNow(password, salt, cost));
+}
+
+function scryptNow(password: string, salt: Buffer, cost: PasswordCost): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     scryptCallback(
       password.normalize('NFKC'),

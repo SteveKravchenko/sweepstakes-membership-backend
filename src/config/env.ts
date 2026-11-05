@@ -210,6 +210,16 @@ const envSchema = z
       .string()
       .regex(/^[a-z0-9-]{1,30}$/)
       .default('outbound'),
+    /**
+     * The one host the admin page answers on (M4.4), e.g. `api.voyageforgood.org`: an old
+     * deployment URL or a *.vercel.app alias then gives 404 for /admin. Unset = any host.
+     */
+    ADMIN_HOST: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .regex(/^[a-z0-9.-]+(:\d+)?$/, 'must be a host name like api.voyageforgood.org')
+      .optional(),
     /** Who gets the notice of each waitlist sign-up (M3 decision 8). Unset = no notices. */
     WAITLIST_NOTICE_TO: z.string().trim().pipe(z.email('must be an email address')).optional(),
   })
@@ -324,6 +334,17 @@ const envSchema = z
         code: 'custom',
         path: ['EMAILTOOL_PROVIDER'],
         message: 'only "noop" is available until the email tool is built (E1)',
+      });
+    }
+    if (
+      env.APP_ENV === 'production' &&
+      env.ALLOWED_ORIGINS.some((o) => !o.startsWith('https://') || /localhost|127\.0\.0\.1/.test(o))
+    ) {
+      // A leftover http://localhost:3000 would pass CORS and the CSRF check on the live API.
+      ctx.addIssue({
+        code: 'custom',
+        path: ['ALLOWED_ORIGINS'],
+        message: 'must be https websites only in production (no localhost)',
       });
     }
     if (env.STAGING_ACCESS_PASSWORD && env.APP_ENV === 'production') {

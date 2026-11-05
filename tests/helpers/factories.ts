@@ -12,6 +12,9 @@ export interface MemberSeed {
   dob?: string;
   phone?: string;
   state?: string;
+  addressLine1?: string;
+  city?: string;
+  zip?: string;
 }
 
 export async function insertMember(
@@ -30,10 +33,10 @@ export async function insertMember(
       lastName: seed.lastName ?? 'Member',
       dobEnc: cipher.encrypt(seed.dob ?? '1985-06-15', 'members.dob'),
       phoneEnc: cipher.encrypt(seed.phone ?? '+15125550100', 'members.phone'),
-      addressLine1: '1 Test St',
-      city: 'Austin',
+      addressLine1: seed.addressLine1 ?? '1 Test St',
+      city: seed.city ?? 'Austin',
       state: seed.state ?? 'TX',
-      zip: '78701',
+      zip: seed.zip ?? '78701',
     })
     .returning({ id: members.id });
   return { id: row!.id, email };

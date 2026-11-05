@@ -117,7 +117,8 @@ async function memberOf(db: Db, memberId: string) {
       cardLast4: members.cardLast4,
     })
     .from(members)
-    .where(eq(members.id, memberId));
+    // An erased member (privacy request, M4.3) gets nothing, even what was queued before.
+    .where(and(eq(members.id, memberId), isNull(members.erasedAt)));
   return m ?? null;
 }
 

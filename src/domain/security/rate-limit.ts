@@ -93,6 +93,15 @@ export async function enforce(db: Db, key: string, rule: RateLimitRule, now: Dat
   }
 }
 
+/** Deletes windows that ended more than two days ago (the nightly job, M4.4). */
+export async function purgeRateLimits(db: Db, now: Date): Promise<number> {
+  const result = await db.execute(sql`
+    delete from app.rate_limits
+    where window_start_at < ${now.toISOString()}::timestamptz - interval '2 days'
+    returning key`);
+  return rowsOf<{ key: string }>(result).length;
+}
+
 /** postgres.js returns an array; PGlite returns `{ rows }`. */
 export function rowsOf<T>(result: unknown): T[] {
   if (Array.isArray(result)) return result as T[];

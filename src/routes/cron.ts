@@ -20,6 +20,9 @@ import { loadBillingPolicy, runBilling } from '../domain/billing/renewals.js';
 import { processDueBillingEvents, sweepHeldCheckouts } from '../domain/billing/webhooks.js';
 import { processEmailJobs, queueRenewalReminders } from '../domain/email/worker.js';
 import { processEntryJobs, rearmAllEntries } from '../domain/entries/ledger.js';
+import { purgeCheckoutPayloads } from '../domain/admin/privacy.js';
+import { purgeRateLimits } from '../domain/security/rate-limit.js';
+import { checkSweepstakes } from '../domain/sweepstakes/manage.js';
 import { ApiError } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { emailDepsFrom, eventDepsFrom, ledgerDepsFrom } from './deps.js';
@@ -139,11 +142,21 @@ export function cronRoutes(deps: AppDeps): Hono {
   });
 
   // Nightly: annual months on the 1st, the end and the close change results with time alone.
+  // Also every sweepstakes' rule settings (M4.0): a missing or broken set ALERTs and fails the
+  // cron (500), payments on or off, before the billing run or a member's page stops on it.
   app.get('/cron/entries-nightly', async (c) => {
     guard(c, deps.config.CRON_SECRET);
+    const settingsProblems = await checkSweepstakes(deps.db);
+    // Retention (D35, M4.3): finished checkouts' kept payloads are erased after 30 days.
+    const purgedPayloads = await purgeCheckoutPayloads(deps.db, deps.clock.now());
+    const purgedRateLimits = await purgeRateLimits(deps.db, deps.clock.now());
     const rearmed = await rearmAllEntries(deps.db);
     const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 50_000 });
-    return c.json({ ok: true, rearmed, entries });
+    const ok = settingsProblems.length === 0;
+    return c.json(
+      { ok, rearmed, entries, settingsProblems, purgedPayloads, purgedRateLimits },
+      ok ? 200 : 500,
+    );
   });
 
   return app;
