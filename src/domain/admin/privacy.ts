@@ -13,20 +13,24 @@
  *   and the checkout take: the membership ends now (no further charges), the member leaves the
  *   current drawing (disqualified, `privacy_request`), and their personal details are erased
  *   everywhere we hold them; queued emails to them are cancelled. Payments, entries and the
- *   membership history stay, without the name, for the retention period (4 years, to confirm
- *   with counsel, A18/Q13). The stored card at Authorize.Net (the customer profile) is deleted
- *   there by hand: its id is shown once and kept in the audit row (runbook §9).
+ *   membership history stay, without the name, for the retention period: an admin setting,
+ *   4 years by default (decision 6, D85; Elena's attorney may change it). The nightly clean-up
+ *   then removes them (`purgeErasedMembers`). The stored card at Authorize.Net (the customer
+ *   profile) is deleted there by hand: its id is shown once and kept in the audit row
+ *   (runbook §9).
  *
  * After the NSC file, an erased member's frozen result stays as it was sent; any later export
  * leaves them out (export/nsc.ts reads `erasedAt`).
  */
-import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { z } from 'zod';
 import type { Db } from '../../db/client.js';
 import {
   adminAuditLog,
   authTokens,
   checkoutAttempts,
   consents,
+  contentConfig,
   emailLog,
   entryAdjustments,
   entryLines,
@@ -45,6 +49,7 @@ import {
   waitlistSubscribers,
 } from '../../db/schema.js';
 import { FieldCipher, type FieldKey } from '../../lib/crypto.js';
+import { log } from '../../lib/log.js';
 import type { Clock } from '../../lib/time.js';
 import { emailLookupHmac } from '../entries/ledger.js';
 import { formatUsPhone, normalizeEmail } from '../members/contact.js';
@@ -591,4 +596,274 @@ export async function purgeCheckoutPayloads(db: Db, now: Date, days = 30): Promi
     )
     .returning({ id: checkoutAttempts.id });
   return rows.length;
+}
+
+// ---------------------------------------------------------------------------
+// Retention after a deletion (decision 6, D85): an admin setting, then the clean-up
+// ---------------------------------------------------------------------------
+
+/** `content_config` key of the setting; no row = the default. */
+export const RETENTION_KEY = 'privacy_retention';
+export const DEFAULT_RETENTION_YEARS = 4;
+/** The stored value: a whole number, no coercion (a hand-edited `true` or "1e1" is invalid). */
+export const retentionSchema = z.strictObject({
+  years: z.number().int().min(1).max(10),
+});
+
+/**
+ * How many years an erased member's records stay. `valid: false` = a stored value the schema
+ * refuses (only possible by editing the database by hand): the clean-up then does nothing.
+ */
+export async function retentionYears(db: Db): Promise<{ years: number; valid: boolean }> {
+  const [row] = await db.select().from(contentConfig).where(eq(contentConfig.key, RETENTION_KEY));
+  if (!row) return { years: DEFAULT_RETENTION_YEARS, valid: true };
+  const parsed = retentionSchema.safeParse(row.value);
+  return parsed.success
+    ? { years: parsed.data.years, valid: true }
+    : { years: DEFAULT_RETENTION_YEARS, valid: false };
+}
+
+/** Records of a deletion made before this instant are past the retention period. */
+export function retentionCutoff(now: Date, years: number): Date {
+  const cutoff = new Date(now.getTime());
+  cutoff.setUTCFullYear(cutoff.getUTCFullYear() - years);
+  return cutoff;
+}
+
+/** How many erased members the next clean-up removes with this setting (shown before saving). */
+export async function retentionDueCount(db: Db, now: Date, years: number): Promise<number> {
+  const [row] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(members)
+    .where(
+      and(
+        sql`${members.erasedAt} is not null`,
+        sql`${members.erasedAt} < ${retentionCutoff(now, years).toISOString()}::timestamptz`,
+      ),
+    );
+  return row?.n ?? 0;
+}
+
+/**
+ * The admin changes the setting (her attorney's advice); audited with the before and after.
+ * Returns how many erased members tonight's clean-up will remove with the new value, so a
+ * lower value's effect is shown while it can still be changed back (review M2).
+ */
+export async function adminUpdateRetention(
+  deps: { db: Db; clock: Clock },
+  actor: string,
+  input: { years: string },
+): Promise<{ years: number; dueTonight: number }> {
+  const text = input.years.trim();
+  const years = /^\d{1,2}$/.test(text) ? Number(text) : NaN;
+  const parsed = retentionSchema.safeParse({ years });
+  if (!parsed.success) throw new AdminActionError('Years kept must be a whole number from 1 to 10');
+  const [before] = await deps.db
+    .select()
+    .from(contentConfig)
+    .where(eq(contentConfig.key, RETENTION_KEY));
+  await deps.db
+    .insert(contentConfig)
+    .values({ key: RETENTION_KEY, value: parsed.data })
+    .onConflictDoUpdate({ target: contentConfig.key, set: { value: parsed.data } });
+  await deps.db.insert(adminAuditLog).values({
+    actor,
+    action: 'privacy.retention',
+    targetType: 'setting',
+    targetId: RETENTION_KEY,
+    before: before?.value ?? { years: DEFAULT_RETENTION_YEARS, default: true },
+    after: parsed.data,
+  });
+  const dueTonight = await retentionDueCount(deps.db, deps.clock.now(), parsed.data.years);
+  return { years: parsed.data.years, dueTonight };
+}
+
+/**
+ * Nightly: members erased more than the retention period ago are removed for good, with
+ * everything still kept about them (entries, payments, membership history, consents, checkout
+ * and renewal attempts, the email log). One member per transaction, oldest first, at most
+ * `limit` a night. Only erased members are ever touched. What stays: the admin audit log (ids,
+ * no personal data), the payment checks' reports and Authorize.Net's own notifications (ids and
+ * amounts). An NSC file already sent is not affected: erased members are never in a later file.
+ */
+export async function purgeErasedMembers(
+  deps: { db: Db; clock: Clock },
+  opts: { limit?: number; budgetMs?: number } = {},
+): Promise<{ purged: number; failed: number; years: number; invalidSetting: boolean }> {
+  const started = Date.now();
+  const { years, valid } = await retentionYears(deps.db);
+  if (!valid) {
+    log.error('ALERT: the privacy retention setting is invalid; nothing was removed', {
+      key: RETENTION_KEY,
+    });
+    return { purged: 0, failed: 0, years, invalidSetting: true };
+  }
+  const now = deps.clock.now();
+  const cutoff = retentionCutoff(now, years);
+  const due = await deps.db
+    .select({ id: members.id })
+    .from(members)
+    .where(
+      and(
+        sql`${members.erasedAt} is not null`,
+        sql`${members.erasedAt} < ${cutoff.toISOString()}::timestamptz`,
+      ),
+    )
+    .orderBy(asc(members.erasedAt), asc(members.id))
+    .limit(opts.limit ?? 100);
+  let purged = 0;
+  let failed = 0;
+  for (const { id } of due) {
+    // Time-boxed: the nightly cron still needs time for the entries pass (review L3).
+    if (Date.now() - started > (opts.budgetMs ?? 15_000)) break;
+    try {
+      if (await purgeOneErasedMember(deps.db, id, cutoff, years)) purged += 1;
+    } catch (error) {
+      // One member that can't be removed (a row pointing at it, a lock) must not stop the
+      // others or the rest of the nightly work (review M1). Its transaction rolled back whole.
+      failed += 1;
+      log.error('ALERT: an erased member could not be removed after the retention period', {
+        memberId: id,
+        error: error instanceof Error ? error.name : 'error',
+      });
+    }
+  }
+  return { purged, failed, years, invalidSetting: false };
+}
+
+async function purgeOneErasedMember(
+  db: Db,
+  memberId: string,
+  cutoff: Date,
+  years: number,
+): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    // Checked again under the row lock: only an erased member past the period.
+    const [m] = await tx.select().from(members).where(eq(members.id, memberId)).for('update');
+    if (!m?.erasedAt || m.erasedAt >= cutoff) return false;
+    const ms = (
+      await tx
+        .select({ id: memberships.id })
+        .from(memberships)
+        .where(eq(memberships.memberId, memberId))
+    ).map((x) => x.id);
+    const pays = ms.length
+      ? (
+          await tx
+            .select({ id: payments.id })
+            .from(payments)
+            .where(inArray(payments.membershipId, ms))
+        ).map((x) => x.id)
+      : [];
+    const attempts = (
+      await tx
+        .select({ id: checkoutAttempts.id })
+        .from(checkoutAttempts)
+        .where(
+          or(
+            eq(checkoutAttempts.memberId, memberId),
+            eq(checkoutAttempts.emailNormalized, ERASED.email(memberId)),
+            ms.length ? inArray(checkoutAttempts.membershipId, ms) : sql`false`,
+          ),
+        )
+    ).map((x) => x.id);
+    const runs = (
+      await tx.select({ id: entryRuns.id }).from(entryRuns).where(eq(entryRuns.memberId, memberId))
+    ).map((x) => x.id);
+
+    // Children first (no foreign key may point at a removed row).
+    const count = async (p: Promise<unknown[]>) => (await p).length;
+    const removed = {
+      entryLines: runs.length
+        ? await count(
+            tx
+              .delete(entryLines)
+              .where(inArray(entryLines.runId, runs))
+              .returning({ id: entryLines.id }),
+          )
+        : 0,
+      entryRuns: await count(
+        tx
+          .delete(entryRuns)
+          .where(eq(entryRuns.memberId, memberId))
+          .returning({ id: entryRuns.id }),
+      ),
+      entryAdjustments: await count(
+        tx
+          .delete(entryAdjustments)
+          .where(eq(entryAdjustments.memberId, memberId))
+          .returning({ id: entryAdjustments.id }),
+      ),
+      consents: await count(
+        tx
+          .delete(consents)
+          .where(
+            attempts.length
+              ? or(eq(consents.memberId, memberId), inArray(consents.checkoutAttemptId, attempts))
+              : eq(consents.memberId, memberId),
+          )
+          .returning({ id: consents.id }),
+      ),
+      renewalAttempts: ms.length
+        ? await count(
+            tx
+              .delete(renewalAttempts)
+              .where(inArray(renewalAttempts.membershipId, ms))
+              .returning({ id: renewalAttempts.id }),
+          )
+        : 0,
+      checkoutAttempts: attempts.length
+        ? await count(
+            tx
+              .delete(checkoutAttempts)
+              .where(inArray(checkoutAttempts.id, attempts))
+              .returning({ id: checkoutAttempts.id }),
+          )
+        : 0,
+      payments: ms.length
+        ? await count(
+            tx
+              .delete(payments)
+              .where(inArray(payments.membershipId, ms))
+              .returning({ id: payments.id }),
+          )
+        : 0,
+      membershipChanges: ms.length
+        ? await count(
+            tx
+              .delete(membershipChanges)
+              .where(inArray(membershipChanges.membershipId, ms))
+              .returning({ id: membershipChanges.id }),
+          )
+        : 0,
+      memberships: await count(
+        tx
+          .delete(memberships)
+          .where(eq(memberships.memberId, memberId))
+          .returning({ id: memberships.id }),
+      ),
+      emailLog: await count(
+        tx.delete(emailLog).where(eq(emailLog.memberId, memberId)).returning({ id: emailLog.id }),
+      ),
+    };
+    // Gone at the deletion already; removed again in case one was made since.
+    await tx.delete(sessions).where(eq(sessions.memberId, memberId));
+    await tx.delete(authTokens).where(eq(authTokens.memberId, memberId));
+    // Queue rows that name the member (ids only); the erased member's jobs were closed then.
+    const refs = [memberId, ...ms, ...pays];
+    await tx.delete(outbox).where(
+      sql`(${outbox.payload}->>'memberId' in ${refs}
+          or ${outbox.payload}->>'membershipId' in ${refs}
+          or ${outbox.payload}->>'paymentId' in ${refs})`,
+    );
+    await tx.delete(members).where(eq(members.id, memberId));
+    await tx.insert(adminAuditLog).values({
+      actor: 'system:retention',
+      action: 'member.retention_purge',
+      targetType: 'member',
+      targetId: memberId,
+      after: { years, erasedOn: m.erasedAt.toISOString().slice(0, 10), removed },
+    });
+    return true;
+  });
 }

@@ -20,7 +20,7 @@ import { loadBillingPolicy, runBilling } from '../domain/billing/renewals.js';
 import { processDueBillingEvents, sweepHeldCheckouts } from '../domain/billing/webhooks.js';
 import { processEmailJobs, queueRenewalReminders } from '../domain/email/worker.js';
 import { processEntryJobs, rearmAllEntries } from '../domain/entries/ledger.js';
-import { purgeCheckoutPayloads } from '../domain/admin/privacy.js';
+import { purgeCheckoutPayloads, purgeErasedMembers } from '../domain/admin/privacy.js';
 import { purgeRateLimits } from '../domain/security/rate-limit.js';
 import { checkSweepstakes } from '../domain/sweepstakes/manage.js';
 import { ApiError } from '../lib/errors.js';
@@ -146,15 +146,33 @@ export function cronRoutes(deps: AppDeps): Hono {
   // cron (500), payments on or off, before the billing run or a member's page stops on it.
   app.get('/cron/entries-nightly', async (c) => {
     guard(c, deps.config.CRON_SECRET);
+    const started = Date.now();
     const settingsProblems = await checkSweepstakes(deps.db);
     // Retention (D35, M4.3): finished checkouts' kept payloads are erased after 30 days.
     const purgedPayloads = await purgeCheckoutPayloads(deps.db, deps.clock.now());
     const purgedRateLimits = await purgeRateLimits(deps.db, deps.clock.now());
+    // Decision 6 (D85): erased members' records go once the admin's retention period is over.
+    // Time-boxed, and a member that can't be removed is counted, not thrown (review M1, L3).
+    const retention = await purgeErasedMembers(
+      { db: deps.db, clock: deps.clock },
+      { budgetMs: 15_000 },
+    );
     const rearmed = await rearmAllEntries(deps.db);
-    const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs: 50_000 });
-    const ok = settingsProblems.length === 0;
+    // The entries pass gets what is left of the 60 s function limit (with a margin).
+    const budgetMs = Math.max(5_000, 50_000 - (Date.now() - started));
+    const entries = await processEntryJobs(ledgerDepsFrom(deps), { budgetMs });
+    const ok = settingsProblems.length === 0 && !retention.invalidSetting && retention.failed === 0;
     return c.json(
-      { ok, rearmed, entries, settingsProblems, purgedPayloads, purgedRateLimits },
+      {
+        ok,
+        rearmed,
+        entries,
+        settingsProblems,
+        purgedPayloads,
+        purgedRateLimits,
+        purgedErasedMembers: retention.purged,
+        purgeFailures: retention.failed,
+      },
       ok ? 200 : 500,
     );
   });

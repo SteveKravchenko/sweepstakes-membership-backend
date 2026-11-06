@@ -62,11 +62,14 @@ import {
 } from '../domain/admin/views.js';
 import { encryptedZip, forReading, phonePassword } from '../domain/export/encrypt.js';
 import {
+  adminUpdateRetention,
   eraseMember,
   eraseWaitlistPerson,
   exportMemberData,
   exportWaitlistData,
   findPerson,
+  retentionDueCount,
+  retentionYears,
 } from '../domain/admin/privacy.js';
 import {
   createNscExport,
@@ -753,11 +756,12 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
       if (!isUuid(id)) throw new AdminActionError('Member not found');
       if (typed !== 'DELETE') throw new AdminActionError('Type DELETE to confirm the deletion');
       const { customerProfileId } = await eraseMember(privacyDeps, actor(c), id);
+      const { years } = await retentionYears(deps.db);
       return view(
         c,
         'Personal data deleted',
         `<section><p>The membership has ended, the member is out of the drawing, and their personal details are erased.
-        Payments and entries stay without the name.</p>${
+        Payments and entries stay without the name for ${e(years)} ${years === 1 ? 'year' : 'years'} (Settings → Privacy), then they are removed automatically.</p>${
           customerProfileId
             ? `<p><strong>One step left, in Authorize.Net:</strong> delete the stored card profile <code>${e(customerProfileId)}</code>
                (Customer Information Manager → search by Profile ID → Delete). This id is also in the audit log.</p>`
@@ -1196,6 +1200,10 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
   app.get('/admin/settings', async (c) => {
     const { drawing, all } = await drawingOf(c);
     const v = await settingsView(deps.db, drawing);
+    const retention = await retentionYears(deps.db);
+    const dueTonight = retention.valid
+      ? await retentionDueCount(deps.db, deps.clock.now(), retention.years)
+      : 0;
     const picker = drawingPicker('/admin/settings', drawing, all);
     const csrf = c.get('csrf');
     const content = (
@@ -1288,6 +1296,24 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
         'Add the drawing',
         { confirm: 'Add this drawing? Its rule settings are copied from the latest one.' },
       )}</div>
+      <h2>Privacy</h2><div class="card">${form(
+        '/admin/settings/retention',
+        csrf,
+        `<p>After a deletion request, a member's payments, entries and membership history stay without their name for this many years, then they are removed automatically (decision 6).${
+          retention.valid
+            ? ` With this value, tonight’s clean-up removes the kept records of ${e(dueTonight)} deleted ${dueTonight === 1 ? 'member' : 'members'}.`
+            : ' <strong>The stored value is invalid: nothing is removed until it is saved again.</strong>'
+        }</p>${field('Years kept after a deletion (1 to 10)', 'years', {
+          type: 'number',
+          value: String(retention.years),
+          required: true,
+        })}`,
+        'Save',
+        {
+          confirm:
+            'Change how long records are kept after a deletion? A lower value removes older records for good in tonight’s clean-up.',
+        },
+      )}</div>
       <h2>Rule settings of ${e(v.current.code)}</h2>${picker}<p class="muted">Each value is JSON: text in "quotes", true/false, or a number. A change is checked against the allowed values and everyone's entries are worked out again.</p>
       ${table(
         ['Setting', 'Value', 'Question'],
@@ -1314,6 +1340,33 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
     return act(c, '/admin/settings', 'Saved. The dashboard shows it now.', () =>
       adminUpdateContent(actionDeps, actor(c), c.req.param('key'), values),
     );
+  });
+
+  app.post('/admin/settings/retention', async (c) => {
+    const body = await formOf(c);
+    try {
+      const { years, dueTonight } = await adminUpdateRetention(
+        { db: deps.db, clock: deps.clock },
+        actor(c),
+        { years: str(body, 'years') },
+      );
+      // Said right away, while a lower value can still be changed back before the night (M2).
+      setFlash(
+        c,
+        'ok',
+        `Saved: ${years} ${years === 1 ? 'year' : 'years'}. ` +
+          (dueTonight === 0
+            ? 'Tonight’s clean-up removes no one.'
+            : `Tonight’s clean-up will remove the kept records of ${dueTonight} deleted ${
+                dueTonight === 1 ? 'member' : 'members'
+              } for good. Change it back before tonight if that is not intended.`),
+      );
+    } catch (error) {
+      const text = refusalText(error);
+      if (!text) throw error;
+      setFlash(c, 'error', text);
+    }
+    return c.redirect('/admin/settings', 303);
   });
 
   const toCents = (text: string) => {
