@@ -477,6 +477,84 @@ describe('waitlist notices (M3 decision 8)', () => {
   });
 });
 
+describe('daily sign-up summary (WAITLIST_NOTICE_MODE, D87)', () => {
+  const signUp = async (email: string, at: Date, sourcePage = '/join') => {
+    t.clock.set(at);
+    const res = await postJson(t.app, '/v1/waitlist', { email, sourcePage, vfg_hp: '' }, fresh());
+    expect(res.status).toBe(202);
+  };
+  const cron = async (at: Date) => {
+    t.clock.set(at);
+    const res = await t.app.request('/v1/cron/emails', {
+      headers: { Authorization: `Bearer ${CRON}` },
+    });
+    expect(res.status).toBe(200);
+    return (await res.json()) as { waitlistSummary: string | null };
+  };
+
+  it('daily: no email per sign-up; one summary from 07:00 CT next day with that CT day only, once', async () => {
+    await app({ WAITLIST_NOTICE_TO: 'notices@example.com', WAITLIST_NOTICE_MODE: 'daily' });
+    await signUp('first.one@example.com', ct('2027-02-14', '23:59:00')); // the day before
+    await signUp('anna.feb15@example.com', ct('2027-02-15', '09:14:00'));
+    await signUp('ben.feb15@example.com', ct('2027-02-15', '13:02:00'), '/waitlist');
+    await signUp('late.feb15@example.com', ct('2027-02-15', '23:50:00'));
+    await signUp('early.feb16@example.com', ct('2027-02-16', '00:10:00')); // the next day
+    expect(await run()).toMatchObject({ sent: 0 });
+    expect((await job('email.waitlist_notice'))?.lastError).toBe('skipped:mode_daily');
+    expect(t.mailer.ofTemplate('waitlist_notice')).toHaveLength(0);
+
+    expect((await cron(ct('2027-02-16', '06:59:00'))).waitlistSummary).toBeNull();
+    expect((await cron(ct('2027-02-16', '07:00:00'))).waitlistSummary).toBe('2027-02-15');
+    const mails = t.mailer.ofTemplate('waitlist_notice');
+    expect(mails).toHaveLength(1);
+    expect(mails[0]!.to).toBe('notices@example.com');
+    expect(mails[0]!.email.subject).toBe('Waitlist sign-ups on February 15, 2027: 3');
+    const text = mails[0]!.email.text;
+    expect(text).toContain('3 new waitlist sign-ups on February 15, 2027 (Central Time):');
+    expect(text).toContain('1. anna.feb15@example.com: 9:14 AM, from /join');
+    expect(text).toContain('2. ben.feb15@example.com: 1:02 PM, from /waitlist');
+    expect(text).toContain('3. late.feb15@example.com: 11:50 PM, from /join');
+    expect(text).not.toMatch(/first\.one|early\.feb16/);
+    expect(text).toContain('On the list now: 5.');
+    // Every 5 minutes after that: queued once, sent once.
+    await cron(ct('2027-02-16', '07:05:00'));
+    await cron(ct('2027-02-16', '18:00:00'));
+    expect(t.mailer.ofTemplate('waitlist_notice')).toHaveLength(1);
+    const sentLogs = (await logs()).filter((l) => l.status === 'sent');
+    expect(sentLogs).toEqual([
+      expect.objectContaining({ template: 'waitlist_notice', memberId: null }),
+    ]);
+  });
+
+  it('a day without sign-ups sends nothing; each and off never queue a summary; a change of mode skips one', async () => {
+    await app({ WAITLIST_NOTICE_TO: 'notices@example.com', WAITLIST_NOTICE_MODE: 'daily' });
+    expect((await cron(ct('2027-02-20', '08:00:00'))).waitlistSummary).toBe('2027-02-19');
+    expect((await job('email.waitlist_summary'))?.lastError).toBe('skipped:no_signups');
+    expect(t.mailer.sent).toHaveLength(0);
+    await t.pg.close();
+
+    for (const mode of ['each', 'off']) {
+      await app({ WAITLIST_NOTICE_TO: 'notices@example.com', WAITLIST_NOTICE_MODE: mode });
+      await signUp('someone@example.com', ct('2027-02-15', '10:00:00'));
+      expect((await cron(ct('2027-02-16', '08:00:00'))).waitlistSummary).toBeNull();
+      expect(await job('email.waitlist_summary')).toBeUndefined();
+      expect(t.mailer.ofTemplate('waitlist_notice')).toHaveLength(mode === 'each' ? 1 : 0);
+      if (mode === 'off') {
+        expect((await job('email.waitlist_notice'))?.lastError).toBe('skipped:mode_off');
+      }
+      await t.pg.close();
+    }
+
+    // Queued in daily mode, then the server is switched to each: the summary is skipped.
+    await app({ WAITLIST_NOTICE_TO: 'notices@example.com', WAITLIST_NOTICE_MODE: 'each' });
+    await t.db
+      .insert(outbox)
+      .values({ type: 'email.waitlist_summary', payload: { date: '2027-02-15' } });
+    await run();
+    expect((await job('email.waitlist_summary'))?.lastError).toBe('skipped:mode_changed');
+  });
+});
+
 describe('job types', () => {
   it('the worker only takes email jobs (never the email-tool or entries jobs)', async () => {
     await app();

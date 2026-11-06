@@ -32,11 +32,19 @@ import {
   renderRenewalReminder,
   renderVipConfirmed,
   renderWaitlistNotice,
+  renderWaitlistSummary,
 } from '../../integrations/mail/templates.js';
 import { FieldCipher } from '../../lib/crypto.js';
 import { log } from '../../lib/log.js';
 import { formatUsd } from '../../lib/money.js';
-import { addDays, ctDate, type Clock } from '../../lib/time.js';
+import {
+  addDays,
+  ctDate,
+  ctDayInterval,
+  ctToInstant,
+  isValidDate,
+  type Clock,
+} from '../../lib/time.js';
 import { fixDeadline, loadBillingPolicy } from '../billing/renewals.js';
 import { planVariant } from '../plans/index.js';
 import { rowsOf } from '../security/rate-limit.js';
@@ -51,6 +59,7 @@ export const EMAIL_JOB_TYPES = [
   'email.plan_changed',
   'email.vip_confirmed',
   'email.waitlist_notice',
+  'email.waitlist_summary',
 ] as const;
 
 export interface EmailDeps {
@@ -75,6 +84,35 @@ export const MAX_EMAIL_ATTEMPTS = 14;
 const CLAIM_SECONDS = 120;
 /** Waitlist notices to the client per hour: a bot can't flood the inbox (one email per sign-up). */
 const WAITLIST_NOTICES_PER_HOUR = 30;
+/** The daily summary goes out from this CT time, for the day before (D87). */
+export const WAITLIST_SUMMARY_FROM = '07:00:00';
+/** Sign-ups listed by name in one summary; the rest are counted (the admin page has them all). */
+const WAITLIST_SUMMARY_MAX_LINES = 300;
+
+/**
+ * Daily mode (D87): queues yesterday's summary once (dedupe key per CT date), from 07:00 CT.
+ * Called by the email cron every 5 minutes; does nothing in the other modes or without a
+ * recipient. Returns the date queued, or null.
+ */
+export async function queueWaitlistSummary(
+  db: Db,
+  config: AppConfig,
+  now: Date,
+): Promise<string | null> {
+  if (config.WAITLIST_NOTICE_MODE !== 'daily' || !config.WAITLIST_NOTICE_TO) return null;
+  const today = ctDate(now);
+  if (now < ctToInstant(today, WAITLIST_SUMMARY_FROM)) return null;
+  const day = addDays(today, -1);
+  await db
+    .insert(outbox)
+    .values({
+      type: 'email.waitlist_summary',
+      payload: { date: day },
+      dedupeKey: `email.waitlist_summary:${day}`,
+    })
+    .onConflictDoNothing();
+  return day;
+}
 
 /** The wait before try `attempts + 1`, in seconds. */
 export function retryDelaySeconds(attempts: number): number {
@@ -374,6 +412,10 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
     case 'email.waitlist_notice': {
       const to = config.WAITLIST_NOTICE_TO;
       if (!to) return { kind: 'skip', reason: 'no_recipient' };
+      // Daily summary or off (D87): the sign-up is in tomorrow's summary / on the admin page.
+      if (config.WAITLIST_NOTICE_MODE !== 'each') {
+        return { kind: 'skip', reason: `mode_${config.WAITLIST_NOTICE_MODE}` };
+      }
       const [recent] = await db
         .select({ n: sql<number>`count(*)::int` })
         .from(emailLog)
@@ -423,6 +465,62 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
           email,
           signedUpAt: `${longDate(ctDate(at))} at ${time}`,
           sourcePage: event.sourcePage,
+        }),
+      };
+    }
+
+    case 'email.waitlist_summary': {
+      const to = config.WAITLIST_NOTICE_TO;
+      if (!to) return { kind: 'skip', reason: 'no_recipient' };
+      if (config.WAITLIST_NOTICE_MODE !== 'daily') return { kind: 'skip', reason: 'mode_changed' };
+      const day = str(payload.date);
+      if (!day || !isValidDate(day)) return { kind: 'skip', reason: 'bad_payload' };
+      const { start, end } = ctDayInterval(day);
+      // Website sign-ups of that CT day, as the single notices were (a deleted person is gone).
+      const rows = await db
+        .select({
+          emailEnc: waitlistSubscribers.emailEnc,
+          occurredAt: waitlistEvents.occurredAt,
+          sourcePage: waitlistEvents.sourcePage,
+          type: waitlistEvents.type,
+        })
+        .from(waitlistEvents)
+        .innerJoin(waitlistSubscribers, eq(waitlistSubscribers.id, waitlistEvents.subscriberId))
+        .where(
+          and(
+            inArray(waitlistEvents.type, ['subscribe', 'resubscribe']),
+            eq(waitlistEvents.source, 'website'),
+            sql`${waitlistEvents.occurredAt} >= ${start.toISOString()}::timestamptz`,
+            sql`${waitlistEvents.occurredAt} < ${end.toISOString()}::timestamptz`,
+          ),
+        )
+        .orderBy(waitlistEvents.occurredAt, waitlistEvents.id);
+      if (rows.length === 0) return { kind: 'skip', reason: 'no_signups' };
+      const cipher = new FieldCipher(config.FIELD_ENCRYPTION_KEYS);
+      const clock = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/Chicago',
+        hour: 'numeric',
+        minute: '2-digit',
+      });
+      const lines = rows.slice(0, WAITLIST_SUMMARY_MAX_LINES).map((r, i) => {
+        const email = cipher.decrypt(r.emailEnc, 'waitlist_subscribers.email');
+        const again = r.type === 'resubscribe' ? ', signed up again' : '';
+        const page = r.sourcePage ? `, from ${r.sourcePage}` : '';
+        return `${i + 1}. ${email}: ${clock.format(r.occurredAt)}${page}${again}`;
+      });
+      const [total] = await db
+        .select({ n: sql<number>`count(*)::int` })
+        .from(waitlistSubscribers)
+        .where(eq(waitlistSubscribers.status, 'subscribed'));
+      return {
+        kind: 'send',
+        to,
+        memberId: null,
+        email: renderWaitlistSummary({
+          day: longDate(day),
+          lines,
+          more: rows.length - lines.length,
+          total: total?.n ?? 0,
         }),
       };
     }
