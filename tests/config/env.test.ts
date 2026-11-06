@@ -42,6 +42,20 @@ describe('loadConfig', () => {
     expect(config.FIELD_ENCRYPTION_KEYS[0]!.version).toBe('1');
   });
 
+  it('WAITLIST_NOTICE_MODE: each (default), daily or off only (D87)', () => {
+    expect(loadConfig(valid()).WAITLIST_NOTICE_MODE).toBe('each');
+    expect(loadConfig({ ...valid(), WAITLIST_NOTICE_MODE: 'daily' }).WAITLIST_NOTICE_MODE).toBe(
+      'daily',
+    );
+    // A script or a person may type it capitalized: never a reason for the server not to start.
+    expect(loadConfig({ ...valid(), WAITLIST_NOTICE_MODE: ' Daily ' }).WAITLIST_NOTICE_MODE).toBe(
+      'daily',
+    );
+    expect(() => loadConfig({ ...valid(), WAITLIST_NOTICE_MODE: 'weekly' })).toThrow(
+      /WAITLIST_NOTICE_MODE/,
+    );
+  });
+
   it('treats empty values as missing and names them', () => {
     expect(() => loadConfig({ ...valid(), DATABASE_URL: '' })).toThrow(/DATABASE_URL is required/);
   });

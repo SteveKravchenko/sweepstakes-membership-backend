@@ -222,6 +222,16 @@ const envSchema = z
       .optional(),
     /** Who gets the notice of each waitlist sign-up (M3 decision 8). Unset = no notices. */
     WAITLIST_NOTICE_TO: z.string().trim().pipe(z.email('must be an email address')).optional(),
+    /**
+     * How the sign-up notices go out (Elena, D87): `each` = one email per sign-up (as before),
+     * `daily` = one summary email a day with the previous day's sign-ups (Central Time), `off`.
+     */
+    WAITLIST_NOTICE_MODE: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .pipe(z.enum(['each', 'daily', 'off']))
+      .default('each'),
   })
   .superRefine((env, ctx) => {
     if (env.APP_ENV === 'production' && !env.POSTMARK_SERVER_TOKEN) {

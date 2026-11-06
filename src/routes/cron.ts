@@ -18,7 +18,11 @@ import { paymentsOffStatus, reportPaymentsOff } from '../domain/billing/payments
 import { reconcile } from '../domain/billing/reconcile.js';
 import { loadBillingPolicy, runBilling } from '../domain/billing/renewals.js';
 import { processDueBillingEvents, sweepHeldCheckouts } from '../domain/billing/webhooks.js';
-import { processEmailJobs, queueRenewalReminders } from '../domain/email/worker.js';
+import {
+  processEmailJobs,
+  queueRenewalReminders,
+  queueWaitlistSummary,
+} from '../domain/email/worker.js';
 import { processEntryJobs, rearmAllEntries } from '../domain/entries/ledger.js';
 import { purgeCheckoutPayloads, purgeErasedMembers } from '../domain/admin/privacy.js';
 import { purgeRateLimits } from '../domain/security/rate-limit.js';
@@ -89,8 +93,10 @@ export function cronRoutes(deps: AppDeps): Hono {
     const reminders = deps.config.BILLING_RUN_ENABLED
       ? await queueRenewalReminders(deps.db, deps.clock.now())
       : 0;
+    // D87: sign-ups held back by daily mode, one email per earlier day, from 07:00 CT, once.
+    const waitlistSummaries = await queueWaitlistSummary(deps.db, deps.config, deps.clock.now());
     const emails = await processEmailJobs(emailDepsFrom(deps), { budgetMs: 40_000 });
-    return c.json({ ok: true, reminders, emails });
+    return c.json({ ok: true, reminders, waitlistSummaries, emails });
   });
 
   // Hourly: whatever is due (failed retries, anything a request left behind, the nightly backlog).

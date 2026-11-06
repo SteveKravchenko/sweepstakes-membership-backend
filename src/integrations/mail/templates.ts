@@ -231,6 +231,31 @@ export function renderVipConfirmed(m: {
   ]);
 }
 
+/**
+ * To the client, once a day instead of one email per sign-up (WAITLIST_NOTICE_MODE=daily, D87).
+ * The same email type as the single notice (it is the same notice, batched).
+ */
+export function renderWaitlistSummary(m: {
+  day: string;
+  lines: string[];
+  more: number;
+  total: number;
+}): RenderedEmail {
+  const count = m.lines.length + m.more;
+  return compose(
+    'waitlist_notice',
+    `Waitlist sign-ups on ${m.day}: ${count}`,
+    null,
+    [
+      `${count} new waitlist ${count === 1 ? 'sign-up' : 'sign-ups'} on ${m.day} (Central Time):`,
+      ...m.lines,
+      ...(m.more > 0 ? [`…and ${m.more} more, not listed here.`] : []),
+      `On the list now: ${m.total}.`,
+    ],
+    'Sent by the Voyage for Good website, once a day.',
+  );
+}
+
 /** To the client, one per website sign-up (agreed with Kirill; M3 decision 8). */
 export function renderWaitlistNotice(m: {
   email: string;
