@@ -84,34 +84,68 @@ export const MAX_EMAIL_ATTEMPTS = 14;
 const CLAIM_SECONDS = 120;
 /** Waitlist notices to the client per hour: a bot can't flood the inbox (one email per sign-up). */
 const WAITLIST_NOTICES_PER_HOUR = 30;
-/** The daily summary goes out from this CT time, for the day before (D87). */
+/** The daily summary goes out from this CT time, for earlier days (D87). */
 export const WAITLIST_SUMMARY_FROM = '07:00:00';
-/** Sign-ups listed by name in one summary; the rest are counted (the admin page has them all). */
+/** A day the cron missed is still summarized on one of the next mornings (review L1). */
+export const WAITLIST_SUMMARY_CATCH_UP_DAYS = 3;
+/** Sign-ups listed by name in one summary; the rest are counted. */
 const WAITLIST_SUMMARY_MAX_LINES = 300;
 
 /**
- * Daily mode (D87): queues yesterday's summary once (dedupe key per CT date), from 07:00 CT.
- * Called by the email cron every 5 minutes; does nothing in the other modes or without a
- * recipient. Returns the date queued, or null.
+ * Website sign-ups of one CT day that got no email of their own because daily mode was on
+ * (their notice job ended `skipped:mode_daily`). Only these go in a summary: a sign-up already
+ * notified on its own is never repeated, and none that daily mode held back is lost when the
+ * mode changes (review L2).
+ */
+function heldBackSignUps(day: string) {
+  const { start, end } = ctDayInterval(day);
+  return and(
+    inArray(waitlistEvents.type, ['subscribe', 'resubscribe']),
+    eq(waitlistEvents.source, 'website'),
+    sql`${waitlistEvents.occurredAt} >= ${start.toISOString()}::timestamptz`,
+    sql`${waitlistEvents.occurredAt} < ${end.toISOString()}::timestamptz`,
+    sql`exists (select 1 from app.outbox o
+      where o.dedupe_key = 'email.waitlist_notice:' || ${waitlistEvents.id}::text
+        and o.last_error = 'skipped:mode_daily')`,
+  );
+}
+
+/**
+ * D87: from 07:00 CT, queues one summary per earlier CT day (the last few, for a missed
+ * morning) that has sign-ups held back by daily mode; once per day (dedupe key per date).
+ * Runs in `each` mode too, so sign-ups held back before a switch still get their summary;
+ * never in `off` mode or without a recipient. Called by the email cron every 5 minutes.
+ * Returns the dates queued by this call.
  */
 export async function queueWaitlistSummary(
   db: Db,
   config: AppConfig,
   now: Date,
-): Promise<string | null> {
-  if (config.WAITLIST_NOTICE_MODE !== 'daily' || !config.WAITLIST_NOTICE_TO) return null;
+): Promise<string[]> {
+  if (config.WAITLIST_NOTICE_MODE === 'off' || !config.WAITLIST_NOTICE_TO) return [];
   const today = ctDate(now);
-  if (now < ctToInstant(today, WAITLIST_SUMMARY_FROM)) return null;
-  const day = addDays(today, -1);
-  await db
-    .insert(outbox)
-    .values({
-      type: 'email.waitlist_summary',
-      payload: { date: day },
-      dedupeKey: `email.waitlist_summary:${day}`,
-    })
-    .onConflictDoNothing();
-  return day;
+  if (now < ctToInstant(today, WAITLIST_SUMMARY_FROM)) return [];
+  const queued: string[] = [];
+  for (let back = WAITLIST_SUMMARY_CATCH_UP_DAYS; back >= 1; back -= 1) {
+    const day = addDays(today, -back);
+    const [held] = await db
+      .select({ id: waitlistEvents.id })
+      .from(waitlistEvents)
+      .where(heldBackSignUps(day))
+      .limit(1);
+    if (!held) continue;
+    const added = await db
+      .insert(outbox)
+      .values({
+        type: 'email.waitlist_summary',
+        payload: { date: day },
+        dedupeKey: `email.waitlist_summary:${day}`,
+      })
+      .onConflictDoNothing()
+      .returning({ id: outbox.id });
+    if (added.length > 0) queued.push(day);
+  }
+  return queued;
 }
 
 /** The wait before try `attempts + 1`, in seconds. */
@@ -412,7 +446,7 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
     case 'email.waitlist_notice': {
       const to = config.WAITLIST_NOTICE_TO;
       if (!to) return { kind: 'skip', reason: 'no_recipient' };
-      // Daily summary or off (D87): the sign-up is in tomorrow's summary / on the admin page.
+      // D87: daily = in the next morning's summary (this skip reason marks it); off = no email.
       if (config.WAITLIST_NOTICE_MODE !== 'each') {
         return { kind: 'skip', reason: `mode_${config.WAITLIST_NOTICE_MODE}` };
       }
@@ -472,11 +506,13 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
     case 'email.waitlist_summary': {
       const to = config.WAITLIST_NOTICE_TO;
       if (!to) return { kind: 'skip', reason: 'no_recipient' };
-      if (config.WAITLIST_NOTICE_MODE !== 'daily') return { kind: 'skip', reason: 'mode_changed' };
+      // `off` = no notices at all. In `each` a queued summary still goes: its sign-ups were held
+      // back by daily mode and got no email of their own (review L2).
+      if (config.WAITLIST_NOTICE_MODE === 'off') return { kind: 'skip', reason: 'mode_off' };
       const day = str(payload.date);
       if (!day || !isValidDate(day)) return { kind: 'skip', reason: 'bad_payload' };
-      const { start, end } = ctDayInterval(day);
-      // Website sign-ups of that CT day, as the single notices were (a deleted person is gone).
+      // A sign-up deleted on a privacy request since is gone from these tables: not listed.
+      const where = heldBackSignUps(day);
       const rows = await db
         .select({
           emailEnc: waitlistSubscribers.emailEnc,
@@ -486,28 +522,40 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
         })
         .from(waitlistEvents)
         .innerJoin(waitlistSubscribers, eq(waitlistSubscribers.id, waitlistEvents.subscriberId))
-        .where(
-          and(
-            inArray(waitlistEvents.type, ['subscribe', 'resubscribe']),
-            eq(waitlistEvents.source, 'website'),
-            sql`${waitlistEvents.occurredAt} >= ${start.toISOString()}::timestamptz`,
-            sql`${waitlistEvents.occurredAt} < ${end.toISOString()}::timestamptz`,
-          ),
-        )
-        .orderBy(waitlistEvents.occurredAt, waitlistEvents.id);
+        .where(where)
+        .orderBy(waitlistEvents.occurredAt, waitlistEvents.id)
+        .limit(WAITLIST_SUMMARY_MAX_LINES);
       if (rows.length === 0) return { kind: 'skip', reason: 'no_signups' };
+      const [count] = await db
+        .select({ n: sql<number>`count(*)::int` })
+        .from(waitlistEvents)
+        .innerJoin(waitlistSubscribers, eq(waitlistSubscribers.id, waitlistEvents.subscriberId))
+        .where(where);
       const cipher = new FieldCipher(config.FIELD_ENCRYPTION_KEYS);
       const clock = new Intl.DateTimeFormat('en-US', {
         timeZone: 'America/Chicago',
         hour: 'numeric',
         minute: '2-digit',
       });
-      const lines = rows.slice(0, WAITLIST_SUMMARY_MAX_LINES).map((r, i) => {
-        const email = cipher.decrypt(r.emailEnc, 'waitlist_subscribers.email');
+      let unreadable = 0;
+      const lines = rows.map((r, i) => {
+        let email = '(address unreadable)';
+        try {
+          email = cipher.decrypt(r.emailEnc, 'waitlist_subscribers.email');
+        } catch {
+          // One bad row must not hold back the whole day (review L3).
+          unreadable += 1;
+        }
         const again = r.type === 'resubscribe' ? ', signed up again' : '';
         const page = r.sourcePage ? `, from ${r.sourcePage}` : '';
         return `${i + 1}. ${email}: ${clock.format(r.occurredAt)}${page}${again}`;
       });
+      if (unreadable > 0) {
+        log.error('ALERT: waitlist addresses could not be decrypted for the daily summary', {
+          day,
+          unreadable,
+        });
+      }
       const [total] = await db
         .select({ n: sql<number>`count(*)::int` })
         .from(waitlistSubscribers)
@@ -519,7 +567,7 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
         email: renderWaitlistSummary({
           day: longDate(day),
           lines,
-          more: rows.length - lines.length,
+          more: Math.max(0, (count?.n ?? rows.length) - rows.length),
           total: total?.n ?? 0,
         }),
       };

@@ -47,6 +47,10 @@ describe('loadConfig', () => {
     expect(loadConfig({ ...valid(), WAITLIST_NOTICE_MODE: 'daily' }).WAITLIST_NOTICE_MODE).toBe(
       'daily',
     );
+    // A script or a person may type it capitalized: never a reason for the server not to start.
+    expect(loadConfig({ ...valid(), WAITLIST_NOTICE_MODE: ' Daily ' }).WAITLIST_NOTICE_MODE).toBe(
+      'daily',
+    );
     expect(() => loadConfig({ ...valid(), WAITLIST_NOTICE_MODE: 'weekly' })).toThrow(
       /WAITLIST_NOTICE_MODE/,
     );

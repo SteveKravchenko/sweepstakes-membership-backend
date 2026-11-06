@@ -226,7 +226,12 @@ const envSchema = z
      * How the sign-up notices go out (Elena, D87): `each` = one email per sign-up (as before),
      * `daily` = one summary email a day with the previous day's sign-ups (Central Time), `off`.
      */
-    WAITLIST_NOTICE_MODE: z.enum(['each', 'daily', 'off']).default('each'),
+    WAITLIST_NOTICE_MODE: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .pipe(z.enum(['each', 'daily', 'off']))
+      .default('each'),
   })
   .superRefine((env, ctx) => {
     if (env.APP_ENV === 'production' && !env.POSTMARK_SERVER_TOKEN) {

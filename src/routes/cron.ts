@@ -93,10 +93,10 @@ export function cronRoutes(deps: AppDeps): Hono {
     const reminders = deps.config.BILLING_RUN_ENABLED
       ? await queueRenewalReminders(deps.db, deps.clock.now())
       : 0;
-    // WAITLIST_NOTICE_MODE=daily (D87): yesterday's sign-ups in one email, from 07:00 CT, once.
-    const waitlistSummary = await queueWaitlistSummary(deps.db, deps.config, deps.clock.now());
+    // D87: sign-ups held back by daily mode, one email per earlier day, from 07:00 CT, once.
+    const waitlistSummaries = await queueWaitlistSummary(deps.db, deps.config, deps.clock.now());
     const emails = await processEmailJobs(emailDepsFrom(deps), { budgetMs: 40_000 });
-    return c.json({ ok: true, reminders, waitlistSummary, emails });
+    return c.json({ ok: true, reminders, waitlistSummaries, emails });
   });
 
   // Hourly: whatever is due (failed retries, anything a request left behind, the nightly backlog).

@@ -249,7 +249,7 @@ export function renderWaitlistSummary(m: {
     [
       `${count} new waitlist ${count === 1 ? 'sign-up' : 'sign-ups'} on ${m.day} (Central Time):`,
       ...m.lines,
-      ...(m.more > 0 ? [`…and ${m.more} more: see the admin page (Waitlist).`] : []),
+      ...(m.more > 0 ? [`…and ${m.more} more, not listed here.`] : []),
       `On the list now: ${m.total}.`,
     ],
     'Sent by the Voyage for Good website, once a day.',
