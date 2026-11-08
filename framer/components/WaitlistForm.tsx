@@ -34,6 +34,8 @@ interface Props extends ServerProps, StyleProps {
   buttonLabel?: string;
   successMessage?: string;
   layout?: 'row' | 'stacked';
+  appearance?: 'standard' | 'inset';
+  showLabel?: boolean;
   preview?: 'form' | 'success' | 'error';
 }
 
@@ -44,9 +46,29 @@ export default function WaitlistForm(props: Props) {
     buttonLabel = 'Join the waitlist',
     successMessage = "Thank you! You're on the list.",
     layout = 'row',
+    appearance = 'standard',
+    showLabel = true,
     preview = 'form',
   } = props;
   const s = makeStyles(props);
+  const inset = appearance === 'inset';
+  if (!showLabel) {
+    s.label = {
+      ...s.label,
+      position: 'absolute',
+      width: 1,
+      height: 1,
+      padding: 0,
+      overflow: 'hidden',
+      clipPath: 'inset(50%)',
+      whiteSpace: 'nowrap',
+    };
+    s.cell = { ...s.cell, gap: 0 };
+  }
+  if (inset) {
+    s.input = { ...s.input, background: 'transparent', borderColor: 'transparent' };
+    s.inputError = { ...s.input, borderColor: s.error };
+  }
   const base = useApiBase(props);
   const design = isDesignMode();
   const [email, setEmail] = useState('');
@@ -101,11 +123,26 @@ export default function WaitlistForm(props: Props) {
       method="post"
       onSubmit={(e) => void onSubmit(e)}
       noValidate
+      data-vfg-waitlist={inset ? 'inset' : undefined}
       style={{ ...s.root, position: 'relative' }}
     >
+      {inset ? (
+        <style>
+          {'[data-vfg-waitlist="inset"] input::placeholder { color: inherit; opacity: 0.72; }'}
+        </style>
+      ) : null}
       <div
         style={{
           ...s.row,
+          ...(inset
+            ? {
+                background: props.inputBackground,
+                padding: 4,
+                gap: 4,
+                borderRadius: props.radius ?? 0,
+                flexWrap: 'nowrap',
+              }
+            : {}),
           flexDirection: layout === 'row' ? 'row' : 'column',
           alignItems: layout === 'row' ? 'flex-start' : 'stretch',
         }}
@@ -125,7 +162,7 @@ export default function WaitlistForm(props: Props) {
           }}
           error={fieldError}
           // Same rule as the field box (VfgUi cell): a width floor, no 220px height when stacked.
-          style={{ flex: '1 1 0', minWidth: 'min(220px, 100%)' }}
+          style={{ flex: '1 1 0', minWidth: inset ? 'min(120px, 100%)' : 'min(220px, 100%)' }}
         />
         <Button
           s={s}
@@ -133,7 +170,14 @@ export default function WaitlistForm(props: Props) {
           label={buttonLabel}
           busy={submit.busy}
           busyLabel="Joining…"
-          style={layout === 'row' ? { alignSelf: 'flex-end' } : undefined}
+          style={
+            layout === 'row'
+              ? {
+                  alignSelf: inset ? 'flex-start' : 'flex-end',
+                  ...(inset ? { flexShrink: 0 } : {}),
+                }
+              : undefined
+          }
         />
       </div>
       <Honeypot value={honeypot} onChange={setHoneypot} />
@@ -143,6 +187,14 @@ export default function WaitlistForm(props: Props) {
 
 addPropertyControls(WaitlistForm, {
   ...serverControls,
+  appearance: {
+    type: ControlType.Enum,
+    title: 'Appearance',
+    options: ['standard', 'inset'],
+    optionTitles: ['Standard', 'Inset'],
+    defaultValue: 'standard',
+  },
+  showLabel: { type: ControlType.Boolean, title: 'Show label', defaultValue: true },
   label: { type: ControlType.String, title: 'Label', defaultValue: 'Email address' },
   placeholder: { type: ControlType.String, title: 'Placeholder', defaultValue: 'Enter your email' },
   buttonLabel: { type: ControlType.String, title: 'Button', defaultValue: 'Join the waitlist' },

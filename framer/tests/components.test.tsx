@@ -293,6 +293,15 @@ describe('property names never change (Kirill: renaming wipes the settings)', ()
     'radius',
     'gap',
     'inputHeight',
+    // Kirill's optional refinements (2026-11-07; off unless "Refined styling" is on).
+    'refinedStyle',
+    'headingFont',
+    'buttonFont',
+    'linkColor',
+    'sectionDividers',
+    'sectionRuleColor',
+    'sectionGap',
+    'noticeSurface',
   ];
   const SERVER = ['server', 'customServer'];
   const keys = (c: object) => Object.keys(propertyControlsOf(c) ?? {}).sort();
@@ -303,7 +312,16 @@ describe('property names never change (Kirill: renaming wipes the settings)', ()
     [
       'WaitlistForm',
       WaitlistForm,
-      ['label', 'placeholder', 'buttonLabel', 'successMessage', 'layout', 'preview'],
+      [
+        'label',
+        'placeholder',
+        'buttonLabel',
+        'successMessage',
+        'layout',
+        'preview',
+        'appearance',
+        'showLabel',
+      ],
     ],
     [
       'Checkout',
@@ -337,19 +355,27 @@ describe('property names never change (Kirill: renaming wipes the settings)', ()
     [
       'ManageSubscription',
       ManageSubscription,
-      ['loginPath', 'membershipPath', 'allowPlanChange', 'preview'],
+      ['loginPath', 'membershipPath', 'allowPlanChange', 'preview', 'presentation'],
     ],
-    ['CardUpdate', CardUpdate, ['loginPath', 'buttonLabel', 'preview']],
+    [
+      'CardUpdate',
+      CardUpdate,
+      ['loginPath', 'buttonLabel', 'preview', 'presentation', 'cardLogos'],
+    ],
     ['ProfileForm', ProfileForm, ['loginPath', 'buttonLabel']],
     ['ChangePassword', ChangePassword, ['loginPath', 'buttonLabel']],
-    ['BillingHistory', BillingHistory, ['show', 'loginPath', 'emptyText', 'dividerColor']],
+    [
+      'BillingHistory',
+      BillingHistory,
+      ['show', 'loginPath', 'emptyText', 'dividerColor', 'presentation'],
+    ],
     ['EntryHistory', EntryHistory, ['loginPath', 'showUpcoming', 'showRemoved', 'dividerColor']],
   ] as const)('%s', (_name, component, own) => {
     expect(keys(component)).toEqual(expected([...own]));
   });
 
   it('MemberSettings', () => {
-    expect(keys(MemberSettings)).toEqual(expected(['loginPath'], false));
+    expect(keys(MemberSettings)).toEqual(expected(['loginPath', 'showCanvasLabel'], false));
   });
 });
 

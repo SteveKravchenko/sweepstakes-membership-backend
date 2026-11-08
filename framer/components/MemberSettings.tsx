@@ -19,6 +19,7 @@ import {
 
 interface Props extends ServerProps {
   loginPath?: string;
+  showCanvasLabel?: boolean;
 }
 
 export default function MemberSettings(props: Props) {
@@ -30,7 +31,7 @@ export default function MemberSettings(props: Props) {
     if (!design && base) memberSettings.set({ base, loginPath });
   }, [design, base, loginPath]);
 
-  if (!design) return null;
+  if (!design || props.showCanvasLabel === false) return null;
   return (
     <div
       style={{
@@ -48,5 +49,6 @@ export default function MemberSettings(props: Props) {
 
 addPropertyControls(MemberSettings, {
   ...serverControls,
+  showCanvasLabel: { type: ControlType.Boolean, title: 'Canvas label', defaultValue: true },
   loginPath: { type: ControlType.String, title: 'Login page', defaultValue: '/login' },
 });

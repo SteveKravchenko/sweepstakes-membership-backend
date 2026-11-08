@@ -32,6 +32,7 @@ import {
 } from './VfgUi.tsx';
 
 interface Props extends ServerProps, StyleProps {
+  presentation?: 'standard' | 'editorial';
   show?: 'payments' | 'monthly';
   loginPath?: string;
   emptyText?: string;
@@ -132,15 +133,37 @@ export default function BillingHistory(props: Props) {
             justifyContent: 'space-between',
             alignItems: 'baseline',
             gap: s.gap,
-            padding: '12px 0',
+            padding: props.presentation === 'editorial' ? '22px 0' : '12px 0',
             borderBottom: `1px solid ${dividerColor}`,
           }}
         >
-          <span style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+          <span
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: props.presentation === 'editorial' ? 8 : 2,
+              minWidth: 0,
+            }}
+          >
             <span>{row.title}</span>
             {row.detail ? <span style={s.muted}>{row.detail}</span> : null}
           </span>
-          <span style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>{row.amount}</span>
+          <span
+            style={
+              props.presentation === 'editorial'
+                ? {
+                    ...s.heading,
+                    fontSize: 27,
+                    margin: 0,
+                    padding: 0,
+                    border: 0,
+                    whiteSpace: 'nowrap',
+                  }
+                : { fontWeight: 600, whiteSpace: 'nowrap' }
+            }
+          >
+            {row.amount}
+          </span>
         </li>
       ))}
     </ul>
@@ -149,6 +172,12 @@ export default function BillingHistory(props: Props) {
 
 addPropertyControls(BillingHistory, {
   ...serverControls,
+  presentation: {
+    type: ControlType.Enum,
+    title: 'Presentation',
+    options: ['standard', 'editorial'],
+    defaultValue: 'standard',
+  },
   show: {
     type: ControlType.Enum,
     title: 'Show',

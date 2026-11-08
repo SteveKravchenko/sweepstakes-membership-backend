@@ -50,6 +50,8 @@ import {
 } from './VfgUi.tsx';
 
 interface Props extends ServerProps, StyleProps {
+  presentation?: 'standard' | 'editorial';
+  cardLogos?: string;
   loginPath?: string;
   buttonLabel?: string;
   preview?: 'form' | 'updated' | 'declined';
@@ -186,7 +188,49 @@ export default function CardUpdate(props: Props) {
 
   return (
     <form method="post" onSubmit={(e) => void onSubmit(e)} noValidate style={s.root}>
-      {current ? <p style={s.muted}>Card on file: {current}</p> : null}
+      {current ? (
+        props.presentation === 'editorial' ? (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+              padding: '22px 24px',
+              background: props.buttonColor ?? '#1F3A2C',
+              color: props.buttonTextColor ?? '#EFE5D8',
+            }}
+          >
+            <span
+              style={{
+                fontSize: 10,
+                letterSpacing: '0.12em',
+                textTransform: 'uppercase',
+                opacity: 0.8,
+              }}
+            >
+              Card on file
+            </span>
+            <span style={{ ...s.heading, fontSize: 25, marginTop: 0, border: 0, padding: 0 }}>
+              {current}
+            </span>
+          </div>
+        ) : (
+          <p style={s.muted}>Card on file: {current}</p>
+        )
+      ) : null}
+      {props.cardLogos ? (
+        <img
+          src={props.cardLogos}
+          alt="Visa, Mastercard and Discover"
+          style={{
+            height: 22,
+            width: 'auto',
+            maxWidth: '100%',
+            alignSelf: 'flex-start',
+            objectFit: 'contain',
+          }}
+        />
+      ) : null}
       <TextInput
         s={s}
         label="Full name on card"
@@ -259,6 +303,13 @@ export default function CardUpdate(props: Props) {
 
 addPropertyControls(CardUpdate, {
   ...serverControls,
+  presentation: {
+    type: ControlType.Enum,
+    title: 'Presentation',
+    options: ['standard', 'editorial'],
+    defaultValue: 'standard',
+  },
+  cardLogos: { type: ControlType.Image, title: 'Card logos' },
   loginPath: { type: ControlType.String, title: 'Login page', defaultValue: '/login' },
   buttonLabel: { type: ControlType.String, title: 'Button', defaultValue: 'Update card' },
   preview: previewControl(['form', 'updated', 'declined'], ['Form', 'Updated', 'Declined']),
