@@ -663,14 +663,14 @@ export function readHashToken(hash: string): string | null {
 // ---------------------------------------------------------------------------
 
 /**
- * The checkbox wording, version v1 (Kirill's handoff). It must match the server's copy
+ * The checkbox wording, version v2 (Kirill's handoff; "Terms of Service" as the page is named, 2026-11-08). It must match the server's copy
  * (src/domain/checkout/consents.ts) word for word: the server stores its own text for the
  * version the page says it showed. New wording = a new version on both sides.
  */
-export const CONSENT_VERSION = 'v1';
+export const CONSENT_VERSION = 'v2';
 export const CONSENT_TEXTS = {
   termsRulesRefund:
-    'I agree to the Terms & Conditions, Official Rules, and Cancellation & Refund Policy',
+    'I agree to the Terms of Service, Official Rules, and Cancellation & Refund Policy',
   ageResidency: 'I confirm I am 21 or older and not a resident of New York or Florida',
   recurringAuth:
     'I authorize Voyage for Good LLC to charge my card on a recurring basis until I cancel',

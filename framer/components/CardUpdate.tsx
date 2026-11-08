@@ -50,9 +50,13 @@ import {
 } from './VfgUi.tsx';
 
 interface Props extends ServerProps, StyleProps {
+  presentation?: 'standard' | 'editorial';
+  cardLogos?: string;
   loginPath?: string;
   buttonLabel?: string;
-  preview?: 'form' | 'updated' | 'declined';
+  /** Closed until "Update card" is pressed, with Cancel to close it (K14). */
+  collapsed?: boolean;
+  preview?: 'form' | 'updated' | 'declined' | 'collapsed';
 }
 
 const LOST_ANSWER =
@@ -61,7 +65,12 @@ const LOST_ANSWER =
 const EMPTY: CardFields = { nameOnCard: '', cardNumber: '', expiry: '', cvc: '' };
 
 export default function CardUpdate(props: Props) {
-  const { loginPath = '/login', buttonLabel = 'Update card', preview = 'form' } = props;
+  const {
+    loginPath = '/login',
+    buttonLabel = 'Update card',
+    collapsed = true,
+    preview = 'form',
+  } = props;
   const s = makeStyles(props);
   const base = useApiBase(props);
   const design = isDesignMode();
@@ -72,6 +81,7 @@ export default function CardUpdate(props: Props) {
   const [message, setMessage] = useState<{ tone: Tone; text: string } | null>(null);
   const [needsEmail, setNeedsEmail] = useState(false);
   const [payNow, setPayNow] = useState(false);
+  const [open, setOpen] = useState(!collapsed);
   const submit = useOnce();
 
   const set = (field: CardField, value: string) => {
@@ -124,6 +134,7 @@ export default function CardUpdate(props: Props) {
         return;
       }
       setCard(EMPTY);
+      if (collapsed) setOpen(false);
       const note = afterFix(outcome.fix, outcome.subscription);
       const saved = `Your card is updated: ${cardLabel(outcome.card)}.`;
       setMessage(
@@ -175,6 +186,17 @@ export default function CardUpdate(props: Props) {
         : null
     : message;
 
+  // A missed payment needs a new card: the form opens by itself then.
+  const pastDue = loaded.state === 'ready' && Boolean(loaded.data.subscription?.pastDue);
+  const showForm = design ? preview !== 'collapsed' : open || pastDue || payNow || submit.busy;
+  const close = () => {
+    setOpen(false);
+    setCard(EMPTY);
+    setErrors({});
+    setMessage(null);
+    setNeedsEmail(false);
+  };
+
   if (!design && config.state === 'ready' && !config.data.authorizeNet) {
     // Payments are off on this server (before the merchant account, D68).
     return (
@@ -186,55 +208,101 @@ export default function CardUpdate(props: Props) {
 
   return (
     <form method="post" onSubmit={(e) => void onSubmit(e)} noValidate style={s.root}>
-      {current ? <p style={s.muted}>Card on file: {current}</p> : null}
-      <TextInput
-        s={s}
-        label="Full name on card"
-        name="nameOnCard"
-        value={card.nameOnCard}
-        onChange={(v) => set('nameOnCard', v)}
-        error={errors.nameOnCard}
-        autoComplete="cc-name"
-        maxLength={64}
-      />
-      <TextInput
-        s={s}
-        label="Card number"
-        name="cardNumber"
-        value={card.cardNumber}
-        onChange={(v) => set('cardNumber', formatCardNumber(v))}
-        error={errors.cardNumber}
-        autoComplete="cc-number"
-        inputMode="numeric"
-        placeholder="0000 0000 0000 0000"
-        maxLength={19}
-      />
-      <div style={s.row}>
-        <TextInput
-          s={s}
-          label="Expiration date"
-          name="expiry"
-          value={card.expiry}
-          onChange={(v) => set('expiry', formatExpiry(v))}
-          error={errors.expiry}
-          autoComplete="cc-exp"
-          inputMode="numeric"
-          placeholder="MM / YY"
-          maxLength={7}
+      {current ? (
+        props.presentation === 'editorial' ? (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+              padding: '22px 24px',
+              background: props.buttonColor ?? '#1F3A2C',
+              color: props.buttonTextColor ?? '#EFE5D8',
+            }}
+          >
+            <span
+              style={{
+                fontSize: 10,
+                letterSpacing: '0.12em',
+                textTransform: 'uppercase',
+                opacity: 0.8,
+              }}
+            >
+              Card on file
+            </span>
+            <span style={{ ...s.heading, fontSize: 25, marginTop: 0, border: 0, padding: 0 }}>
+              {current}
+            </span>
+          </div>
+        ) : (
+          <p style={s.muted}>Card on file: {current}</p>
+        )
+      ) : null}
+      {props.cardLogos ? (
+        <img
+          src={props.cardLogos}
+          alt="Visa, Mastercard and Discover"
+          style={{
+            height: 22,
+            width: 'auto',
+            maxWidth: '100%',
+            alignSelf: 'flex-start',
+            objectFit: 'contain',
+          }}
         />
-        <TextInput
-          s={s}
-          label="Security code"
-          name="cvc"
-          value={card.cvc}
-          onChange={(v) => set('cvc', v.replace(/\D/g, '').slice(0, 3))}
-          error={errors.cvc}
-          autoComplete="cc-csc"
-          inputMode="numeric"
-          placeholder="CVC"
-          maxLength={3}
-        />
-      </div>
+      ) : null}
+      {showForm ? (
+        <>
+          <TextInput
+            s={s}
+            label="Full name on card"
+            name="nameOnCard"
+            value={card.nameOnCard}
+            onChange={(v) => set('nameOnCard', v)}
+            error={errors.nameOnCard}
+            autoComplete="cc-name"
+            maxLength={64}
+          />
+          <TextInput
+            s={s}
+            label="Card number"
+            name="cardNumber"
+            value={card.cardNumber}
+            onChange={(v) => set('cardNumber', formatCardNumber(v))}
+            error={errors.cardNumber}
+            autoComplete="cc-number"
+            inputMode="numeric"
+            placeholder="0000 0000 0000 0000"
+            maxLength={19}
+          />
+          <div style={s.row}>
+            <TextInput
+              s={s}
+              label="Expiration date"
+              name="expiry"
+              value={card.expiry}
+              onChange={(v) => set('expiry', formatExpiry(v))}
+              error={errors.expiry}
+              autoComplete="cc-exp"
+              inputMode="numeric"
+              placeholder="MM / YY"
+              maxLength={7}
+            />
+            <TextInput
+              s={s}
+              label="Security code"
+              name="cvc"
+              value={card.cvc}
+              onChange={(v) => set('cvc', v.replace(/\D/g, '').slice(0, 3))}
+              error={errors.cvc}
+              autoComplete="cc-csc"
+              inputMode="numeric"
+              placeholder="CVC"
+              maxLength={3}
+            />
+          </div>
+        </>
+      ) : null}
       {needsEmail ? <ConfirmEmailNotice s={s} base={base} /> : null}
       {shownMessage ? (
         <Notice s={s} tone={shownMessage.tone}>
@@ -242,7 +310,23 @@ export default function CardUpdate(props: Props) {
         </Notice>
       ) : null}
       <div style={s.row}>
-        <Button s={s} type="submit" label={buttonLabel} busy={submit.busy} busyLabel="Saving…" />
+        {showForm ? (
+          <Button
+            key="save"
+            s={s}
+            type="submit"
+            label={buttonLabel}
+            busy={submit.busy}
+            busyLabel="Saving…"
+          />
+        ) : (
+          // A different key: React must not reuse this node as the submit button while the
+          // click is still being handled (it would submit the empty form, review M1).
+          <Button key="open" s={s} label={buttonLabel} onClick={() => setOpen(true)} />
+        )}
+        {showForm && collapsed && !pastDue && !submit.busy ? (
+          <Button s={s} secondary label="Cancel" onClick={close} />
+        ) : null}
         {payNow ? (
           <Button
             s={s}
@@ -259,8 +343,19 @@ export default function CardUpdate(props: Props) {
 
 addPropertyControls(CardUpdate, {
   ...serverControls,
+  presentation: {
+    type: ControlType.Enum,
+    title: 'Presentation',
+    options: ['standard', 'editorial'],
+    defaultValue: 'standard',
+  },
+  cardLogos: { type: ControlType.Image, title: 'Card logos' },
   loginPath: { type: ControlType.String, title: 'Login page', defaultValue: '/login' },
   buttonLabel: { type: ControlType.String, title: 'Button', defaultValue: 'Update card' },
-  preview: previewControl(['form', 'updated', 'declined'], ['Form', 'Updated', 'Declined']),
+  collapsed: { type: ControlType.Boolean, title: 'Start collapsed', defaultValue: true },
+  preview: previewControl(
+    ['form', 'updated', 'declined', 'collapsed'],
+    ['Form', 'Updated', 'Declined', 'Collapsed'],
+  ),
   ...styleControls,
 });

@@ -55,6 +55,7 @@ import {
 type Preview = 'active' | 'renewal_off' | 'past_due' | 'change_waiting' | 'none';
 
 interface Props extends ServerProps, StyleProps {
+  presentation?: 'standard' | 'editorial';
   loginPath?: string;
   membershipPath?: string;
   allowPlanChange?: boolean;
@@ -203,16 +204,90 @@ export default function ManageSubscription(props: Props) {
 
   return (
     <div style={s.root}>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-        <h3 style={s.heading}>{planLabel(sub.tierName, sub.billingPeriod)}</h3>
-        <p style={s.muted}>
-          {sub.price} / {periodWord} · {membershipStatusLabel(sub)}
-        </p>
-        {sub.nextBillingDate ? (
-          <p style={s.muted}>Next payment: {formatDate(sub.nextBillingDate)}</p>
-        ) : null}
-        <p style={s.muted}>Card: {cardLabel(sub.card)}</p>
-      </div>
+      {props.presentation === 'editorial' ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'flex-start',
+              gap: 16,
+              flexWrap: 'wrap',
+            }}
+          >
+            <h3 style={{ ...s.heading, marginTop: 0 }}>
+              {planLabel(sub.tierName, sub.billingPeriod)}
+            </h3>
+            <span
+              style={{
+                fontSize: 11,
+                letterSpacing: '0.06em',
+                textTransform: 'uppercase',
+                border: '1px solid currentColor',
+                padding: '6px 10px',
+                lineHeight: 1.3,
+              }}
+            >
+              {membershipStatusLabel(sub)}
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: 10 }}>
+            <span style={{ ...s.heading, marginTop: 0, fontSize: 48, lineHeight: 1 }}>
+              {sub.price}
+            </span>
+            <span style={{ ...s.muted, fontSize: 15 }}>/ {periodWord}</span>
+          </div>
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: 24,
+              paddingTop: 20,
+              borderTop: '1px solid currentColor',
+            }}
+          >
+            {sub.nextBillingDate ? (
+              <div style={{ flex: '1 1 160px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <span
+                  style={{
+                    ...s.muted,
+                    fontSize: 10,
+                    letterSpacing: '0.08em',
+                    textTransform: 'uppercase',
+                  }}
+                >
+                  Next payment
+                </span>
+                <span>{formatDate(sub.nextBillingDate)}</span>
+              </div>
+            ) : null}
+            <div style={{ flex: '1 1 160px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <span
+                style={{
+                  ...s.muted,
+                  fontSize: 10,
+                  letterSpacing: '0.08em',
+                  textTransform: 'uppercase',
+                }}
+              >
+                Payment method
+              </span>
+              <span>{cardLabel(sub.card)}</span>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <h3 style={s.heading}>{planLabel(sub.tierName, sub.billingPeriod)}</h3>
+          <p style={s.muted}>
+            {sub.price} / {periodWord} · {membershipStatusLabel(sub)}
+          </p>
+          {sub.nextBillingDate ? (
+            <p style={s.muted}>Next payment: {formatDate(sub.nextBillingDate)}</p>
+          ) : null}
+          <p style={s.muted}>Card: {cardLabel(sub.card)}</p>
+        </div>
+      )}
 
       {sub.pastDue ? (
         <Notice s={s} tone="error">
@@ -222,7 +297,23 @@ export default function ManageSubscription(props: Props) {
         </Notice>
       ) : null}
 
-      {sub.pendingChange ? (
+      {/* Status banners (K14): renewal off and an ended membership, besides the ones below. */}
+      {sub.status === 'active' && sub.cancelAtPeriodEnd && sub.selfService && !message ? (
+        <Notice s={s} tone="info">
+          {sub.accessUntil
+            ? `Renewal is off. Your membership stays active through ${formatLastDay(sub.accessUntil)}; you can turn renewal back on until then.`
+            : 'Renewal is off. You can turn it back on while your membership is active.'}
+        </Notice>
+      ) : null}
+      {!live && sub.status !== 'pending_review' ? (
+        <Notice s={s} tone="info">
+          {sub.status === 'canceled'
+            ? 'Your membership did not start: the first payment was not approved.'
+            : 'Your membership has ended.'}
+        </Notice>
+      ) : null}
+
+      {sub.pendingChange && live ? (
         <Notice s={s} tone="info">
           {sub.pendingChange.effectiveOn
             ? `From ${formatDate(sub.pendingChange.effectiveOn)}, your plan will be `
@@ -402,7 +493,12 @@ export default function ManageSubscription(props: Props) {
                 }
               />
             ) : (
-              <Button s={s} secondary label="Change plan" onClick={() => setMode('change')} />
+              <Button
+                s={s}
+                secondary={props.presentation !== 'editorial'}
+                label="Change plan"
+                onClick={() => setMode('change')}
+              />
             )
           ) : null}
           {renewing ? (
@@ -410,6 +506,16 @@ export default function ManageSubscription(props: Props) {
               s={s}
               secondary
               label="Turn off renewal"
+              style={
+                props.presentation === 'editorial'
+                  ? {
+                      borderColor: 'transparent',
+                      textDecoration: 'underline',
+                      textUnderlineOffset: '0.2em',
+                      padding: '0 8px',
+                    }
+                  : undefined
+              }
               onClick={() => setMode('confirm_off')}
             />
           ) : sub.status === 'active' && sub.cancelAtPeriodEnd ? (
@@ -440,6 +546,12 @@ export default function ManageSubscription(props: Props) {
 
 addPropertyControls(ManageSubscription, {
   ...serverControls,
+  presentation: {
+    type: ControlType.Enum,
+    title: 'Presentation',
+    options: ['standard', 'editorial'],
+    defaultValue: 'standard',
+  },
   loginPath: { type: ControlType.String, title: 'Login page', defaultValue: '/login' },
   membershipPath: { type: ControlType.String, title: 'Plans page', defaultValue: '/membership' },
   allowPlanChange: { type: ControlType.Boolean, title: 'Plan change', defaultValue: true },

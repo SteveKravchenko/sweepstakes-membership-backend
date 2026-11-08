@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import BillingHistory, { paymentRows } from '../components/BillingHistory.tsx';
 import CardUpdate from '../components/CardUpdate.tsx';
 import ChangePassword from '../components/ChangePassword.tsx';
-import Checkout from '../components/Checkout.tsx';
+import Checkout, { ENTRIES_NOTE } from '../components/Checkout.tsx';
 import { withPlanSummary } from '../components/CheckoutOverrides.tsx';
 import EntryHistory, { entryRows } from '../components/EntryHistory.tsx';
 import ForgotPassword from '../components/ForgotPassword.tsx';
@@ -65,6 +65,16 @@ describe('canvas states (placeholder data, no network)', () => {
     expect(t).toContain('No purchase necessary. See Official Rules for a free method of entry.');
     expect(t).toContain('Full name on card');
     expect(t).toContain('You are buying: Patron · Monthly: $25.00 / month');
+    // K14: the notes and the anchor Kirill's entry asterisks link to.
+    expect(t).toContain(
+      'Secure checkout. Your card details go straight to our payment processor, Authorize.Net.',
+    );
+    expect(t).toContain('it is your address of record for the membership and the sweepstakes');
+    expect(t).toContain(`${ENTRIES_NOTE} No purchase necessary.`);
+    expect(html(<Checkout />)).toMatch(/<p id="entries-note"/);
+    expect(text(html(<Checkout entriesNote="*A new drawing." />))).toContain(
+      '*A new drawing. No purchase necessary.',
+    );
   });
 
   it('Checkout: every state Kirill designs', () => {
@@ -140,7 +150,7 @@ describe('live page, first render (Framer pre-renders: no window/document during
       <LoginForm key="l" server="staging" />,
       <ForgotPassword key="f" server="staging" />,
       <ResetPassword key="r" server="staging" />,
-      <CardUpdate key="u" server="staging" />,
+      <CardUpdate key="u" server="staging" collapsed={false} />,
       <ChangePassword key="p" server="staging" />,
     ];
     for (const form of forms) {
@@ -156,6 +166,8 @@ describe('live page, first render (Framer pre-renders: no window/document during
 
   it('every component renders before its data arrives', () => {
     setRenderTarget('PREVIEW');
+    // Collapsed (the default, K14): no card field at all until "Update card" is pressed.
+    expect(html(<CardUpdate server="staging" />)).not.toMatch(/<input/);
     expect(text(html(<Checkout server="staging" />))).toContain('BECOME A MEMBER');
     expect(text(html(<WaitlistForm server="staging" />))).toContain('Join the waitlist');
     expect(html(<ResetPassword server="staging" />)).toMatch(/<button[^>]*disabled/);
@@ -293,6 +305,15 @@ describe('property names never change (Kirill: renaming wipes the settings)', ()
     'radius',
     'gap',
     'inputHeight',
+    // Kirill's optional refinements (2026-11-07; off unless "Refined styling" is on).
+    'refinedStyle',
+    'headingFont',
+    'buttonFont',
+    'linkColor',
+    'sectionDividers',
+    'sectionRuleColor',
+    'sectionGap',
+    'noticeSurface',
   ];
   const SERVER = ['server', 'customServer'];
   const keys = (c: object) => Object.keys(propertyControlsOf(c) ?? {}).sort();
@@ -303,7 +324,16 @@ describe('property names never change (Kirill: renaming wipes the settings)', ()
     [
       'WaitlistForm',
       WaitlistForm,
-      ['label', 'placeholder', 'buttonLabel', 'successMessage', 'layout', 'preview'],
+      [
+        'label',
+        'placeholder',
+        'buttonLabel',
+        'successMessage',
+        'layout',
+        'preview',
+        'appearance',
+        'showLabel',
+      ],
     ],
     [
       'Checkout',
@@ -325,6 +355,7 @@ describe('property names never change (Kirill: renaming wipes the settings)', ()
         'rulesPath',
         'refundPath',
         'preview',
+        'entriesNote',
       ],
     ],
     [
@@ -337,19 +368,27 @@ describe('property names never change (Kirill: renaming wipes the settings)', ()
     [
       'ManageSubscription',
       ManageSubscription,
-      ['loginPath', 'membershipPath', 'allowPlanChange', 'preview'],
+      ['loginPath', 'membershipPath', 'allowPlanChange', 'preview', 'presentation'],
     ],
-    ['CardUpdate', CardUpdate, ['loginPath', 'buttonLabel', 'preview']],
+    [
+      'CardUpdate',
+      CardUpdate,
+      ['loginPath', 'buttonLabel', 'preview', 'presentation', 'cardLogos', 'collapsed'],
+    ],
     ['ProfileForm', ProfileForm, ['loginPath', 'buttonLabel']],
     ['ChangePassword', ChangePassword, ['loginPath', 'buttonLabel']],
-    ['BillingHistory', BillingHistory, ['show', 'loginPath', 'emptyText', 'dividerColor']],
+    [
+      'BillingHistory',
+      BillingHistory,
+      ['show', 'loginPath', 'emptyText', 'dividerColor', 'presentation'],
+    ],
     ['EntryHistory', EntryHistory, ['loginPath', 'showUpcoming', 'showRemoved', 'dividerColor']],
   ] as const)('%s', (_name, component, own) => {
     expect(keys(component)).toEqual(expected([...own]));
   });
 
   it('MemberSettings', () => {
-    expect(keys(MemberSettings)).toEqual(expected(['loginPath'], false));
+    expect(keys(MemberSettings)).toEqual(expected(['loginPath', 'showCanvasLabel'], false));
   });
 });
 

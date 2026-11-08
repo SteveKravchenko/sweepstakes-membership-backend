@@ -95,6 +95,15 @@ export function useApiBase(props: ServerProps): string | null {
 }
 
 export interface StyleProps {
+  /** Optional visual refinements; legacy instances keep their existing appearance. */
+  refinedStyle?: boolean;
+  headingFont?: CSSProperties;
+  buttonFont?: CSSProperties;
+  linkColor?: string;
+  sectionDividers?: boolean;
+  sectionRuleColor?: string;
+  sectionGap?: number;
+  noticeSurface?: string;
   font?: CSSProperties;
   textColor?: string;
   labelColor?: string;
@@ -112,6 +121,54 @@ export interface StyleProps {
 
 /** Look and feel: Kirill matches the page design here (he never renames these properties). */
 export const styleControls: Record<string, ControlDescription> = {
+  refinedStyle: { type: ControlType.Boolean, title: 'Refined styling', defaultValue: false },
+  headingFont: {
+    type: ControlType.Font,
+    title: 'Headings',
+    controls: 'extended',
+    defaultFontType: 'serif',
+    hidden: (p) => !p.refinedStyle,
+  },
+  buttonFont: {
+    type: ControlType.Font,
+    title: 'Button type',
+    controls: 'extended',
+    defaultFontType: 'serif',
+    hidden: (p) => !p.refinedStyle,
+  },
+  linkColor: {
+    type: ControlType.Color,
+    title: 'Links',
+    defaultValue: '#674326',
+    hidden: (p) => !p.refinedStyle,
+  },
+  sectionDividers: {
+    type: ControlType.Boolean,
+    title: 'Section rules',
+    defaultValue: false,
+    hidden: (p) => !p.refinedStyle,
+  },
+  sectionRuleColor: {
+    type: ControlType.Color,
+    title: 'Rule color',
+    defaultValue: '#C8BDA9',
+    hidden: (p) => !p.refinedStyle || !p.sectionDividers,
+  },
+  sectionGap: {
+    type: ControlType.Number,
+    title: 'Section space',
+    defaultValue: 0,
+    min: 0,
+    max: 64,
+    unit: 'px',
+    hidden: (p) => !p.refinedStyle,
+  },
+  noticeSurface: {
+    type: ControlType.Color,
+    title: 'Notice fill',
+    defaultValue: '#EFE5D8',
+    hidden: (p) => !p.refinedStyle,
+  },
   font: {
     type: ControlType.Font,
     title: 'Font',
@@ -170,6 +227,9 @@ export type Tone = 'success' | 'info' | 'error';
 
 export function makeStyles(p: StyleProps): Styles {
   const font = p.font ?? { fontSize: 16 };
+  const refined = p.refinedStyle === true;
+  const headingFont = refined && p.headingFont ? p.headingFont : font;
+  const buttonFont = refined && p.buttonFont ? p.buttonFont : font;
   const text = p.textColor ?? '#1D2433';
   const error = p.errorColor ?? '#B42318';
   const success = p.successColor ?? '#027A48';
@@ -208,7 +268,7 @@ export function makeStyles(p: StyleProps): Styles {
     fieldError: { ...font, fontSize: '0.8125em', color: error, textAlign: 'left' },
     checkboxRow: { display: 'flex', alignItems: 'flex-start', gap: 10, textAlign: 'left' },
     button: {
-      ...font,
+      ...buttonFont,
       boxSizing: 'border-box',
       minHeight: height,
       padding: '0 24px',
@@ -216,11 +276,11 @@ export function makeStyles(p: StyleProps): Styles {
       borderRadius: radius,
       background: p.buttonColor ?? '#13294B',
       color: p.buttonTextColor ?? '#FFFFFF',
-      fontWeight: 600,
+      fontWeight: refined && p.buttonFont ? (p.buttonFont.fontWeight ?? 300) : 600,
       cursor: 'pointer',
     },
     secondaryButton: {
-      ...font,
+      ...buttonFont,
       boxSizing: 'border-box',
       minHeight: height,
       padding: '0 20px',
@@ -230,8 +290,26 @@ export function makeStyles(p: StyleProps): Styles {
       border: `1px solid ${p.buttonColor ?? '#13294B'}`,
       cursor: 'pointer',
     },
-    link: { color: 'inherit', textDecoration: 'underline' },
-    heading: { ...font, fontSize: '1.25em', fontWeight: 600, margin: 0, textAlign: 'left' },
+    link: {
+      color: refined ? (p.linkColor ?? 'inherit') : 'inherit',
+      textDecoration: 'underline',
+      ...(refined ? { textUnderlineOffset: '0.2em' } : {}),
+    },
+    heading: {
+      ...headingFont,
+      fontSize: refined && p.headingFont ? (p.headingFont.fontSize ?? '1.75em') : '1.25em',
+      fontWeight: refined && p.headingFont ? (p.headingFont.fontWeight ?? 300) : 600,
+      margin: 0,
+      textAlign: 'left',
+      ...(refined ? { marginTop: p.sectionGap ?? 0 } : {}),
+      ...(refined && p.sectionDividers
+        ? {
+            borderBottom: `1px solid ${p.sectionRuleColor ?? '#C8BDA9'}`,
+            paddingBottom: 14,
+            width: '100%',
+          }
+        : {}),
+    },
     muted: { ...font, fontSize: '0.875em', opacity: 0.75, margin: 0, textAlign: 'left' },
     notice: (tone) => ({
       ...font,
@@ -241,8 +319,15 @@ export function makeStyles(p: StyleProps): Styles {
       borderRadius: radius,
       textAlign: 'left',
       color: tone === 'error' ? error : tone === 'success' ? success : text,
-      background: tone === 'error' ? `${error}14` : tone === 'success' ? `${success}14` : '#F2F4F7',
-      border: `1px solid ${tone === 'error' ? error : tone === 'success' ? success : '#D0D5DD'}`,
+      background: refined
+        ? (p.noticeSurface ?? 'transparent')
+        : tone === 'error'
+          ? `${error}14`
+          : tone === 'success'
+            ? `${success}14`
+            : '#F2F4F7',
+      border: `1px solid ${tone === 'error' ? error : tone === 'success' ? success : refined ? (p.inputBorder ?? '#C8BDA9') : '#D0D5DD'}`,
+      ...(refined ? { padding: '16px 18px', lineHeight: 1.5 } : {}),
     }),
     error,
     gap,

@@ -268,6 +268,24 @@ describe('records and privacy (REQ-ELIG-3, REQ-SEC-1/5, REQ-CHK-2)', () => {
     ]);
   });
 
+  it('version v2 ("Terms of Service", 2026-11-08) is stored word for word; v1 stays accepted', async () => {
+    const base = checkoutBody();
+    const body = { ...base, consents: { ...base.consents, version: 'v2' } };
+    expect((await checkout(body, newKey())).status).toBe(201);
+    const consents = await rows<{ kind: string; text: string; text_version: string }>(
+      `select c.kind, c.text, c.text_version from app.consents c
+       join app.members m on m.id = c.member_id where m.email_normalized = $1 order by c.kind`,
+      [body.member.email.toLowerCase()],
+    );
+    expect(consents.map((c) => c.text_version)).toEqual(['v2', 'v2', 'v2']);
+    expect(consents.find((c) => c.kind === 'terms_rules_refund')!.text).toBe(
+      'I agree to the Terms of Service, Official Rules, and Cancellation & Refund Policy',
+    );
+    const other = checkoutBody();
+    const unknown = { ...other, consents: { ...other.consents, version: 'v9' } };
+    expect((await checkout(unknown, newKey())).status).toBe(400);
+  });
+
   it('encrypts DOB, phone and IP; never stores the nonce; clears the attempt payload', async () => {
     const body = checkoutBody({ nonce: 'test-nonce-must-not-be-stored' });
     await checkout(body, newKey(), '203.0.113.77');

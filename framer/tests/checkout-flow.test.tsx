@@ -6,7 +6,7 @@
  * proof of no charge (declined) does. Also: the plan pickers wait while pending, and every
  * copy of ResetPassword gets the token. Synthetic data only.
  */
-import type { ComponentType } from 'react';
+import type { ComponentType, CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,11 +14,22 @@ import CardUpdate from '../components/CardUpdate.tsx';
 import Checkout from '../components/Checkout.tsx';
 import EntryHistory from '../components/EntryHistory.tsx';
 import LoginForm from '../components/LoginForm.tsx';
+import ManageSubscription from '../components/ManageSubscription.tsx';
 import ProfileForm from '../components/ProfileForm.tsx';
-import { withPickPatron } from '../components/CheckoutOverrides.tsx';
+import {
+  PLAN_SUMMARY_VARIANTS,
+  withPickAnnual,
+  withPickPatron,
+  withPlanSummary,
+} from '../components/CheckoutOverrides.tsx';
 import ResetPassword from '../components/ResetPassword.tsx';
 import { LOCKED_NOTE, PENDING_STORAGE_KEY } from '../components/VfgCore.tsx';
-import { checkoutLocked, checkoutPlan } from '../components/VfgUi.tsx';
+import {
+  checkoutLocked,
+  checkoutPlan,
+  setMemberData,
+  SUBSCRIPTION_PATH,
+} from '../components/VfgUi.tsx';
 import { setRenderTarget } from './framer-stub.ts';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -87,6 +98,8 @@ let sent: { path: string; key: string | null; body: Record<string, unknown> }[] 
 let answers: (() => Response)[] = [];
 let accept: ({ ok: true } | { ok: false; code: string })[] = [];
 let nonce = 0;
+/** What GET /v1/me/subscription answers (default: no membership). */
+let subscriptionAnswer: unknown = { subscription: null };
 let dispatched = 0;
 let container: HTMLDivElement;
 let root: Root;
@@ -98,6 +111,7 @@ beforeEach(() => {
   sent = [];
   answers = [];
   accept = [];
+  subscriptionAnswer = { subscription: null };
   window.sessionStorage.clear();
   checkoutLocked.set(false);
   vi.stubGlobal(
@@ -113,7 +127,7 @@ beforeEach(() => {
       }
       if (url.pathname === '/v1/plans') return Promise.resolve(json(200, PLANS));
       if (url.pathname === '/v1/me/subscription') {
-        return Promise.resolve(json(200, { subscription: null }));
+        return Promise.resolve(json(200, subscriptionAnswer));
       }
       const headers = (init.headers ?? {}) as Record<string, string>;
       sent.push({
@@ -216,6 +230,15 @@ async function fill(email = 'flow.buyer@example.com') {
 }
 
 /** One press of BECOME A MEMBER, then time passes (the automatic retries wait up to 29 s). */
+async function clickButton(label: string) {
+  const button = [...container.querySelectorAll('button')].find((b) => b.textContent === label);
+  if (!button) throw new Error(`no button "${label}"`);
+  await act(async () => {
+    button.click();
+    await Promise.resolve();
+  });
+}
+
 async function press() {
   await act(async () => {
     container
@@ -332,9 +355,248 @@ describe('Checkout: never charged twice', () => {
   });
 });
 
+describe('plan buttons and the Plan Summary on the live page (K14)', () => {
+  const Chip = (p: Record<string, unknown>) => (
+    <div
+      role={p.role as string}
+      tabIndex={p.tabIndex as number}
+      aria-pressed={p['aria-pressed'] as boolean}
+      aria-disabled={p['aria-disabled'] as boolean | undefined}
+      style={p.style as CSSProperties}
+      onClick={p.onClick as () => void}
+      onKeyDown={p.onKeyDown as (e: ReactKeyboardEvent) => void}
+    >
+      chip
+    </div>
+  );
+  const key = async (el: HTMLElement, k: string) =>
+    act(async () => {
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true }));
+      await Promise.resolve();
+    });
+
+  it('the chosen one at full strength, the others dimmed; Enter and Space choose; disabled during a purchase', async () => {
+    const Patron = withPickPatron(Chip as ComponentType<Record<string, unknown>>);
+    const Annual = withPickAnnual(Chip as ComponentType<Record<string, unknown>>);
+    // The buttons read the plan from the address on load (K4): start from a known one.
+    window.history.replaceState(null, '', '/checkout?tier=explorer&period=monthly');
+    checkoutLocked.set(false);
+    checkoutPlan.set({ tier: 'explorer', period: 'monthly' });
+    await mount(
+      <>
+        <Patron />
+        <Annual />
+      </>,
+    );
+    const [patron, annual] = [...container.querySelectorAll('[role="button"]')] as HTMLElement[];
+    expect(patron!.getAttribute('aria-pressed')).toBe('false');
+    expect(patron!.style.opacity).toBe('0.6');
+    expect(patron!.tabIndex).toBe(0);
+    await key(patron!, 'Enter');
+    expect(checkoutPlan.get()).toEqual({ tier: 'patron', period: 'monthly' });
+    expect(patron!.getAttribute('aria-pressed')).toBe('true');
+    expect(patron!.style.opacity).toBe('1');
+    await key(annual!, ' ');
+    expect(checkoutPlan.get()).toEqual({ tier: 'patron', period: 'annual' });
+    await key(annual!, 'a'); // other keys do nothing
+    await act(async () => {
+      checkoutLocked.set(true);
+      await Promise.resolve();
+    });
+    expect(patron!.getAttribute('aria-disabled')).toBe('true');
+    expect(patron!.style.opacity).toBe('0.4');
+    expect(patron!.tabIndex).toBe(-1);
+    checkoutPlan.set({ tier: 'explorer', period: 'monthly' });
+    await key(patron!, 'Enter');
+    expect(checkoutPlan.get().tier).toBe('explorer');
+    checkoutLocked.set(false);
+  });
+
+  it('the Plan Summary gets Kirill\x27s exact variant names, with a middle dot', async () => {
+    expect(Object.values(PLAN_SUMMARY_VARIANTS).flatMap((v) => [v.monthly, v.annual])).toEqual([
+      'Explorer · Monthly',
+      'Explorer · Annual',
+      'Patron · Monthly',
+      'Patron · Annual',
+      'Ambassador · Monthly',
+      'Ambassador · Annual',
+    ]);
+    const Summary = (p: Record<string, unknown>) => <span data-v={String(p.variant)} />;
+    const Wrapped = withPlanSummary(Summary as ComponentType<Record<string, unknown>>);
+    // As from the membership page's link (K4).
+    window.history.replaceState(null, '', '/checkout?tier=ambassador&period=annual');
+    await mount(<Wrapped variant="Explorer · Monthly" />);
+    expect(container.querySelector('span')!.getAttribute('data-v')).toBe('Ambassador · Annual');
+  });
+});
+
+describe('CardUpdate collapsed until opened (K14)', () => {
+  it('"Update card" opens the form; Cancel closes it and clears what was typed', async () => {
+    await mount(<CardUpdate server="custom" customServer={API} />);
+    expect(container.querySelector('input')).toBeNull();
+    await clickButton('Update card');
+    await type('cardNumber', '4111111111111111');
+    expect(container.querySelector('[data-field="cardNumber"]')).not.toBeNull();
+    await clickButton('Cancel');
+    expect(container.querySelector('input')).toBeNull();
+    await clickButton('Update card');
+    expect((container.querySelector('[data-field="cardNumber"]') as HTMLInputElement).value).toBe(
+      '',
+    );
+    expect(sent.some((r) => r.path === '/v1/me/payment-method')).toBe(false);
+  });
+
+  it('the opener is never reused as the submit button (review M1): opening flags no field', async () => {
+    await mount(<CardUpdate server="custom" customServer={API} />);
+    const opener = [...container.querySelectorAll('button')].find(
+      (b) => b.textContent === 'Update card',
+    )!;
+    await clickButton('Update card');
+    const submit = container.querySelector('button[type="submit"]');
+    expect(submit).not.toBeNull();
+    expect(submit).not.toBe(opener);
+    expect(container.querySelectorAll('[aria-invalid="true"]')).toHaveLength(0);
+  });
+
+  it('with Start collapsed off the form stays open after an update (review L1)', async () => {
+    await mount(<CardUpdate server="custom" customServer={API} collapsed={false} />);
+    await fillCard();
+    answers.push(() =>
+      json(200, { card: { brand: 'Visa', last4: '4242' }, fix: null, subscription: null }),
+    );
+    await press();
+    expect(container.querySelector('[data-field="cardNumber"]')).not.toBeNull();
+    expect(page()).toContain('Your card is updated: Visa ending 4242.');
+  });
+
+  it('a missed payment opens the form by itself, without Cancel', async () => {
+    setMemberData(API, SUBSCRIPTION_PATH, {
+      subscription: {
+        membershipId: '00000000-0000-4000-8000-000000000002',
+        status: 'past_due',
+        tierCode: 'patron',
+        tierName: 'Patron',
+        billingPeriod: 'monthly',
+        price: '$25.00',
+        priceCents: 2500,
+        cancelAtPeriodEnd: false,
+        accessUntil: null,
+        nextBillingDate: '2027-05-10',
+        pastDue: { dueDate: '2027-05-10', fixBefore: '2027-05-18T05:00:00.000Z' },
+        pendingChange: null,
+        card: { brand: 'Visa', last4: '1111' },
+        selfService: true,
+      },
+    });
+    await mount(<CardUpdate server="custom" customServer={API} />);
+    expect(container.querySelector('[data-field="cardNumber"]')).not.toBeNull();
+    expect([...container.querySelectorAll('button')].some((b) => b.textContent === 'Cancel')).toBe(
+      false,
+    );
+  });
+
+  it('after a successful update it closes again and shows the new card', async () => {
+    await mount(<CardUpdate server="custom" customServer={API} />);
+    await clickButton('Update card');
+    await fillCard();
+    answers.push(() =>
+      json(200, { card: { brand: 'Visa', last4: '4242' }, fix: null, subscription: null }),
+    );
+    await press();
+    expect(container.querySelector('input')).toBeNull();
+    expect(page()).toContain('Your card is updated: Visa ending 4242.');
+  });
+});
+
+describe('membership status banners (K14)', () => {
+  const membership = (over: Record<string, unknown>) => ({
+    subscription: {
+      membershipId: '00000000-0000-4000-8000-000000000001',
+      status: 'active',
+      tierCode: 'patron',
+      tierName: 'Patron',
+      billingPeriod: 'monthly',
+      price: '$25.00',
+      priceCents: 2500,
+      cancelAtPeriodEnd: false,
+      accessUntil: null,
+      nextBillingDate: '2027-05-10',
+      pastDue: null,
+      pendingChange: null,
+      card: { brand: 'Visa', last4: '1111' },
+      selfService: true,
+      ...over,
+    },
+  });
+
+  it('renewal off: active through the last paid day, can be turned back on', async () => {
+    setMemberData(
+      API,
+      SUBSCRIPTION_PATH,
+      membership({
+        cancelAtPeriodEnd: true,
+        accessUntil: '2027-05-10T05:00:00.000Z',
+        nextBillingDate: null,
+      }),
+    );
+    await mount(<ManageSubscription server="custom" customServer={API} />);
+    expect(page()).toContain(
+      'Renewal is off. Your membership stays active through May 9, 2027; you can turn renewal back on until then.',
+    );
+  });
+
+  it('no renewal banner without self-service; a refused first payment did not start; no plan change on an ended membership', async () => {
+    setMemberData(
+      API,
+      SUBSCRIPTION_PATH,
+      membership({
+        cancelAtPeriodEnd: true,
+        accessUntil: '2027-05-10T05:00:00.000Z',
+        selfService: false,
+      }),
+    );
+    await mount(<ManageSubscription server="custom" customServer={API} />);
+    expect(page()).not.toContain('Renewal is off');
+    setMemberData(
+      API,
+      SUBSCRIPTION_PATH,
+      membership({ status: 'canceled', nextBillingDate: null }),
+    );
+    await settle();
+    expect(page()).toContain('Your membership did not start: the first payment was not approved.');
+    expect(page()).not.toContain('has ended');
+    setMemberData(
+      API,
+      SUBSCRIPTION_PATH,
+      membership({
+        status: 'terminated',
+        pendingChange: {
+          tierCode: 'ambassador',
+          tierName: 'Ambassador',
+          billingPeriod: 'annual',
+          priceCents: 50000,
+          effectiveOn: null,
+        },
+      }),
+    );
+    await settle();
+    expect(page()).toContain('Your membership has ended.');
+    expect(page()).not.toContain('your plan will be');
+  });
+
+  it('an ended membership says so, with the way back', async () => {
+    setMemberData(API, SUBSCRIPTION_PATH, membership({ status: 'expired', nextBillingDate: null }));
+    await mount(<ManageSubscription server="custom" customServer={API} />);
+    expect(page()).toContain('Your membership has ended.');
+    expect(page()).toContain('Become a member again');
+    expect(page()).not.toContain('Renewal is off');
+  });
+});
+
 describe('CardUpdate sends the name on the card (K10)', () => {
   it('the trimmed name goes with the token to PUT /v1/me/payment-method', async () => {
     await mount(<CardUpdate server="custom" customServer={API} />);
+    await clickButton('Update card'); // collapsed until opened (K14)
     await fillCard();
     await type('nameOnCard', '  Kay Cardholder ');
     answers.push(() =>

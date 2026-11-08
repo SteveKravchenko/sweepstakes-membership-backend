@@ -107,9 +107,9 @@ describe('copies of server rules stay identical (no drift)', () => {
   it('checkbox wording and version match the server text it stores (REQ-ELIG-3)', () => {
     expect(CONSENT_VERSION).toBe(CURRENT_CONSENT_VERSION);
     expect(CONSENT_TEXTS).toEqual({
-      termsRulesRefund: SERVER_CONSENTS.v1!.terms_rules_refund,
-      ageResidency: SERVER_CONSENTS.v1!.age_residency,
-      recurringAuth: SERVER_CONSENTS.v1!.recurring_auth,
+      termsRulesRefund: SERVER_CONSENTS[CURRENT_CONSENT_VERSION]!.terms_rules_refund,
+      ageResidency: SERVER_CONSENTS[CURRENT_CONSENT_VERSION]!.age_residency,
+      recurringAuth: SERVER_CONSENTS[CURRENT_CONSENT_VERSION]!.recurring_auth,
     });
   });
 
@@ -145,7 +145,7 @@ describe('copies of server rules stay identical (no drift)', () => {
       phone: '+15125550142',
     });
     expect(body.consents).toEqual({
-      version: 'v1',
+      version: CURRENT_CONSENT_VERSION,
       termsRulesRefund: true,
       ageResidency: true,
       recurringAuth: true,
