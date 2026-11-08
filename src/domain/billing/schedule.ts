@@ -74,7 +74,11 @@ export function billingDay(instant: Date): string {
   return ctDate(instant);
 }
 
-/** Shown on the card statement / in the Merchant Interface. */
+/**
+ * Shown on the card statement / in the Merchant Interface. Only letters, digits, spaces and
+ * . , - _ / : the Merchant Interface's refund form refuses any other character in the
+ * description it copies from the charge (M4 run: "(monthly)" blocked a refund).
+ */
 export function planName(tier: { name: string }, period: BillingPeriod): string {
-  return `Voyage for Good ${tier.name} (${period})`;
+  return `Voyage for Good ${tier.name} ${period}`.replace(/[^A-Za-z0-9 .,_/-]/g, '');
 }

@@ -32,7 +32,7 @@ import {
   runBilling,
   type BillingDeps,
 } from '../../src/domain/billing/renewals';
-import { dueDate, nextRenewal } from '../../src/domain/billing/schedule';
+import { dueDate, nextRenewal, planName } from '../../src/domain/billing/schedule';
 import { handOverToBackend, listArbMemberships } from '../../src/domain/billing/transition';
 import { computeEntries } from '../../src/domain/entries/engine';
 import { loadBillingFacts } from '../../src/domain/entries/facts';
@@ -201,6 +201,19 @@ describe('billing dates (D46)', () => {
       billingCyclesPaid: 1,
       nextBillingDate: '2028-06-30',
     });
+  });
+});
+
+describe('the description sent to Authorize.Net', () => {
+  it('uses only characters the Merchant Interface refund form accepts', () => {
+    expect(planName({ name: 'Patron' }, 'monthly')).toBe('Voyage for Good Patron monthly');
+    expect(planName({ name: 'Ambassador' }, 'annual')).toBe('Voyage for Good Ambassador annual');
+    expect(planName({ name: 'Explorer (VIP) & co' }, 'monthly')).toBe(
+      'Voyage for Good Explorer VIP  co monthly',
+    );
+    for (const name of ['Explorer', 'Patron', 'Ambassador']) {
+      expect(`${planName({ name }, 'monthly')} renewal 2027-05-01`).toMatch(/^[A-Za-z0-9 .,_/-]+$/);
+    }
   });
 });
 
