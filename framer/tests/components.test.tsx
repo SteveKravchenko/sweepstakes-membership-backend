@@ -140,7 +140,7 @@ describe('live page, first render (Framer pre-renders: no window/document during
       <LoginForm key="l" server="staging" />,
       <ForgotPassword key="f" server="staging" />,
       <ResetPassword key="r" server="staging" />,
-      <CardUpdate key="u" server="staging" />,
+      <CardUpdate key="u" server="staging" collapsed={false} />,
       <ChangePassword key="p" server="staging" />,
     ];
     for (const form of forms) {
@@ -156,6 +156,8 @@ describe('live page, first render (Framer pre-renders: no window/document during
 
   it('every component renders before its data arrives', () => {
     setRenderTarget('PREVIEW');
+    // Collapsed (the default, K14): no card field at all until "Update card" is pressed.
+    expect(html(<CardUpdate server="staging" />)).not.toMatch(/<input/);
     expect(text(html(<Checkout server="staging" />))).toContain('BECOME A MEMBER');
     expect(text(html(<WaitlistForm server="staging" />))).toContain('Join the waitlist');
     expect(html(<ResetPassword server="staging" />)).toMatch(/<button[^>]*disabled/);
@@ -361,7 +363,7 @@ describe('property names never change (Kirill: renaming wipes the settings)', ()
     [
       'CardUpdate',
       CardUpdate,
-      ['loginPath', 'buttonLabel', 'preview', 'presentation', 'cardLogos'],
+      ['loginPath', 'buttonLabel', 'preview', 'presentation', 'cardLogos', 'collapsed'],
     ],
     ['ProfileForm', ProfileForm, ['loginPath', 'buttonLabel']],
     ['ChangePassword', ChangePassword, ['loginPath', 'buttonLabel']],
