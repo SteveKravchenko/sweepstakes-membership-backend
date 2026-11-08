@@ -10,6 +10,7 @@ import type { ComponentType, CSSProperties, KeyboardEvent as ReactKeyboardEvent 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import BillingHistory from '../components/BillingHistory.tsx';
 import CardUpdate from '../components/CardUpdate.tsx';
 import Checkout from '../components/Checkout.tsx';
 import EntryHistory from '../components/EntryHistory.tsx';
@@ -100,6 +101,8 @@ let accept: ({ ok: true } | { ok: false; code: string })[] = [];
 let nonce = 0;
 /** What GET /v1/me/subscription answers (default: no membership). */
 let subscriptionAnswer: unknown = { subscription: null };
+/** What GET /v1/me/payments answers (default: no payments). */
+let paymentsAnswer: unknown = { payments: [] };
 let dispatched = 0;
 let container: HTMLDivElement;
 let root: Root;
@@ -112,6 +115,7 @@ beforeEach(() => {
   answers = [];
   accept = [];
   subscriptionAnswer = { subscription: null };
+  paymentsAnswer = { payments: [] };
   window.sessionStorage.clear();
   checkoutLocked.set(false);
   vi.stubGlobal(
@@ -129,6 +133,7 @@ beforeEach(() => {
       if (url.pathname === '/v1/me/subscription') {
         return Promise.resolve(json(200, subscriptionAnswer));
       }
+      if (url.pathname === '/v1/me/payments') return Promise.resolve(json(200, paymentsAnswer));
       const headers = (init.headers ?? {}) as Record<string, string>;
       sent.push({
         path: url.pathname,
@@ -505,6 +510,42 @@ describe('CardUpdate collapsed until opened (K14)', () => {
     await press();
     expect(container.querySelector('input')).toBeNull();
     expect(page()).toContain('Your card is updated: Visa ending 4242.');
+  });
+});
+
+describe('the payment history follows a card update at once (M4 run, day 1)', () => {
+  it('a missed payment paid by a new card shows in BillingHistory without a page reload', async () => {
+    const declined = {
+      date: '2027-05-10',
+      kind: 'recurring',
+      status: 'declined',
+      amountCents: 2500,
+      amount: '$25.00',
+      tierCode: 'patron',
+      tierName: 'Patron',
+      billingPeriod: 'monthly',
+      periodStart: null,
+      periodEnd: null,
+    };
+    paymentsAnswer = { payments: [declined] };
+    await mount(
+      <>
+        <CardUpdate server="custom" customServer={API} collapsed={false} />
+        <BillingHistory server="custom" customServer={API} />
+      </>,
+    );
+    expect(page()).toContain('Renewal');
+    expect(page()).not.toContain('Missed payment');
+    paymentsAnswer = {
+      payments: [{ ...declined, kind: 'recovery', status: 'completed' }, declined],
+    };
+    await fillCard();
+    answers.push(() =>
+      json(200, { card: { brand: 'Visa', last4: '4242' }, fix: 'paid', subscription: null }),
+    );
+    await press();
+    expect(page()).toContain('The missed payment went through.');
+    expect(page()).toContain('Missed payment');
   });
 });
 
