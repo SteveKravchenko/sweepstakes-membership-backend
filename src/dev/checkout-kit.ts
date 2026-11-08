@@ -65,7 +65,7 @@ Billing ZIP <b>46282</b> = decline. Never enter real card or personal data.</p>
   <label>Exp. year (YYYY) <input id="expYear" value="2030" maxlength="4"></label>
   <label>CVV <input id="cardCode" value="123" maxlength="4" autocomplete="off"></label>
 </fieldset>
-<fieldset><legend>Checkboxes (text version v1)</legend>
+<fieldset><legend>Checkboxes (text version v2)</legend>
   <label><input type="checkbox" id="c1"> Terms, Official Rules, Refund Policy</label>
   <label><input type="checkbox" id="c2"> 21 or older, not NY or FL</label>
   <label><input type="checkbox" id="c3"> Recurring billing authorization</label>
@@ -201,7 +201,7 @@ Open the link in it: it brings you back here with the token filled in. &ldquo;Fo
         tier: $('tier').value, period: $('period').value,
         member: ['email','firstName','lastName','dob','phone','addressLine1','city','state','zip']
           .reduce((m, f) => ({ ...m, [f]: $(f).value }), {}),
-        consents: { version: 'v1', termsRulesRefund: $('c1').checked, ageResidency: $('c2').checked, recurringAuth: $('c3').checked },
+        consents: { version: 'v2', termsRulesRefund: $('c1').checked, ageResidency: $('c2').checked, recurringAuth: $('c3').checked },
         payment: { opaqueData: response.opaqueData, ...($('cardName').value.trim() ? { nameOnCard: $('cardName').value.trim() } : {}) },
       };
       const res = await fetch('/v1/checkout', {

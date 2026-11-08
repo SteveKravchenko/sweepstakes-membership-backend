@@ -472,8 +472,8 @@ export default function Checkout(props: Props) {
           })}
         </div>
         <p style={s.muted}>
-          Use your card&apos;s billing address. It is also your address of record for the membership
-          and the sweepstakes.
+          Your home address: it is your address of record for the membership and the sweepstakes,
+          and it is sent with your card payment.
         </p>
       </Section>
 

@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import BillingHistory, { paymentRows } from '../components/BillingHistory.tsx';
 import CardUpdate from '../components/CardUpdate.tsx';
 import ChangePassword from '../components/ChangePassword.tsx';
-import Checkout from '../components/Checkout.tsx';
+import Checkout, { ENTRIES_NOTE } from '../components/Checkout.tsx';
 import { withPlanSummary } from '../components/CheckoutOverrides.tsx';
 import EntryHistory, { entryRows } from '../components/EntryHistory.tsx';
 import ForgotPassword from '../components/ForgotPassword.tsx';
@@ -65,6 +65,16 @@ describe('canvas states (placeholder data, no network)', () => {
     expect(t).toContain('No purchase necessary. See Official Rules for a free method of entry.');
     expect(t).toContain('Full name on card');
     expect(t).toContain('You are buying: Patron · Monthly: $25.00 / month');
+    // K14: the notes and the anchor Kirill's entry asterisks link to.
+    expect(t).toContain(
+      'Secure checkout. Your card details go straight to our payment processor, Authorize.Net.',
+    );
+    expect(t).toContain('it is your address of record for the membership and the sweepstakes');
+    expect(t).toContain(`${ENTRIES_NOTE} No purchase necessary.`);
+    expect(html(<Checkout />)).toMatch(/<p id="entries-note"/);
+    expect(text(html(<Checkout entriesNote="*A new drawing." />))).toContain(
+      '*A new drawing. No purchase necessary.',
+    );
   });
 
   it('Checkout: every state Kirill designs', () => {

@@ -298,7 +298,7 @@ export default function ManageSubscription(props: Props) {
       ) : null}
 
       {/* Status banners (K14): renewal off and an ended membership, besides the ones below. */}
-      {sub.status === 'active' && sub.cancelAtPeriodEnd ? (
+      {sub.status === 'active' && sub.cancelAtPeriodEnd && sub.selfService && !message ? (
         <Notice s={s} tone="info">
           {sub.accessUntil
             ? `Renewal is off. Your membership stays active through ${formatLastDay(sub.accessUntil)}; you can turn renewal back on until then.`
@@ -307,11 +307,13 @@ export default function ManageSubscription(props: Props) {
       ) : null}
       {!live && sub.status !== 'pending_review' ? (
         <Notice s={s} tone="info">
-          Your membership has ended.
+          {sub.status === 'canceled'
+            ? 'Your membership did not start: the first payment was not approved.'
+            : 'Your membership has ended.'}
         </Notice>
       ) : null}
 
-      {sub.pendingChange ? (
+      {sub.pendingChange && live ? (
         <Notice s={s} tone="info">
           {sub.pendingChange.effectiveOn
             ? `From ${formatDate(sub.pendingChange.effectiveOn)}, your plan will be `

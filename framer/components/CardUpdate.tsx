@@ -134,7 +134,7 @@ export default function CardUpdate(props: Props) {
         return;
       }
       setCard(EMPTY);
-      setOpen(false);
+      if (collapsed) setOpen(false);
       const note = afterFix(outcome.fix, outcome.subscription);
       const saved = `Your card is updated: ${cardLabel(outcome.card)}.`;
       setMessage(
@@ -311,9 +311,18 @@ export default function CardUpdate(props: Props) {
       ) : null}
       <div style={s.row}>
         {showForm ? (
-          <Button s={s} type="submit" label={buttonLabel} busy={submit.busy} busyLabel="Saving…" />
+          <Button
+            key="save"
+            s={s}
+            type="submit"
+            label={buttonLabel}
+            busy={submit.busy}
+            busyLabel="Saving…"
+          />
         ) : (
-          <Button s={s} label={buttonLabel} onClick={() => setOpen(true)} />
+          // A different key: React must not reuse this node as the submit button while the
+          // click is still being handled (it would submit the empty form, review M1).
+          <Button key="open" s={s} label={buttonLabel} onClick={() => setOpen(true)} />
         )}
         {showForm && collapsed && !pastDue && !submit.busy ? (
           <Button s={s} secondary label="Cancel" onClick={close} />

@@ -446,6 +446,55 @@ describe('CardUpdate collapsed until opened (K14)', () => {
     expect(sent.some((r) => r.path === '/v1/me/payment-method')).toBe(false);
   });
 
+  it('the opener is never reused as the submit button (review M1): opening flags no field', async () => {
+    await mount(<CardUpdate server="custom" customServer={API} />);
+    const opener = [...container.querySelectorAll('button')].find(
+      (b) => b.textContent === 'Update card',
+    )!;
+    await clickButton('Update card');
+    const submit = container.querySelector('button[type="submit"]');
+    expect(submit).not.toBeNull();
+    expect(submit).not.toBe(opener);
+    expect(container.querySelectorAll('[aria-invalid="true"]')).toHaveLength(0);
+  });
+
+  it('with Start collapsed off the form stays open after an update (review L1)', async () => {
+    await mount(<CardUpdate server="custom" customServer={API} collapsed={false} />);
+    await fillCard();
+    answers.push(() =>
+      json(200, { card: { brand: 'Visa', last4: '4242' }, fix: null, subscription: null }),
+    );
+    await press();
+    expect(container.querySelector('[data-field="cardNumber"]')).not.toBeNull();
+    expect(page()).toContain('Your card is updated: Visa ending 4242.');
+  });
+
+  it('a missed payment opens the form by itself, without Cancel', async () => {
+    setMemberData(API, SUBSCRIPTION_PATH, {
+      subscription: {
+        membershipId: '00000000-0000-4000-8000-000000000002',
+        status: 'past_due',
+        tierCode: 'patron',
+        tierName: 'Patron',
+        billingPeriod: 'monthly',
+        price: '$25.00',
+        priceCents: 2500,
+        cancelAtPeriodEnd: false,
+        accessUntil: null,
+        nextBillingDate: '2027-05-10',
+        pastDue: { dueDate: '2027-05-10', fixBefore: '2027-05-18T05:00:00.000Z' },
+        pendingChange: null,
+        card: { brand: 'Visa', last4: '1111' },
+        selfService: true,
+      },
+    });
+    await mount(<CardUpdate server="custom" customServer={API} />);
+    expect(container.querySelector('[data-field="cardNumber"]')).not.toBeNull();
+    expect([...container.querySelectorAll('button')].some((b) => b.textContent === 'Cancel')).toBe(
+      false,
+    );
+  });
+
   it('after a successful update it closes again and shows the new card', async () => {
     await mount(<CardUpdate server="custom" customServer={API} />);
     await clickButton('Update card');
@@ -494,6 +543,45 @@ describe('membership status banners (K14)', () => {
     expect(page()).toContain(
       'Renewal is off. Your membership stays active through May 9, 2027; you can turn renewal back on until then.',
     );
+  });
+
+  it('no renewal banner without self-service; a refused first payment did not start; no plan change on an ended membership', async () => {
+    setMemberData(
+      API,
+      SUBSCRIPTION_PATH,
+      membership({
+        cancelAtPeriodEnd: true,
+        accessUntil: '2027-05-10T05:00:00.000Z',
+        selfService: false,
+      }),
+    );
+    await mount(<ManageSubscription server="custom" customServer={API} />);
+    expect(page()).not.toContain('Renewal is off');
+    setMemberData(
+      API,
+      SUBSCRIPTION_PATH,
+      membership({ status: 'canceled', nextBillingDate: null }),
+    );
+    await settle();
+    expect(page()).toContain('Your membership did not start: the first payment was not approved.');
+    expect(page()).not.toContain('has ended');
+    setMemberData(
+      API,
+      SUBSCRIPTION_PATH,
+      membership({
+        status: 'terminated',
+        pendingChange: {
+          tierCode: 'ambassador',
+          tierName: 'Ambassador',
+          billingPeriod: 'annual',
+          priceCents: 50000,
+          effectiveOn: null,
+        },
+      }),
+    );
+    await settle();
+    expect(page()).toContain('Your membership has ended.');
+    expect(page()).not.toContain('your plan will be');
   });
 
   it('an ended membership says so, with the way back', async () => {
