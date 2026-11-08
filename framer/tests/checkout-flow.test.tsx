@@ -6,7 +6,7 @@
  * proof of no charge (declined) does. Also: the plan pickers wait while pending, and every
  * copy of ResetPassword gets the token. Synthetic data only.
  */
-import type { ComponentType } from 'react';
+import type { ComponentType, CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -15,7 +15,12 @@ import Checkout from '../components/Checkout.tsx';
 import EntryHistory from '../components/EntryHistory.tsx';
 import LoginForm from '../components/LoginForm.tsx';
 import ProfileForm from '../components/ProfileForm.tsx';
-import { withPickPatron } from '../components/CheckoutOverrides.tsx';
+import {
+  PLAN_SUMMARY_VARIANTS,
+  withPickAnnual,
+  withPickPatron,
+  withPlanSummary,
+} from '../components/CheckoutOverrides.tsx';
 import ResetPassword from '../components/ResetPassword.tsx';
 import { LOCKED_NOTE, PENDING_STORAGE_KEY } from '../components/VfgCore.tsx';
 import { checkoutLocked, checkoutPlan } from '../components/VfgUi.tsx';
@@ -329,6 +334,81 @@ describe('Checkout: never charged twice', () => {
       await Promise.resolve();
     });
     expect(checkoutPlan.get().tier).toBe('patron');
+  });
+});
+
+describe('plan buttons and the Plan Summary on the live page (K14)', () => {
+  const Chip = (p: Record<string, unknown>) => (
+    <div
+      role={p.role as string}
+      tabIndex={p.tabIndex as number}
+      aria-pressed={p['aria-pressed'] as boolean}
+      aria-disabled={p['aria-disabled'] as boolean | undefined}
+      style={p.style as CSSProperties}
+      onClick={p.onClick as () => void}
+      onKeyDown={p.onKeyDown as (e: ReactKeyboardEvent) => void}
+    >
+      chip
+    </div>
+  );
+  const key = async (el: HTMLElement, k: string) =>
+    act(async () => {
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true }));
+      await Promise.resolve();
+    });
+
+  it('the chosen one at full strength, the others dimmed; Enter and Space choose; disabled during a purchase', async () => {
+    const Patron = withPickPatron(Chip as ComponentType<Record<string, unknown>>);
+    const Annual = withPickAnnual(Chip as ComponentType<Record<string, unknown>>);
+    // The buttons read the plan from the address on load (K4): start from a known one.
+    window.history.replaceState(null, '', '/checkout?tier=explorer&period=monthly');
+    checkoutLocked.set(false);
+    checkoutPlan.set({ tier: 'explorer', period: 'monthly' });
+    await mount(
+      <>
+        <Patron />
+        <Annual />
+      </>,
+    );
+    const [patron, annual] = [...container.querySelectorAll('[role="button"]')] as HTMLElement[];
+    expect(patron!.getAttribute('aria-pressed')).toBe('false');
+    expect(patron!.style.opacity).toBe('0.6');
+    expect(patron!.tabIndex).toBe(0);
+    await key(patron!, 'Enter');
+    expect(checkoutPlan.get()).toEqual({ tier: 'patron', period: 'monthly' });
+    expect(patron!.getAttribute('aria-pressed')).toBe('true');
+    expect(patron!.style.opacity).toBe('1');
+    await key(annual!, ' ');
+    expect(checkoutPlan.get()).toEqual({ tier: 'patron', period: 'annual' });
+    await key(annual!, 'a'); // other keys do nothing
+    await act(async () => {
+      checkoutLocked.set(true);
+      await Promise.resolve();
+    });
+    expect(patron!.getAttribute('aria-disabled')).toBe('true');
+    expect(patron!.style.opacity).toBe('0.4');
+    expect(patron!.tabIndex).toBe(-1);
+    checkoutPlan.set({ tier: 'explorer', period: 'monthly' });
+    await key(patron!, 'Enter');
+    expect(checkoutPlan.get().tier).toBe('explorer');
+    checkoutLocked.set(false);
+  });
+
+  it('the Plan Summary gets Kirill\x27s exact variant names, with a middle dot', async () => {
+    expect(Object.values(PLAN_SUMMARY_VARIANTS).flatMap((v) => [v.monthly, v.annual])).toEqual([
+      'Explorer · Monthly',
+      'Explorer · Annual',
+      'Patron · Monthly',
+      'Patron · Annual',
+      'Ambassador · Monthly',
+      'Ambassador · Annual',
+    ]);
+    const Summary = (p: Record<string, unknown>) => <span data-v={String(p.variant)} />;
+    const Wrapped = withPlanSummary(Summary as ComponentType<Record<string, unknown>>);
+    // As from the membership page's link (K4).
+    window.history.replaceState(null, '', '/checkout?tier=ambassador&period=annual');
+    await mount(<Wrapped variant="Explorer · Monthly" />);
+    expect(container.querySelector('span')!.getAttribute('data-v')).toBe('Ambassador · Annual');
   });
 });
 
