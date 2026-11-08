@@ -343,6 +343,7 @@ describe('property names never change (Kirill: renaming wipes the settings)', ()
         'rulesPath',
         'refundPath',
         'preview',
+        'entriesNote',
       ],
     ],
     [

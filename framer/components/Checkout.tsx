@@ -97,8 +97,14 @@ interface Props extends ServerProps, StyleProps {
   rulesPath?: string;
   refundPath?: string;
   successTitle?: string;
+  /** The asterisk note for the entry numbers (Q25); names the drawing's paid months. */
+  entriesNote?: string;
   preview?: Preview;
 }
+
+/** Q25 default (Elena to confirm): entries come only from paid months of the drawing. */
+export const ENTRIES_NOTE =
+  '*Entries are earned for each paid month from April 1 to June 30, 2027.';
 
 /** The submit button's wording is required by the Official Rules: not a property. */
 const BUTTON_LABEL = 'BECOME A MEMBER';
@@ -151,6 +157,7 @@ export default function Checkout(props: Props) {
     rulesPath = '/official-rules',
     refundPath = '/refund-policy',
     successTitle = 'Welcome to Voyage for Good!',
+    entriesNote = ENTRIES_NOTE,
     preview = 'form',
   } = props;
   const s = makeStyles(props);
@@ -464,9 +471,22 @@ export default function Checkout(props: Props) {
             maxLength: 10,
           })}
         </div>
+        <p style={s.muted}>
+          Use your card&apos;s billing address. It is also your address of record for the membership
+          and the sweepstakes.
+        </p>
       </Section>
 
       <Section s={s} title={showTitles ? paymentTitle : null}>
+        <p style={{ ...s.muted, display: 'flex', alignItems: 'center', gap: 6 }}>
+          <svg width="12" height="14" viewBox="0 0 12 14" aria-hidden="true" focusable="false">
+            <path
+              d="M3 6V4a3 3 0 0 1 6 0v2h1a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h1Zm1.5 0h3V4a1.5 1.5 0 0 0-3 0v2Z"
+              fill="currentColor"
+            />
+          </svg>
+          Secure checkout. Your card details go straight to our payment processor, Authorize.Net.
+        </p>
         {cardLogos ? (
           <img
             src={cardLogos}
@@ -538,9 +558,8 @@ export default function Checkout(props: Props) {
           error={shownErrors.termsRulesRefund}
           disabled={lockedFields}
         >
-          I agree to the {link(termsPath, 'Terms & Conditions')},{' '}
-          {link(rulesPath, 'Official Rules')}, and{' '}
-          {link(refundPath, 'Cancellation & Refund Policy')}
+          I agree to the {link(termsPath, 'Terms of Service')}, {link(rulesPath, 'Official Rules')},
+          and {link(refundPath, 'Cancellation & Refund Policy')}
         </Checkbox>
         <Checkbox
           s={s}
@@ -564,8 +583,10 @@ export default function Checkout(props: Props) {
         </Checkbox>
       </div>
 
-      <p style={s.muted}>
-        No purchase necessary. See {link(rulesPath, 'Official Rules')} for a free method of entry.
+      {/* Kirill's asterisks on the entry numbers link here: #entries-note (Q25). */}
+      <p id="entries-note" style={s.muted}>
+        {entriesNote} No purchase necessary. See {link(rulesPath, 'Official Rules')} for a free
+        method of entry.
       </p>
 
       {shownBanner ? (
@@ -692,6 +713,12 @@ addPropertyControls(Checkout, {
     type: ControlType.String,
     title: 'Success title',
     defaultValue: 'Welcome to Voyage for Good!',
+  },
+  entriesNote: {
+    type: ControlType.String,
+    title: 'Entries note',
+    defaultValue: ENTRIES_NOTE,
+    displayTextArea: true,
   },
   successPath: {
     type: ControlType.String,
