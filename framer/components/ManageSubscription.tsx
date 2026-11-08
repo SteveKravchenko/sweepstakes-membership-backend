@@ -34,6 +34,7 @@ import {
   getPlans,
   isDesignMode,
   loadMemberData,
+  refreshAccountViews,
   makeStyles,
   Notice,
   previewControl,
@@ -175,6 +176,7 @@ export default function ManageSubscription(props: Props) {
     });
     if (result.ok) {
       setMemberData(base, SUBSCRIPTION_PATH, { subscription: result.data.subscription });
+      refreshAccountViews(base, loginPath);
       setMessage({ tone: 'success', text: done(result.data) });
       setMode('view');
       return result.data;
@@ -188,6 +190,7 @@ export default function ManageSubscription(props: Props) {
     if (error.code === 'NETWORK' && base) {
       // The change (or charge) may have happened: show the membership as it is now.
       void loadMemberData(base, SUBSCRIPTION_PATH, loginPath);
+      refreshAccountViews(base, loginPath);
       setMessage({
         tone: 'info',
         text: 'We could not get an answer in time. Your membership above is up to date; please check it before trying again.',

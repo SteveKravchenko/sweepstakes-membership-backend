@@ -684,6 +684,16 @@ export function setMemberData(base: string, path: string, data: unknown): void {
   memberStore(base, path).set({ state: 'ready', data });
 }
 
+/**
+ * Reload the payment history and the dashboard after an account action, when this page shows
+ * them: a card update or "Pay now" can add a payment, which must not wait for a page reload.
+ */
+export function refreshAccountViews(base: string, loginPath: string): void {
+  for (const path of [PAYMENTS_PATH, DASHBOARD_PATH]) {
+    if (memberCache.has(`${base}${path}`)) void loadMemberData(base, path, loginPath);
+  }
+}
+
 export function useMemberData<T>(base: string | null, path: string, loginPath: string): Loaded<T> {
   const store = memberStore(base ?? '', path);
   const value = useStore(store) as Loaded<T>;

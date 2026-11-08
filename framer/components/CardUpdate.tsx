@@ -29,6 +29,7 @@ import {
   ConfirmEmailNotice,
   isDesignMode,
   loadMemberData,
+  refreshAccountViews,
   makeStyles,
   Notice,
   previewControl,
@@ -90,7 +91,10 @@ export default function CardUpdate(props: Props) {
   };
 
   function afterFix(fix: FixStatus | null, subscription: Subscription | null) {
-    if (base) setMemberData(base, SUBSCRIPTION_PATH, { subscription });
+    if (base) {
+      setMemberData(base, SUBSCRIPTION_PATH, { subscription });
+      refreshAccountViews(base, loginPath);
+    }
     setPayNow(fix === 'retry_later' || fix === 'not_charged');
     return fixMessage(fix);
   }
@@ -159,6 +163,7 @@ export default function CardUpdate(props: Props) {
         if (r.error.code === 'NETWORK') {
           // The charge may have gone through: show the membership as it is now.
           void loadMemberData(base, SUBSCRIPTION_PATH, loginPath);
+          refreshAccountViews(base, loginPath);
           setMessage({ tone: 'info', text: LOST_ANSWER });
           return;
         }
