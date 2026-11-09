@@ -1,0 +1,160 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1791513180250,
+      "tag": "20261009023300_init_schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1791513220920,
+      "tag": "20261009023340_security_and_triggers",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1791513223525,
+      "tag": "20261009023343_reference_data",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1791514488653,
+      "tag": "20261009025448_checkout_attempt_lease",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1791515492696,
+      "tag": "20261009031132_checkout_attempt_payload",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1791516732019,
+      "tag": "20261009033212_checkout_attempt_lease_token",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1791788794842,
+      "tag": "20261012070634_password_login",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1791824922055,
+      "tag": "20261012170842_entries_v2",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1791824941535,
+      "tag": "20261012170901_rule_settings_v2",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1791826494782,
+      "tag": "20261012173454_entries_v2_constraints",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1791836891468,
+      "tag": "20261012202811_backend_billing",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1791836894184,
+      "tag": "20261012202814_backend_billing_transition",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1791855472136,
+      "tag": "20261013013752_staging_mailbox",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1791871588127,
+      "tag": "20261013060628_entries_ledger",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1791873161054,
+      "tag": "20261013063241_members_disqualified_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1791875188386,
+      "tag": "20261013070628_billing_events_processing",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1791879250819,
+      "tag": "20261013081410_reconciliation_runs",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1792377754631,
+      "tag": "20261019024234_eb_lost_doubling",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1792489749471,
+      "tag": "20261020094909_staging_mailbox_all_emails",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1793076882004,
+      "tag": "20261027045441_dashboard_prize_card",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1793645385867,
+      "tag": "20261102184945_admin_auth",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1793678895427,
+      "tag": "20261103040815_privacy_requests",
+      "breakpoints": true
+    }
+  ]
+}

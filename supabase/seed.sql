@@ -1,0 +1,4 @@
+-- Intentionally empty.
+-- Reference data (tiers, sweepstakes, rule settings) is in the migrations, because seed.sql is
+-- never applied to hosted projects (D33). Test data is created by the factories in
+-- tests/helpers/, because DOB and phone must be encrypted by the app. Synthetic data only.

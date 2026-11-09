@@ -1,0 +1,59 @@
+{
+  "name": "voyage-backend",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Backend for Voyage for Good: memberships, Authorize.Net billing, sweepstakes entries, NSC export.",
+  "type": "module",
+  "packageManager": "pnpm@12.10.1",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "dev": "tsx watch --env-file-if-exists=.env.local src/server.ts",
+    "start": "tsx --env-file-if-exists=.env.local src/server.ts",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p framer",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:generate": "drizzle-kit generate",
+    "db:query": "tsx --env-file-if-exists=.env.local scripts/db-query.ts",
+    "db:check": "tsx --env-file-if-exists=.env.staging.local scripts/db-check.ts",
+    "db:check:production": "tsx --env-file-if-exists=.env.production.local scripts/db-check.ts",
+    "anet:check": "tsx --env-file-if-exists=.env.local scripts/anet-check.ts",
+    "admin:local": "tsx --env-file-if-exists=.env.local scripts/admin.ts",
+    "admin:staging": "tsx --env-file-if-exists=.env.staging.local scripts/admin.ts",
+    "admin:production": "tsx --env-file-if-exists=.env.production.local scripts/admin.ts",
+    "billing:transition": "tsx --env-file-if-exists=.env.local scripts/billing-transition.ts",
+    "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.3",
+    "@vercel/functions": "3.10.1",
+    "@zip.js/zip.js": "2.23.0",
+    "drizzle-orm": "^0.45.3",
+    "hono": "^4.13.13",
+    "postgres": "^3.4.9",
+    "uqr": "0.1.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.5.8",
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.1",
+    "@types/react": "18.3.12",
+    "@types/react-dom": "18.3.1",
+    "drizzle-kit": "^0.31.11",
+    "eslint": "^10.12.0",
+    "eslint-config-prettier": "^10.1.8",
+    "happy-dom": "15.11.7",
+    "prettier": "^3.9.9",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "tsx": "^4.23.15",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.71.1",
+    "vitest": "^5.0.3"
+  }
+}
