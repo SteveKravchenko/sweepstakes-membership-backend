@@ -16,7 +16,7 @@ import { and, eq, gt, isNull, or, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
 import { adminAuditLog, adminSessions, adminUsers } from '../../db/schema.js';
 import { FieldCipher, type FieldKey } from '../../lib/crypto.js';
-import { log } from '../../lib/log.js';
+import { alertAtMostEvery, log } from '../../lib/log.js';
 import {
   hashPassword,
   PASSWORD_MAX_LENGTH,
@@ -362,9 +362,13 @@ export async function adminPasswordLogin(
     if (admin) {
       const accountKey = rateLimitKey(deps.lookupKey, 'admin-login-fail-account', email);
       if (!(await hit(deps.db, accountKey, PASSWORD_FAILURES_PER_ACCOUNT, now))) {
-        log.error('ALERT: many wrong admin passwords for one account from several places', {
-          adminId: admin.id,
-        });
+        // Once per 15 minutes per account: guessing can't flood the alerts (review of D92).
+        alertAtMostEvery(
+          `admin-login:${admin.id}`,
+          15 * 60_000,
+          'many wrong admin passwords for one account from several places',
+          { adminId: admin.id },
+        );
       }
     }
     throw new AdminAuthError('INVALID_CREDENTIALS');

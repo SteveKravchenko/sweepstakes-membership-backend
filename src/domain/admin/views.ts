@@ -6,6 +6,7 @@
 import { asc, desc, eq, ilike, or, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
 import {
+  alerts,
   adminAuditLog,
   checkoutAttempts,
   contentConfig,
@@ -19,7 +20,7 @@ import {
   waitlistSubscribers,
 } from '../../db/schema.js';
 import { FieldCipher, type FieldKey } from '../../lib/crypto.js';
-import { maskEmail } from '../../lib/log.js';
+import { log, maskEmail } from '../../lib/log.js';
 import { latestRun, pendingEntryJobs } from '../entries/ledger.js';
 import { formatUsPhone, normalizeEmail } from '../members/contact.js';
 import { DOUBLE_CHARGE } from '../checkout/service.js';
@@ -330,7 +331,30 @@ export async function paymentChecks(db: Db) {
       .where(sql`${payments.anetTransactionId} in ${transIds}`);
     for (const r of rows) if (r.transId) memberOfTrans.set(r.transId, r.memberId);
   }
-  return { runs, doubleCharges: await doubleCharges(db), memberOfTrans };
+  // Q20: the ALERTs of the last 7 days, one line per kind, latest first: a flood of one kind
+  // can't push the others off the page (review of D92). Also emailed, at most once an hour.
+  // Unreadable (for example the code deployed before its migration): the page still opens.
+  const recentAlerts = await db
+    .select({
+      message: alerts.message,
+      count: sql<number>`count(*)::int`,
+      first: sql`min(${alerts.createdAt})`.mapWith(alerts.createdAt),
+      last: sql`max(${alerts.createdAt})`.mapWith(alerts.createdAt),
+      latest: sql`(array_agg(${alerts.context} order by ${alerts.createdAt} desc))[1]`.mapWith(
+        alerts.context,
+      ),
+      emailed: sql<boolean>`bool_and(${alerts.queuedAt} is not null)`,
+    })
+    .from(alerts)
+    .where(sql`${alerts.createdAt} > now() - interval '7 days'`)
+    .groupBy(alerts.message)
+    .orderBy(desc(sql`max(${alerts.createdAt})`))
+    .limit(100)
+    .catch((error: unknown) => {
+      log.warn('alerts could not be read', { error });
+      return [];
+    });
+  return { runs, doubleCharges: await doubleCharges(db), memberOfTrans, recentAlerts };
 }
 
 export async function auditEntries(db: Db, limit = 200) {

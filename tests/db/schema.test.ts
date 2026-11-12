@@ -47,6 +47,7 @@ describe('migrations (M1.2)', () => {
       'admin_audit_log',
       'admin_sessions',
       'admin_users',
+      'alerts',
       'auth_tokens',
       'billing_events',
       'checkout_attempts',

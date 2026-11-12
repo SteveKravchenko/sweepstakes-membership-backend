@@ -220,6 +220,30 @@ const envSchema = z
       .toLowerCase()
       .regex(/^[a-z0-9.-]+(:\d+)?$/, 'must be a host name like api.voyageforgood.org')
       .optional(),
+    /**
+     * Who gets the alert email (Q20): comma-separated addresses (Elena + the developer). Unset:
+     * in production the alerts go to WAITLIST_NOTICE_TO; elsewhere they are only stored and
+     * shown on the admin page.
+     */
+    ALERT_EMAIL_TO: z
+      .string()
+      .trim()
+      .transform((v) =>
+        v
+          .split(',')
+          .map((a) => a.trim())
+          .filter(Boolean)
+          .join(', '),
+      )
+      .pipe(
+        z
+          .string()
+          .refine(
+            (v) => v.split(', ').every((a) => z.email().safeParse(a).success),
+            'must be email addresses separated by commas',
+          ),
+      )
+      .optional(),
     /** Who gets the notice of each waitlist sign-up (M3 decision 8). Unset = no notices. */
     WAITLIST_NOTICE_TO: z.string().trim().pipe(z.email('must be an email address')).optional(),
     /**

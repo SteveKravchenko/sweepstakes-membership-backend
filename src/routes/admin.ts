@@ -87,6 +87,7 @@ import {
   previewUnsubscribes,
   SubscriberListError,
 } from '../domain/waitlist/index.js';
+import { CsvError } from '../domain/waitlist/csv.js';
 import { salesAfterClose } from '../domain/sweepstakes/sales.js';
 import { DISQUALIFY_CODES, adminAuditLog } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
@@ -211,7 +212,12 @@ const sameToken = (a: string, b: string) => {
 };
 
 const isUuid = (v: string) => z.uuid().safeParse(v).success;
-const UPLOAD_PATHS = new Set(['/admin/waitlist/preview', '/admin/waitlist/confirm']);
+const UPLOAD_PATHS = new Set([
+  '/admin/waitlist/preview',
+  '/admin/waitlist/confirm',
+  '/admin/waitlist/unsubscribes/preview',
+  '/admin/waitlist/unsubscribes/confirm',
+]);
 
 /** A business refusal shown to the admin (never an internal error's text). */
 function refusalText(error: unknown): string | null {
@@ -224,6 +230,9 @@ function refusalText(error: unknown): string | null {
   ) {
     return error.message;
   }
+  // A file the importer can't read (no email column, unclosed quote, too large): its message is
+  // ours and names no person (review of D92, L1).
+  if (error instanceof CsvError) return `This file can't be read: ${error.message}`;
   if (error instanceof ApiError && error.status < 500) return error.message;
   return null;
 }
@@ -1081,6 +1090,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
             ['Unsubscribed, with a date', e(p.unsubscribedWithDate)],
             ['…of them on our waitlist (will be recorded)', e(p.onOurWaitlist)],
             ['Unsubscribed without a date (skipped)', e(p.undated)],
+            ['Dated in the future (skipped)', e(p.future)],
             ['Skipped rows', e(p.skipped)],
           ],
         )}
@@ -1112,22 +1122,29 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
       () => done,
       async () => {
         const { body, csv } = await csvOf(c);
-        const r = await importUnsubscribes(waitlistDeps, csv, actor(c), str(body, 'sha'));
-        await deps.db.insert(adminAuditLog).values({
-          actor: actor(c),
-          action: 'waitlist.unsubscribes_import',
-          targetType: 'waitlist',
-          targetId: null,
-          after: r,
-        });
-        done = `${r.recorded} unsubscribe(s) recorded; ${r.unchanged} already known, ${r.unknown} not on our waitlist, ${r.undated} without a date (skipped).`;
+        // On record before anything is written: a run stopped half-way still shows (L3).
+        const audit = (action: string, after: Record<string, unknown>) =>
+          deps.db
+            .insert(adminAuditLog)
+            .values({ actor: actor(c), action, targetType: 'waitlist', targetId: null, after });
+        const r = await importUnsubscribes(
+          waitlistDeps,
+          csv,
+          actor(c),
+          str(body, 'sha'),
+          async (plan) => {
+            await audit('waitlist.unsubscribes_import', plan);
+          },
+        );
+        await audit('waitlist.unsubscribes_import.done', r);
+        done = `${r.recorded} unsubscribe(s) recorded; ${r.unchanged} already known, ${r.unknown} not on our waitlist, ${r.undated} without a date and ${r.future} dated in the future (skipped).`;
       },
     );
   });
 
   // Payment checks -------------------------------------------------------------
   app.get('/admin/payments', async (c) => {
-    const { runs, doubleCharges, memberOfTrans } = await paymentChecks(deps.db);
+    const { runs, doubleCharges, memberOfTrans, recentAlerts } = await paymentChecks(deps.db);
     const csrf = c.get('csrf');
     type Finding = { kind: string; severity: string; transId?: string | null; detail?: string };
     const memberLink = (f: Finding) =>
@@ -1189,6 +1206,19 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
       )}</section>
       <section><h2>Alerts</h2>${table(['When', 'What', 'Transaction', 'Detail', 'Member', ''], rows, 'No alerts.')}<p class="muted">What each alert means and what to do: the operations guide.</p></section>
       <section><h2>Fixed automatically</h2>${table(['When', 'What', 'Transaction', 'Detail', 'Member'], fixedRows, 'Nothing needed fixing.')}<p class="muted">The check corrected these by itself (for example a cancelled payment we were never told about). Nothing to do; listed for your records.</p></section>
+      <section><h2>Recent system alerts</h2>${table(
+        ['Last seen', 'Alert', 'Times', 'Latest details', 'Emailed'],
+        recentAlerts.map((a) => [
+          e(ct(a.last)),
+          e(a.message),
+          a.count === 1 ? '1' : `${e(a.count)} (since ${e(ct(a.first))})`,
+          a.latest && typeof a.latest === 'object' && Object.keys(a.latest).length
+            ? `<code>${e(JSON.stringify(a.latest).slice(0, 300))}</code>`
+            : '',
+          a.emailed ? 'yes' : '',
+        ]),
+        'No alerts in the last 7 days.',
+      )}<p class="muted">Everything the system flagged for a person in the last 7 days, one line per kind, latest first. New ones are also emailed, at most once an hour.</p></section>
       <section><h2>Checkouts charged twice</h2>${table(
         ['Checkout', 'Member', 'When'],
         doubleCharges.map((d) => [
@@ -1437,7 +1467,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
       <h2>Sales between drawings</h2><div class="card">${form(
         '/admin/settings/sales',
         csrf,
-        `<p>After a drawing ends, memberships can still be bought. They earn entries only once the next drawing is added with its Official Rules (Settings → Add the next drawing). Turn this off to stop new memberships between drawings; renewals of existing members go on either way.</p><label>Keep selling after a drawing ends<select name="enabled"><option value="on"${salesOn ? ' selected' : ''}>On (default)</option><option value="off"${salesOn ? '' : ' selected'}>Off</option></select></label>`,
+        `<p>After a drawing ends, memberships can still be bought. They earn <strong>no entries</strong> in the drawing that has ended, and the checkout asks every buyer to tick a box confirming that. In the next drawing (once added under Settings → Add the next drawing), a monthly membership earns for each paid month that starts inside that drawing's paid enrollment period; an annual plan bought between drawings earns none in it, because its year started before. Turn this off to stop new memberships between drawings; renewals of existing members go on either way.</p><label>Keep selling after a drawing ends<select name="enabled"><option value="on"${salesOn ? ' selected' : ''}>On (default)</option><option value="off"${salesOn ? '' : ' selected'}>Off</option></select></label>`,
         'Save',
       )}</div>
       <h2>Rule settings of ${e(v.current.code)}</h2>${picker}<p class="muted">Each value is JSON: text in "quotes", true/false, or a number. A change is checked against the allowed values and everyone's entries are worked out again.</p>

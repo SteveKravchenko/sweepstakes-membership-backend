@@ -20,6 +20,25 @@ export interface Logger {
 
 export type LogSink = (level: Level, line: string) => void;
 
+/** A raised ALERT, already masked: the text after "ALERT:" and its fields (Q20). */
+export interface AlertRecord {
+  message: string;
+  context: Fields;
+  at: Date;
+}
+type AlertListener = (alert: AlertRecord) => void;
+const alertListeners = new Set<AlertListener>();
+
+/**
+ * Called for every error message that starts with "ALERT:" (Q20: the alert email). The record is
+ * masked like the log line. A listener must not throw; if it does, the alert is still logged.
+ * Returns a function that removes the listener.
+ */
+export function onAlert(listener: AlertListener): () => void {
+  alertListeners.add(listener);
+  return () => alertListeners.delete(listener);
+}
+
 const REDACTED = '[REDACTED]';
 
 /** Matched against the key lower-cased with `_`/`-` removed, so `first_name` = `firstName`. */
@@ -115,6 +134,20 @@ export function createLogger(sink: LogSink = consoleSink, base: Fields = {}): Lo
       ...(redact({ ...base, ...fields }) as Fields),
     };
     sink(level, JSON.stringify(entry));
+    if (level === 'error' && message.startsWith('ALERT:') && alertListeners.size > 0) {
+      const alert = {
+        message: maskText(message.slice('ALERT:'.length).trim()),
+        context: redact({ ...base, ...fields }) as Fields,
+        at: new Date(),
+      };
+      for (const listener of alertListeners) {
+        try {
+          listener(alert);
+        } catch {
+          // The alert is in the log line already.
+        }
+      }
+    }
   };
   return {
     debug: (m, f) => write('debug', m, f),
@@ -126,3 +159,30 @@ export function createLogger(sink: LogSink = consoleSink, base: Fields = {}): Lo
 }
 
 export const log = createLogger();
+
+const lastAlerts = new Map<string, { at: number; repeats: number }>();
+
+/**
+ * An ALERT that people outside could repeat at will (wrong admin passwords, a request that reads
+ * a broken setting): raised at most once per `everyMs` for the same key in this server instance.
+ * The repeats in between are counted and reported with the next one (review of D92, M2/L7).
+ */
+export function alertAtMostEvery(
+  key: string,
+  everyMs: number,
+  message: string,
+  fields: Fields = {},
+): void {
+  const now = Date.now();
+  const last = lastAlerts.get(key);
+  if (last && now - last.at < everyMs) {
+    last.repeats += 1;
+    return;
+  }
+  if (lastAlerts.size >= 1000) lastAlerts.clear();
+  lastAlerts.set(key, { at: now, repeats: 0 });
+  log.error(
+    `ALERT: ${message}`,
+    last?.repeats ? { ...fields, repeatsBefore: last.repeats } : fields,
+  );
+}

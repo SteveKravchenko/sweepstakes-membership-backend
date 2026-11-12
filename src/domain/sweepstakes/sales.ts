@@ -1,9 +1,10 @@
 /**
  * Buying a membership between drawings (Q12). The Official Rules cover one drawing at a time:
  * paid enrollment for Q2 2027 is Apr 1 – Jun 30. Q12's default is to keep selling after a
- * drawing ends; such a membership earns no entries until the next drawing is added with its own
- * rules (the engine only credits months inside a drawing's period, so nothing here touches
- * entries). An admin setting (content_config `sales_after_close`, default on) can stop sales
+ * drawing ends; such a membership earns no entries in the drawing that has ended, and the buyer
+ * must tick a box saying so (D93, checkout service). In a later drawing only payments that start
+ * inside its enrollment count (the engine), so an annual plan bought between drawings earns none
+ * there (Q34). Nothing here touches entries. An admin setting (content_config `sales_after_close`, default on) can stop sales
  * between drawings.
  *
  * Sales are open when the current drawing's enrollment is open, or, with the setting on, once
@@ -15,7 +16,7 @@ import { z } from 'zod';
 import type { Db } from '../../db/client.js';
 import { getCurrentSweepstakes, type SweepstakesRow } from '../../db/queries/catalog.js';
 import { contentConfig, sweepstakes } from '../../db/schema.js';
-import { log } from '../../lib/log.js';
+import { alertAtMostEvery } from '../../lib/log.js';
 import { isEnrollmentOpen } from '../eligibility/index.js';
 
 /** `content_config` key of the setting; no row = the default (Q12: keep selling). */
@@ -32,11 +33,12 @@ export async function salesAfterClose(db: Db): Promise<boolean> {
   if (!row) return DEFAULT_SALES_AFTER_CLOSE;
   const parsed = salesAfterCloseSchema.safeParse(row.value);
   if (parsed.success) return parsed.data.enabled;
-  log.error(
-    'ALERT: the "sales between drawings" setting is invalid; sales stay closed between drawings',
-    {
-      key: SALES_AFTER_CLOSE_KEY,
-    },
+  // Read on public requests: once an hour per server instance, not once per request (L7).
+  alertAtMostEvery(
+    'sales-after-close-invalid',
+    60 * 60_000,
+    'the "sales between drawings" setting is invalid; sales stay closed between drawings',
+    { key: SALES_AFTER_CLOSE_KEY },
   );
   return false;
 }

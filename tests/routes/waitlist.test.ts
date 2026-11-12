@@ -142,23 +142,30 @@ describe('imports never create Early Bird (D23)', () => {
   it('records the unsubscribes in an export for people on our waitlist only', async () => {
     await app();
     await join('gus@example.com');
+    await join('hal@example.com');
+    t.clock.set(ct('2027-03-06', '09:00:00'));
     const csv = [
       'Email Address,Status,UNSUB_TIME',
       'gus@example.com,unsubscribed,2027-03-05 10:00:00',
       'stranger@example.com,subscribed,',
       'other@example.com,unsubscribed,',
+      // A date after today (a typo): skipped and counted, never the newest event (L2).
+      'hal@example.com,unsubscribed,2027-04-01 10:00:00',
     ].join('\n');
     const result = await importUnsubscribes(t, csv, 'admin:test');
     expect(result).toEqual({
-      rows: 3,
+      rows: 4,
       skipped: 0,
       undated: 1,
+      future: 1,
       recorded: 1,
       unknown: 0,
       unchanged: 0,
     });
     // People not on our waitlist are never added by an import.
-    expect(await t.db.select().from(waitlistSubscribers)).toHaveLength(1);
+    expect(await t.db.select().from(waitlistSubscribers)).toHaveLength(2);
+    const hal = await waitlistRecord(t, 'hal@example.com');
+    expect(hal!.events.map((e) => e.type)).not.toContain('unsubscribe');
     const record = await waitlistRecord(t, 'gus@example.com');
     expect(record!.events.at(-1)).toMatchObject({
       type: 'unsubscribe',

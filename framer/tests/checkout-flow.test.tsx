@@ -37,6 +37,8 @@ import { setRenderTarget } from './framer-stub.ts';
 
 const API = 'https://api.test';
 const API_OFF = 'https://api-payments-off.test';
+/** After the drawing has ended, with sales between drawings on (Q12, D93). */
+const API_BETWEEN = 'https://api-between-drawings.test';
 const CONFIG = {
   sweepstakes: {
     code: 'q2-2027',
@@ -125,6 +127,9 @@ beforeEach(() => {
       if (url.pathname === '/v1/config/public') {
         // The live server with payments off (D68): nothing to buy, no card form.
         const off = url.origin === API_OFF;
+        if (url.origin === API_BETWEEN) {
+          return Promise.resolve(json(200, { ...CONFIG, betweenDrawings: true }));
+        }
         return Promise.resolve(
           json(200, off ? { ...CONFIG, enrollmentOpen: false, authorizeNet: null } : CONFIG),
         );
@@ -665,6 +670,36 @@ describe('Checkout on the live server with payments off (D68)', () => {
     await mount(<CardUpdate server="custom" customServer={API_OFF} />);
     expect(page()).toContain('Card changes are not available right now');
     expect(container.querySelector('[data-field="cardNumber"]')).toBeNull();
+  });
+});
+
+describe('Checkout between drawings (Q12, D93)', () => {
+  it('shows the no-entries box and note; nothing is sent until it is ticked; then it goes along', async () => {
+    await mount(<Checkout server="custom" customServer={API_BETWEEN} />);
+    expect(page()).toContain('earns no entries in the drawing that has ended');
+    expect(page()).not.toContain('Entries are earned for each paid month');
+    await fill();
+    await press();
+    expect(checkouts()).toHaveLength(0);
+    expect(page()).toContain('Please check the highlighted fields.');
+
+    await act(async () => {
+      (field('noEntriesNow') as HTMLInputElement).click();
+      await Promise.resolve();
+    });
+    answers.push(() => json(201, ACTIVE));
+    await press();
+    expect(checkouts()).toHaveLength(1);
+    expect(checkouts()[0]!.body.consents).toMatchObject({ noEntriesNow: true });
+  });
+
+  it('during paid enrollment there is no such box and the request is unchanged', async () => {
+    await mount(<Checkout server="custom" customServer={API} />);
+    expect(container.querySelector('[data-field="noEntriesNow"]')).toBeNull();
+    await fill();
+    answers.push(() => json(201, ACTIVE));
+    await press();
+    expect(checkouts()[0]!.body.consents).not.toHaveProperty('noEntriesNow');
   });
 });
 

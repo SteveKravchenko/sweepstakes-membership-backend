@@ -31,6 +31,7 @@ import { firstPeriod } from '../../src/domain/billing/periods';
 import { processEntryJobs, rearmAllEntries } from '../../src/domain/entries/ledger';
 import { planVariant } from '../../src/domain/plans';
 import { FieldCipher } from '../../src/lib/crypto';
+import { log } from '../../src/lib/log';
 import { ctDate } from '../../src/lib/time';
 import { BROWSER_HEADERS, createTestApp, type TestApp } from '../helpers/app';
 import { cloneTestDb, createTestDb, type TestDb } from '../helpers/db';
@@ -682,7 +683,44 @@ describe('NSC export, July 1 list, settings, payment checks', () => {
       .where(eq(waitlistEvents.type, 'unsubscribe'));
     expect(events).toHaveLength(1);
     expect(events[0]!.source).toBe('csv_import');
-    expect(await auditActions()).toContain('waitlist.unsubscribes_import');
+    // On record before the work starts, and again with the outcome (review of D92, L3).
+    expect(await auditActions()).toEqual(
+      expect.arrayContaining(['waitlist.unsubscribes_import', 'waitlist.unsubscribes_import.done']),
+    );
+  });
+
+  it('unsubscribes CSV: a real-size export (over 64 KB) is accepted; an unreadable file gets a message (M5, L1)', async () => {
+    const b = await signedInAdmin();
+    const rows = Array.from(
+      { length: 900 },
+      (_, i) => `person.${i}@example.com,unsubscribed,2027-02-20T16:00:00Z,${'x'.repeat(80)}`,
+    );
+    const big = ['email,status,unsubscribed_at,notes', ...rows, ''].join('\n');
+    expect(big.length).toBeGreaterThan(64 * 1024);
+    const preview = await b.upload('/admin/waitlist/unsubscribes/preview', {}, 'big.csv', big);
+    expect(preview.status).toBe(200);
+    expect(await preview.text()).toContain('Unsubscribed, with a date');
+
+    const res = await b.upload(
+      '/admin/waitlist/unsubscribes/preview',
+      {},
+      'wrong.csv',
+      'name,city\nAvery,Austin\n',
+    );
+    expect(res.status).toBe(303);
+    expect(await b.flash('/admin/waitlist')).toContain("This file can't be read");
+  });
+
+  it('payment checks list the recent system alerts, one line per kind, escaped (Q20)', async () => {
+    const b = await signedInAdmin();
+    log.error('ALERT: test kind <script>x</script>', { membershipId: 'ms-1' });
+    log.error('ALERT: test kind <script>x</script>', { membershipId: 'ms-2' });
+    await b.page('/admin'); // any request stores what was raised before it
+    const html = await b.page('/admin/payments');
+    expect(html).toContain('Recent system alerts');
+    expect(html).toContain('test kind &lt;script&gt;x&lt;/script&gt;');
+    expect(html).not.toContain('<script>x');
+    expect(html).toMatch(/>2 \(since /);
   });
 
   it('after Q2 ends and Q3 exists, the pages still default to Q2 (the latest started drawing)', async () => {

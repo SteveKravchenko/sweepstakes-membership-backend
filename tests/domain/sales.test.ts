@@ -68,7 +68,7 @@ describe('sales between drawings (Q12)', () => {
     const alert = vi.spyOn(log, 'error').mockImplementation(() => undefined);
     await t.db
       .insert(contentConfig)
-      .values({ key: 'sales_after_close', value: { enabled: 'yes' } as unknown as object });
+      .values({ key: 'sales_after_close', value: { enabled: 'yes' } });
     expect(await salesAfterClose(t.db)).toBe(false);
     expect((await salesState(t.db, at('2027-07-02'))).open).toBe(false);
     expect(alert.mock.calls.some(([m]) => String(m).startsWith('ALERT:'))).toBe(true);

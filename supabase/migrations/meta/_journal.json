@@ -155,6 +155,13 @@
       "when": 1793678895427,
       "tag": "20261103040815_privacy_requests",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1794476097124,
+      "tag": "20261112093457_alerts",
+      "breakpoints": true
     }
   ]
 }

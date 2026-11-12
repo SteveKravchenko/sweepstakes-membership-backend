@@ -34,6 +34,9 @@ param(
   [string]$ApiHost = 'api.voyageforgood.org',
   # D87: sign-up notices one per sign-up (each), one summary a day (daily) or none (off).
   [ValidateSet('each', 'daily', 'off')][string]$WaitlistNoticeMode = 'each',
+  # Q20: who gets the alert email, comma-separated (e.g. Elena + the developer). Empty: production
+  # sends it to WAITLIST_NOTICE_TO (info@); staging only stores the alerts (admin page).
+  [string]$AlertEmailTo = '',
   [switch]$Payments,
   [switch]$DryRun
 )
@@ -151,6 +154,7 @@ Add-Var 'DATABASE_CA_CERT' $ca 'encrypted'
 Add-Var 'POSTMARK_FROM' 'Voyage for Good <support@voyageforgood.org>' 'encrypted'
 Add-Var 'WAITLIST_NOTICE_TO' 'info@voyageforgood.org' 'encrypted'
 Add-Var 'WAITLIST_NOTICE_MODE' $WaitlistNoticeMode.ToLowerInvariant() 'encrypted'
+if ($AlertEmailTo.Trim()) { Add-Var 'ALERT_EMAIL_TO' $AlertEmailTo.Trim() 'encrypted' }
 # The admin page answers only on the API's own address, not on old deployment URLs (M4.4).
 Add-Var 'ADMIN_HOST' $ApiHost 'encrypted'
 if ($Payments) { Add-Var 'PAYMENTS_ENABLED' 'true' 'encrypted' } else { Add-Var 'PAYMENTS_ENABLED' 'false' 'encrypted' }
