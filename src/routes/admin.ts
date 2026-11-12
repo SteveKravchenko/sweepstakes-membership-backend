@@ -82,6 +82,8 @@ import { createSweepstakes, SweepstakesSetupError } from '../domain/sweepstakes/
 import {
   previewSubscriberList,
   storeSubscriberList,
+  importUnsubscribes,
+  previewUnsubscribes,
   SubscriberListError,
 } from '../domain/waitlist/index.js';
 import { DISQUALIFY_CODES, adminAuditLog } from '../db/schema.js';
@@ -467,10 +469,15 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
   const actor = (c: C) => c.get('admin').actor;
   const actionDeps = { db: deps.db, clock: deps.clock };
   /** Runs an action; a refusal becomes the flash message, then back to `to`. */
-  const act = async (c: C, to: string, done: string, run: () => Promise<unknown>) => {
+  const act = async (
+    c: C,
+    to: string,
+    done: string | (() => string),
+    run: () => Promise<unknown>,
+  ) => {
     try {
       await run();
-      setFlash(c, 'ok', done);
+      setFlash(c, 'ok', typeof done === 'function' ? done() : done);
     } catch (error) {
       const text = refusalText(error);
       if (!text) throw error;
@@ -875,6 +882,15 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
         ['Uploaded', 'Rows', 'By'],
         w.uploads.map((u) => [e(ct(u.uploaded_at)), e(u.row_count), e(u.uploaded_by)]),
         'No list uploaded yet.',
+      )}</section>
+      <section><h2>Unsubscribes from the email tool (CSV)</h2>
+      <p>Until the email tool is connected, you can upload its export of unsubscribed contacts at any time. Only unsubscribes <strong>with a date</strong> are recorded, and only for people on our waitlist; an unsubscribe without a date is skipped (the July 1 file catches anyone really gone). It never creates Early Bird. You see the counts before anything is saved.</p>
+      ${form(
+        '/admin/waitlist/unsubscribes/preview',
+        c.get('csrf'),
+        '<label>CSV file<input type="file" name="file" accept=".csv,text/csv" required></label>',
+        'Preview',
+        { multipart: true },
       )}</section>`,
     );
   });
@@ -1039,6 +1055,73 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
       },
     ),
   );
+
+  // Unsubscribes from the email tool (REQ-WL-5, REQ-ADMIN-5) --------------------
+  const csvOf = async (c: C) => {
+    const body = await formOf(c);
+    const file = body.file;
+    if (!(file instanceof File) || !file.size)
+      throw new AdminActionError('Choose the CSV file first');
+    return { body, csv: await file.text() };
+  };
+
+  app.post('/admin/waitlist/unsubscribes/preview', async (c) => {
+    try {
+      const { csv } = await csvOf(c);
+      const p = await previewUnsubscribes(waitlistDeps, csv);
+      return view(
+        c,
+        'Check the unsubscribe file',
+        `<section>${table(
+          ['What', 'Count'],
+          [
+            ['Rows', e(p.rows)],
+            ['Unsubscribed, with a date', e(p.unsubscribedWithDate)],
+            ['…of them on our waitlist (will be recorded)', e(p.onOurWaitlist)],
+            ['Unsubscribed without a date (skipped)', e(p.undated)],
+            ['Skipped rows', e(p.skipped)],
+          ],
+        )}
+        <h2>Save it</h2><p>To save, choose the <strong>same file</strong> again. Only the file you just checked is accepted.</p>
+        ${form(
+          '/admin/waitlist/unsubscribes/confirm',
+          c.get('csrf'),
+          `<input type="hidden" name="sha" value="${e(p.sha256)}"><label>CSV file<input type="file" name="file" accept=".csv,text/csv" required></label>`,
+          'Record these unsubscribes',
+          {
+            multipart: true,
+            confirm: 'Record these unsubscribes? Early Bird results are worked out again.',
+          },
+        )}</section>`,
+      );
+    } catch (error) {
+      const text = refusalText(error);
+      if (!text) throw error;
+      setFlash(c, 'error', text);
+      return c.redirect('/admin/waitlist', 303);
+    }
+  });
+
+  app.post('/admin/waitlist/unsubscribes/confirm', async (c) => {
+    let done = 'Unsubscribes recorded.';
+    return act(
+      c,
+      '/admin/waitlist',
+      () => done,
+      async () => {
+        const { body, csv } = await csvOf(c);
+        const r = await importUnsubscribes(waitlistDeps, csv, actor(c), str(body, 'sha'));
+        await deps.db.insert(adminAuditLog).values({
+          actor: actor(c),
+          action: 'waitlist.unsubscribes_import',
+          targetType: 'waitlist',
+          targetId: null,
+          after: r,
+        });
+        done = `${r.recorded} unsubscribe(s) recorded; ${r.unchanged} already known, ${r.unknown} not on our waitlist, ${r.undated} without a date (skipped).`;
+      },
+    );
+  });
 
   // Payment checks -------------------------------------------------------------
   app.get('/admin/payments', async (c) => {

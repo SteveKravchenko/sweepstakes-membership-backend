@@ -22,6 +22,7 @@ import {
   subscriberListUploads,
   sweepstakes,
   tiers,
+  waitlistEvents,
 } from '../../src/db/schema';
 import { inviteAdmin } from '../../src/domain/admin/auth';
 import { stepAt, totpCode } from '../../src/domain/admin/totp';
@@ -31,7 +32,7 @@ import { processEntryJobs, rearmAllEntries } from '../../src/domain/entries/ledg
 import { planVariant } from '../../src/domain/plans';
 import { FieldCipher } from '../../src/lib/crypto';
 import { ctDate } from '../../src/lib/time';
-import { createTestApp, type TestApp } from '../helpers/app';
+import { BROWSER_HEADERS, createTestApp, type TestApp } from '../helpers/app';
 import { cloneTestDb, createTestDb, type TestDb } from '../helpers/db';
 import { ct } from '../helpers/entries';
 import { insertMember } from '../helpers/factories';
@@ -638,6 +639,50 @@ describe('NSC export, July 1 list, settings, payment checks', () => {
     expect(await b.flash('/admin/waitlist')).toContain('The file is saved');
     expect(await t.db.select().from(subscriberListUploads)).toHaveLength(1);
     expect(await auditActions()).toContain('waitlist.upload');
+  });
+
+  it('unsubscribes CSV: preview, then the same file records the dated ones on our waitlist; another file is refused (REQ-ADMIN-5)', async () => {
+    const b = await signedInAdmin();
+    for (const email of ['w1@example.com', 'w2@example.com']) {
+      const res = await t.app.request('/v1/waitlist', {
+        method: 'POST',
+        headers: BROWSER_HEADERS,
+        body: JSON.stringify({ email }),
+      });
+      expect(res.status).toBe(202);
+    }
+    expect(await b.page('/admin/waitlist')).toContain('Unsubscribes from the email tool (CSV)');
+    const csv = [
+      'email,status,unsubscribed_at',
+      'w1@example.com,unsubscribed,2027-02-20T16:00:00Z',
+      'w2@example.com,unsubscribed,',
+      'notours@example.com,unsubscribed,2027-02-21T16:00:00Z',
+      '',
+    ].join('\n');
+    const preview = await b.upload('/admin/waitlist/unsubscribes/preview', {}, 'unsubs.csv', csv);
+    expect(preview.status).toBe(200);
+    const html = await preview.text();
+    expect(html).toContain('Unsubscribed, with a date');
+    expect(
+      await t.db.select().from(waitlistEvents).where(eq(waitlistEvents.type, 'unsubscribe')),
+    ).toHaveLength(0);
+    const sha = /name="sha" value="([0-9a-f]{64})"/.exec(html)![1]!;
+    await b.upload(
+      '/admin/waitlist/unsubscribes/confirm',
+      { sha },
+      'unsubs.csv',
+      `${csv}late@example.com,unsubscribed,2027-02-22T16:00:00Z\n`,
+    );
+    expect(await b.flash('/admin/waitlist')).toContain('not the file you just checked');
+    await b.upload('/admin/waitlist/unsubscribes/confirm', { sha }, 'unsubs.csv', csv);
+    expect(await b.flash('/admin/waitlist')).toContain('1 unsubscribe(s) recorded');
+    const events = await t.db
+      .select()
+      .from(waitlistEvents)
+      .where(eq(waitlistEvents.type, 'unsubscribe'));
+    expect(events).toHaveLength(1);
+    expect(events[0]!.source).toBe('csv_import');
+    expect(await auditActions()).toContain('waitlist.unsubscribes_import');
   });
 
   it('after Q2 ends and Q3 exists, the pages still default to Q2 (the latest started drawing)', async () => {

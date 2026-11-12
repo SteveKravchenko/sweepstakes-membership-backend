@@ -194,24 +194,8 @@ export async function recordEmailToolEvents(
 
 const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
 
-/**
- * The fallback when the tool can't call our webhook: the admin uploads its export and its DATED
- * unsubscribes are recorded. An unsubscribe without a date is only counted: stamping it "now"
- * could make an old unsubscribe look recent and cost someone VIP (review of D53); the July 1
- * list catches people who are really gone. Never creates Early Bird.
- */
-export async function importUnsubscribes(
-  deps: WaitlistDeps,
-  csvText: string,
-  actor: string,
-): Promise<{
-  rows: number;
-  skipped: number;
-  undated: number;
-  recorded: number;
-  unknown: number;
-  unchanged: number;
-}> {
+/** What an unsubscribe export would change, worked out without writing anything. */
+async function analyzeUnsubscribes(deps: WaitlistDeps, csvText: string) {
   const parsed = parseSubscriberExport(csvText);
   const unsubscribed = parsed.rows.filter((r) => r.status === 'unsubscribed');
   const dated = unsubscribed.filter((r) => r.unsubscribedAt);
@@ -226,22 +210,77 @@ export async function importUnsubscribes(
     for (const r of rows) known.add(r.hmac);
   }
   const ours = dated.filter((_, i) => known.has(hmacs[i]!));
+  return { parsed, unsubscribed, dated, ours, sha256: sha256(csvText) };
+}
+
+/**
+ * The admin's check before saving an unsubscribe export (REQ-ADMIN-5): its counts and the file's
+ * fingerprint; nothing is written. Saving then needs the same file (the fingerprint must match).
+ */
+export async function previewUnsubscribes(
+  deps: WaitlistDeps,
+  csvText: string,
+): Promise<{
+  rows: number;
+  skipped: number;
+  unsubscribedWithDate: number;
+  undated: number;
+  onOurWaitlist: number;
+  sha256: string;
+}> {
+  const a = await analyzeUnsubscribes(deps, csvText);
+  return {
+    rows: a.parsed.rows.length,
+    skipped: a.parsed.skipped,
+    unsubscribedWithDate: a.dated.length,
+    undated: a.unsubscribed.length - a.dated.length,
+    onOurWaitlist: a.ours.length,
+    sha256: a.sha256,
+  };
+}
+
+/**
+ * The fallback when the tool can't call our webhook: the admin uploads its export and its DATED
+ * unsubscribes are recorded. An unsubscribe without a date is only counted: stamping it "now"
+ * could make an old unsubscribe look recent and cost someone VIP (review of D53); the July 1
+ * list catches people who are really gone. Never creates Early Bird. With `expectedSha256` (the
+ * admin page), only the file just previewed is accepted.
+ */
+export async function importUnsubscribes(
+  deps: WaitlistDeps,
+  csvText: string,
+  actor: string,
+  expectedSha256?: string,
+): Promise<{
+  rows: number;
+  skipped: number;
+  undated: number;
+  recorded: number;
+  unknown: number;
+  unchanged: number;
+}> {
+  const a = await analyzeUnsubscribes(deps, csvText);
+  if (expectedSha256 !== undefined && a.sha256 !== expectedSha256) {
+    throw new SubscriberListError(
+      'This is not the file you just checked. Check it again before saving.',
+    );
+  }
   const counts = await recordEmailToolEvents(
     deps,
-    ours.map((r) => ({
+    a.ours.map((r) => ({
       email: r.email,
       type: 'unsubscribe' as const,
       occurredAt: r.unsubscribedAt!,
     })),
     'csv_import',
-    { importSha256: sha256(csvText), actor },
+    { importSha256: a.sha256, actor },
   );
   return {
-    rows: parsed.rows.length,
-    skipped: parsed.skipped,
-    undated: unsubscribed.length - dated.length,
+    rows: a.parsed.rows.length,
+    skipped: a.parsed.skipped,
+    undated: a.unsubscribed.length - a.dated.length,
     ...counts,
-    unknown: counts.unknown + (dated.length - ours.length),
+    unknown: counts.unknown + (a.dated.length - a.ours.length),
   };
 }
 
