@@ -23,6 +23,7 @@ import {
   adminDisqualify,
   adminMarkBillingError,
   adminRecordChargeback,
+  adminRecalculateEntries,
   adminRenewalOff,
   adminUpdateContent,
   adminUpdateDrawing,
@@ -660,6 +661,8 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
           .join('') +
         '<p class="muted">Entries are worked out from payments and the rules; they can\'t be edited here.</p>'
       : '<p class="muted">No entries worked out yet.</p>';
+    // REQ-ADMIN-2: the same calculation, now (it also runs by itself within the hour).
+    const recalculate = form(`/admin/members/${m.id}/recalculate`, csrf, '', 'Recalculate entries');
     const disqualify =
       m.eligibility === 'eligible'
         ? form(
@@ -706,7 +709,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
       ${personal}
       <section><h2>Membership</h2>${memberships}</section>
       <section><h2>Payments</h2>${paymentsTable}<p class="muted">Refunds and voids are made in Authorize.Net; they show here by themselves.</p></section>
-      <section><h2>Entries</h2>${entries}</section>
+      <section><h2>Entries</h2>${entries}${recalculate}</section>
       <section><h2>Eligibility</h2>${disqualify}</section>
       <section><h2>Privacy request</h2><p class="muted">Requests come to support@voyageforgood.org. Act only on a request sent from the email address on file, and reply only to that address. A deletion keeps payments and entries without the name (decision 6).</p>${privacy}</section>`,
     );
@@ -782,6 +785,21 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
     return z.uuid().safeParse(id).success ? id : null;
   };
   const backToMember = (id: string | null) => (id ? `/admin/members/${id}` : '/admin/members');
+
+  app.post('/admin/members/:id/recalculate', async (c) => {
+    const id = c.req.param('id');
+    return act(
+      c,
+      backToMember(isUuid(id) ? id : null),
+      'Entries worked out again. A drawing whose NSC file was made stays as it was sent.',
+      () =>
+        adminRecalculateEntries(
+          { ...actionDeps, lookupKey: deps.config.LOOKUP_HMAC_KEY },
+          actor(c),
+          id,
+        ),
+    );
+  });
 
   app.post('/admin/members/:id/disqualify', async (c) => {
     const id = c.req.param('id');
@@ -1026,17 +1044,32 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
   app.get('/admin/payments', async (c) => {
     const { runs, doubleCharges, memberOfTrans } = await paymentChecks(deps.db);
     const csrf = c.get('csrf');
+    type Finding = { kind: string; severity: string; transId?: string | null; detail?: string };
+    const memberLink = (f: Finding) =>
+      f.transId && memberOfTrans.has(f.transId)
+        ? `<a href="/admin/members/${e(memberOfTrans.get(f.transId))}">member</a>`
+        : '';
+    // REQ-ADMIN-7: what the check corrected by itself, one line each, not only a count.
+    const fixedRows = runs.flatMap((r) =>
+      (r.findings as Finding[])
+        .filter((f) => f.severity === 'fixed')
+        .map((f) => [
+          e(ct(r.startedAt)),
+          e(f.kind.replaceAll('_', ' ')),
+          e(f.transId),
+          e(f.detail?.replaceAll('_', ' ')),
+          memberLink(f),
+        ]),
+    );
     const rows = runs.flatMap((r) =>
-      (r.findings as { kind: string; severity: string; transId?: string | null; detail?: string }[])
+      (r.findings as Finding[])
         .filter((f) => f.severity === 'alert')
         .map((f) => [
           e(ct(r.startedAt)),
           e(f.kind.replaceAll('_', ' ')),
           e(f.transId),
           e(f.detail),
-          f.transId && memberOfTrans.has(f.transId)
-            ? `<a href="/admin/members/${e(memberOfTrans.get(f.transId))}">member</a>`
-            : '',
+          memberLink(f),
           f.kind === 'settlement_error' && f.transId
             ? form(
                 '/admin/payments/not-settled',
@@ -1070,6 +1103,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
         'No payment check has run yet.',
       )}</section>
       <section><h2>Alerts</h2>${table(['When', 'What', 'Transaction', 'Detail', 'Member', ''], rows, 'No alerts.')}<p class="muted">What each alert means and what to do: the operations guide.</p></section>
+      <section><h2>Fixed automatically</h2>${table(['When', 'What', 'Transaction', 'Detail', 'Member'], fixedRows, 'Nothing needed fixing.')}<p class="muted">The check corrected these by itself (for example a cancelled payment we were never told about). Nothing to do; listed for your records.</p></section>
       <section><h2>Checkouts charged twice</h2>${table(
         ['Checkout', 'Member', 'When'],
         doubleCharges.map((d) => [

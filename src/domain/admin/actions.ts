@@ -30,7 +30,7 @@ import {
   recordVoid,
   turnRenewalOff,
 } from '../billing/lifecycle.js';
-import { rearmAllEntries } from '../entries/ledger.js';
+import { rearmAllEntries, recomputeMember } from '../entries/ledger.js';
 import { entrySettingsSchema } from '../entries/settings.js';
 import { SWEEPSTAKES_LOCK } from '../sweepstakes/manage.js';
 
@@ -110,6 +110,32 @@ export async function adminRenewalOff(
     { cancelAtPeriodEnd: false },
     { cancelAtPeriodEnd: true, memberId: m.memberId },
   );
+}
+
+/**
+ * "Recalculate entries" on a member (REQ-ADMIN-2): works their entries out again now instead of
+ * waiting for the hourly job. Never an edit: the same calculation from payments and the rules; a
+ * drawing whose NSC file exists stays as it was sent (frozen). Returns what happened per drawing.
+ */
+export async function adminRecalculateEntries(
+  deps: ActionDeps & { lookupKey: Buffer },
+  actor: string,
+  memberId: string,
+): Promise<{ written: number; unchanged: number; frozen: number }> {
+  const [m] = await deps.db
+    .select({ id: members.id })
+    .from(members)
+    .where(eq(members.id, requireId(memberId, 'Member')));
+  if (!m) throw new AdminActionError('Member not found');
+  const outcomes = await recomputeMember(deps, m.id);
+  const count = (o: string) => outcomes.filter((x) => x === o).length;
+  const result = {
+    written: count('written'),
+    unchanged: count('unchanged'),
+    frozen: count('frozen'),
+  };
+  await audit(deps.db, actor, 'entries.recalculate', { type: 'member', id: m.id }, null, result);
+  return result;
 }
 
 /** A refund done in Authorize.Net was our billing error: its payment's entries come back (A12). */

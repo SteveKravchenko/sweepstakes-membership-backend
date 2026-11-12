@@ -862,6 +862,53 @@ describe('NSC export, July 1 list, settings, payment checks', () => {
     expect(await auditActions()).toContain('payment.not_settled');
   });
 
+  it('"Recalculate entries" works a member out again, audited; a frozen drawing stays as sent (REQ-ADMIN-2)', async () => {
+    const b = await signedInAdmin();
+    const a = await join({ email: 'recalc@example.com' });
+    const page = await b.page(`/admin/members/${a.memberId}`);
+    expect(page).toContain('Recalculate entries');
+    await b.post(`/admin/members/${a.memberId}/recalculate`, {});
+    expect(await b.flash(`/admin/members/${a.memberId}`)).toContain('Entries worked out again');
+    const [first] = await t.db
+      .select()
+      .from(adminAuditLog)
+      .where(eq(adminAuditLog.action, 'entries.recalculate'));
+    expect(first!.after).toMatchObject({ written: 1, frozen: 0 });
+    // After the NSC file the drawing is frozen: the button changes nothing.
+    await t.db.insert(exports).values({
+      sweepstakesId: (await q2()).id,
+      createdBy: 'admin:test',
+      rowCount: 1,
+      sha256: 'z'.repeat(64),
+    });
+    await b.post(`/admin/members/${a.memberId}/recalculate`, {});
+    const rows = await t.db
+      .select()
+      .from(adminAuditLog)
+      .where(eq(adminAuditLog.action, 'entries.recalculate'));
+    expect(rows.at(-1)!.after).toMatchObject({ written: 0, frozen: 1 });
+  });
+
+  it('payment checks list each automatic fix with its member, not only a count (REQ-ADMIN-7)', async () => {
+    const b = await signedInAdmin();
+    const a = await join({ email: 'fixed@example.com' });
+    await t.db.insert(reconciliationRuns).values({
+      startedAt: t.clock.now(),
+      finishedAt: t.clock.now(),
+      settledFrom: t.clock.now(),
+      summary: { alerts: 0, fixed: 1, compared: 1 },
+      findings: [
+        { kind: 'void_missed', severity: 'fixed', transId: a.transId, detail: 'membership_ended' },
+      ],
+    });
+    const html = await b.page('/admin/payments');
+    expect(html).toContain('Fixed automatically');
+    expect(html).toContain('void missed');
+    expect(html).toContain('membership ended');
+    expect(html).toContain(`href="/admin/members/${a.memberId}"`);
+    expect(html).toContain('No alerts.');
+  });
+
   it('overview and audit pages render for the admin', async () => {
     const b = await signedInAdmin();
     await join();
