@@ -23,6 +23,8 @@ import {
   adminDisqualify,
   adminMarkBillingError,
   adminRecordChargeback,
+  adminRecalculateEntries,
+  adminUpdateSalesAfterClose,
   adminRenewalOff,
   adminUpdateContent,
   adminUpdateDrawing,
@@ -81,8 +83,12 @@ import { createSweepstakes, SweepstakesSetupError } from '../domain/sweepstakes/
 import {
   previewSubscriberList,
   storeSubscriberList,
+  importUnsubscribes,
+  previewUnsubscribes,
   SubscriberListError,
 } from '../domain/waitlist/index.js';
+import { CsvError } from '../domain/waitlist/csv.js';
+import { salesAfterClose } from '../domain/sweepstakes/sales.js';
 import { DISQUALIFY_CODES, adminAuditLog } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
 import { log } from '../lib/log.js';
@@ -206,7 +212,12 @@ const sameToken = (a: string, b: string) => {
 };
 
 const isUuid = (v: string) => z.uuid().safeParse(v).success;
-const UPLOAD_PATHS = new Set(['/admin/waitlist/preview', '/admin/waitlist/confirm']);
+const UPLOAD_PATHS = new Set([
+  '/admin/waitlist/preview',
+  '/admin/waitlist/confirm',
+  '/admin/waitlist/unsubscribes/preview',
+  '/admin/waitlist/unsubscribes/confirm',
+]);
 
 /** A business refusal shown to the admin (never an internal error's text). */
 function refusalText(error: unknown): string | null {
@@ -219,6 +230,9 @@ function refusalText(error: unknown): string | null {
   ) {
     return error.message;
   }
+  // A file the importer can't read (no email column, unclosed quote, too large): its message is
+  // ours and names no person (review of D92, L1).
+  if (error instanceof CsvError) return `This file can't be read: ${error.message}`;
   if (error instanceof ApiError && error.status < 500) return error.message;
   return null;
 }
@@ -466,10 +480,15 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
   const actor = (c: C) => c.get('admin').actor;
   const actionDeps = { db: deps.db, clock: deps.clock };
   /** Runs an action; a refusal becomes the flash message, then back to `to`. */
-  const act = async (c: C, to: string, done: string, run: () => Promise<unknown>) => {
+  const act = async (
+    c: C,
+    to: string,
+    done: string | (() => string),
+    run: () => Promise<unknown>,
+  ) => {
     try {
       await run();
-      setFlash(c, 'ok', done);
+      setFlash(c, 'ok', typeof done === 'function' ? done() : done);
     } catch (error) {
       const text = refusalText(error);
       if (!text) throw error;
@@ -660,6 +679,8 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
           .join('') +
         '<p class="muted">Entries are worked out from payments and the rules; they can\'t be edited here.</p>'
       : '<p class="muted">No entries worked out yet.</p>';
+    // REQ-ADMIN-2: the same calculation, now (it also runs by itself within the hour).
+    const recalculate = form(`/admin/members/${m.id}/recalculate`, csrf, '', 'Recalculate entries');
     const disqualify =
       m.eligibility === 'eligible'
         ? form(
@@ -706,7 +727,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
       ${personal}
       <section><h2>Membership</h2>${memberships}</section>
       <section><h2>Payments</h2>${paymentsTable}<p class="muted">Refunds and voids are made in Authorize.Net; they show here by themselves.</p></section>
-      <section><h2>Entries</h2>${entries}</section>
+      <section><h2>Entries</h2>${entries}${recalculate}</section>
       <section><h2>Eligibility</h2>${disqualify}</section>
       <section><h2>Privacy request</h2><p class="muted">Requests come to support@voyageforgood.org. Act only on a request sent from the email address on file, and reply only to that address. A deletion keeps payments and entries without the name (decision 6).</p>${privacy}</section>`,
     );
@@ -783,6 +804,21 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
   };
   const backToMember = (id: string | null) => (id ? `/admin/members/${id}` : '/admin/members');
 
+  app.post('/admin/members/:id/recalculate', async (c) => {
+    const id = c.req.param('id');
+    return act(
+      c,
+      backToMember(isUuid(id) ? id : null),
+      'Entries worked out again. A drawing whose NSC file was made stays as it was sent.',
+      () =>
+        adminRecalculateEntries(
+          { ...actionDeps, lookupKey: deps.config.LOOKUP_HMAC_KEY },
+          actor(c),
+          id,
+        ),
+    );
+  });
+
   app.post('/admin/members/:id/disqualify', async (c) => {
     const id = c.req.param('id');
     const body = await formOf(c);
@@ -857,6 +893,15 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
         ['Uploaded', 'Rows', 'By'],
         w.uploads.map((u) => [e(ct(u.uploaded_at)), e(u.row_count), e(u.uploaded_by)]),
         'No list uploaded yet.',
+      )}</section>
+      <section><h2>Unsubscribes from the email tool (CSV)</h2>
+      <p>Until the email tool is connected, you can upload its export of unsubscribed contacts at any time. Only unsubscribes <strong>with a date</strong> are recorded, and only for people on our waitlist; an unsubscribe without a date is skipped (the July 1 file catches anyone really gone). It never creates Early Bird. You see the counts before anything is saved.</p>
+      ${form(
+        '/admin/waitlist/unsubscribes/preview',
+        c.get('csrf'),
+        '<label>CSV file<input type="file" name="file" accept=".csv,text/csv" required></label>',
+        'Preview',
+        { multipart: true },
       )}</section>`,
     );
   });
@@ -1022,21 +1067,111 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
     ),
   );
 
+  // Unsubscribes from the email tool (REQ-WL-5, REQ-ADMIN-5) --------------------
+  const csvOf = async (c: C) => {
+    const body = await formOf(c);
+    const file = body.file;
+    if (!(file instanceof File) || !file.size)
+      throw new AdminActionError('Choose the CSV file first');
+    return { body, csv: await file.text() };
+  };
+
+  app.post('/admin/waitlist/unsubscribes/preview', async (c) => {
+    try {
+      const { csv } = await csvOf(c);
+      const p = await previewUnsubscribes(waitlistDeps, csv);
+      return view(
+        c,
+        'Check the unsubscribe file',
+        `<section>${table(
+          ['What', 'Count'],
+          [
+            ['Rows', e(p.rows)],
+            ['Unsubscribed, with a date', e(p.unsubscribedWithDate)],
+            ['…of them on our waitlist (will be recorded)', e(p.onOurWaitlist)],
+            ['Unsubscribed without a date (skipped)', e(p.undated)],
+            ['Dated in the future (skipped)', e(p.future)],
+            ['Skipped rows', e(p.skipped)],
+          ],
+        )}
+        <h2>Save it</h2><p>To save, choose the <strong>same file</strong> again. Only the file you just checked is accepted.</p>
+        ${form(
+          '/admin/waitlist/unsubscribes/confirm',
+          c.get('csrf'),
+          `<input type="hidden" name="sha" value="${e(p.sha256)}"><label>CSV file<input type="file" name="file" accept=".csv,text/csv" required></label>`,
+          'Record these unsubscribes',
+          {
+            multipart: true,
+            confirm: 'Record these unsubscribes? Early Bird results are worked out again.',
+          },
+        )}</section>`,
+      );
+    } catch (error) {
+      const text = refusalText(error);
+      if (!text) throw error;
+      setFlash(c, 'error', text);
+      return c.redirect('/admin/waitlist', 303);
+    }
+  });
+
+  app.post('/admin/waitlist/unsubscribes/confirm', async (c) => {
+    let done = 'Unsubscribes recorded.';
+    return act(
+      c,
+      '/admin/waitlist',
+      () => done,
+      async () => {
+        const { body, csv } = await csvOf(c);
+        // On record before anything is written: a run stopped half-way still shows (L3).
+        const audit = (action: string, after: Record<string, unknown>) =>
+          deps.db
+            .insert(adminAuditLog)
+            .values({ actor: actor(c), action, targetType: 'waitlist', targetId: null, after });
+        const r = await importUnsubscribes(
+          waitlistDeps,
+          csv,
+          actor(c),
+          str(body, 'sha'),
+          async (plan) => {
+            await audit('waitlist.unsubscribes_import', plan);
+          },
+        );
+        await audit('waitlist.unsubscribes_import.done', r);
+        done = `${r.recorded} unsubscribe(s) recorded; ${r.unchanged} already known, ${r.unknown} not on our waitlist, ${r.undated} without a date and ${r.future} dated in the future (skipped).`;
+      },
+    );
+  });
+
   // Payment checks -------------------------------------------------------------
   app.get('/admin/payments', async (c) => {
-    const { runs, doubleCharges, memberOfTrans } = await paymentChecks(deps.db);
+    const { runs, doubleCharges, memberOfTrans, recentAlerts } = await paymentChecks(deps.db);
     const csrf = c.get('csrf');
+    type Finding = { kind: string; severity: string; transId?: string | null; detail?: string };
+    const memberLink = (f: Finding) =>
+      f.transId && memberOfTrans.has(f.transId)
+        ? `<a href="/admin/members/${e(memberOfTrans.get(f.transId))}">member</a>`
+        : '';
+    // REQ-ADMIN-7: what the check corrected by itself, one line each, not only a count.
+    const fixedRows = runs.flatMap((r) =>
+      (r.findings as Finding[])
+        .filter((f) => f.severity === 'fixed')
+        .map((f) => [
+          e(ct(r.startedAt)),
+          e(f.kind.replaceAll('_', ' ')),
+          e(f.transId),
+          e(f.detail?.replaceAll('_', ' ')),
+          memberLink(f),
+        ]),
+    );
     const rows = runs.flatMap((r) =>
-      (r.findings as { kind: string; severity: string; transId?: string | null; detail?: string }[])
+      (r.findings as Finding[])
         .filter((f) => f.severity === 'alert')
         .map((f) => [
           e(ct(r.startedAt)),
           e(f.kind.replaceAll('_', ' ')),
           e(f.transId),
           e(f.detail),
-          f.transId && memberOfTrans.has(f.transId)
-            ? `<a href="/admin/members/${e(memberOfTrans.get(f.transId))}">member</a>`
-            : '',
+          memberLink(f),
           f.kind === 'settlement_error' && f.transId
             ? form(
                 '/admin/payments/not-settled',
@@ -1070,6 +1205,20 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
         'No payment check has run yet.',
       )}</section>
       <section><h2>Alerts</h2>${table(['When', 'What', 'Transaction', 'Detail', 'Member', ''], rows, 'No alerts.')}<p class="muted">What each alert means and what to do: the operations guide.</p></section>
+      <section><h2>Fixed automatically</h2>${table(['When', 'What', 'Transaction', 'Detail', 'Member'], fixedRows, 'Nothing needed fixing.')}<p class="muted">The check corrected these by itself (for example a cancelled payment we were never told about). Nothing to do; listed for your records.</p></section>
+      <section><h2>Recent system alerts</h2>${table(
+        ['Last seen', 'Alert', 'Times', 'Latest details', 'Emailed'],
+        recentAlerts.map((a) => [
+          e(ct(a.last)),
+          e(a.message),
+          a.count === 1 ? '1' : `${e(a.count)} (since ${e(ct(a.first))})`,
+          a.latest && typeof a.latest === 'object' && Object.keys(a.latest).length
+            ? `<code>${e(JSON.stringify(a.latest).slice(0, 300))}</code>`
+            : '',
+          a.emailed ? 'yes' : '',
+        ]),
+        'No alerts in the last 7 days.',
+      )}<p class="muted">Everything the system flagged for a person in the last 7 days, one line per kind, latest first. New ones are also emailed, at most once an hour.</p></section>
       <section><h2>Checkouts charged twice</h2>${table(
         ['Checkout', 'Member', 'When'],
         doubleCharges.map((d) => [
@@ -1201,6 +1350,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
     const { drawing, all } = await drawingOf(c);
     const v = await settingsView(deps.db, drawing);
     const retention = await retentionYears(deps.db);
+    const salesOn = await salesAfterClose(deps.db);
     const dueTonight = retention.valid
       ? await retentionDueCount(deps.db, deps.clock.now(), retention.years)
       : 0;
@@ -1314,6 +1464,12 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
             'Change how long records are kept after a deletion? A lower value removes older records for good in tonight’s clean-up.',
         },
       )}</div>
+      <h2>Sales between drawings</h2><div class="card">${form(
+        '/admin/settings/sales',
+        csrf,
+        `<p>After a drawing ends, memberships can still be bought. They earn <strong>no entries</strong> in the drawing that has ended, and the checkout asks every buyer to tick a box confirming that. In the next drawing (once added under Settings → Add the next drawing), a monthly membership earns for each paid month that starts inside that drawing's paid enrollment period; an annual plan bought between drawings earns none in it, because its year started before. Turn this off to stop new memberships between drawings; renewals of existing members go on either way.</p><label>Keep selling after a drawing ends<select name="enabled"><option value="on"${salesOn ? ' selected' : ''}>On (default)</option><option value="off"${salesOn ? '' : ' selected'}>Off</option></select></label>`,
+        'Save',
+      )}</div>
       <h2>Rule settings of ${e(v.current.code)}</h2>${picker}<p class="muted">Each value is JSON: text in "quotes", true/false, or a number. A change is checked against the allowed values and everyone's entries are worked out again.</p>
       ${table(
         ['Setting', 'Value', 'Question'],
@@ -1339,6 +1495,26 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
     );
     return act(c, '/admin/settings', 'Saved. The dashboard shows it now.', () =>
       adminUpdateContent(actionDeps, actor(c), c.req.param('key'), values),
+    );
+  });
+
+  app.post('/admin/settings/sales', async (c) => {
+    const body = await formOf(c);
+    let done = 'Saved.';
+    return act(
+      c,
+      '/admin/settings',
+      () => done,
+      async () => {
+        const { enabled } = await adminUpdateSalesAfterClose(
+          { db: deps.db, clock: deps.clock },
+          actor(c),
+          { enabled: str(body, 'enabled') },
+        );
+        done = enabled
+          ? 'Saved: memberships can be bought between drawings (no entries until the next drawing).'
+          : 'Saved: no new memberships between drawings.';
+      },
     );
   });
 

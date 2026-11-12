@@ -105,7 +105,13 @@ export const CHECKOUT_STATES = [
   'failed',
 ] as const;
 export const BILLING_EVENT_SOURCES = ['webhook', 'api', 'reconcile', 'admin'] as const;
-export const CONSENT_KINDS = ['terms_rules_refund', 'age_residency', 'recurring_auth'] as const;
+export const CONSENT_KINDS = [
+  'terms_rules_refund',
+  'age_residency',
+  'recurring_auth',
+  /** Between drawings only (Q12, D93): the buyer confirmed there are no entries now. */
+  'no_entries_now',
+] as const;
 export const WAITLIST_STATUSES = ['subscribed', 'unsubscribed'] as const;
 /** Every member email (M3.2, REQ-MAIL); the templates live in integrations/mail/templates.ts. */
 export const EMAIL_TEMPLATES = [
@@ -119,6 +125,8 @@ export const EMAIL_TEMPLATES = [
   'plan_changed',
   'vip_confirmed',
   'waitlist_notice',
+  /** To Elena + the developer: the system's new ALERTs, at most once an hour (Q20). */
+  'alert_digest',
 ] as const;
 export const WAITLIST_EVENT_TYPES = ['subscribe', 'unsubscribe', 'resubscribe'] as const;
 /** Only `website` (our POST /waitlist) can create Early Bird eligibility (D23). */
@@ -1141,6 +1149,29 @@ export const stagingMailbox = app
       index('staging_mailbox_created').on(t.createdAt),
       // Every member email since M3.2 (D66), not only the password links.
       check('staging_mailbox_template', oneOf(t.template, EMAIL_TEMPLATES)),
+    ],
+  )
+  .enableRLS();
+
+/**
+ * Every ALERT the system raises (Q20): kept so the alert email and the admin page can list it.
+ * The logger has already masked personal data; the context holds ids and counts. `queued_at`:
+ * put in an alert email (at most one an hour).
+ */
+export const alerts = app
+  .table(
+    'alerts',
+    {
+      id: id(),
+      message: text('message').notNull(),
+      context: jsonb('context'),
+      createdAt: createdAt(),
+      queuedAt: tstz('queued_at'),
+    },
+    (t) => [
+      index('alerts_queued').on(t.queuedAt, t.createdAt),
+      // The admin page's last 7 days and the nightly clean-up (review of D92, L6).
+      index('alerts_created').on(t.createdAt),
     ],
   )
   .enableRLS();

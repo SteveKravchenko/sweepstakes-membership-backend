@@ -45,6 +45,7 @@ import {
   isValidDate,
   type Clock,
 } from '../../lib/time.js';
+import { buildAlertDigest } from '../alerts/index.js';
 import { fixDeadline, loadBillingPolicy } from '../billing/renewals.js';
 import { planVariant } from '../plans/index.js';
 import { rowsOf } from '../security/rate-limit.js';
@@ -573,6 +574,14 @@ async function build(deps: EmailDeps, type: string, payload: Payload): Promise<B
       };
     }
 
+    case 'email.alert_digest': {
+      // Q20: the alerts marked with the job's time, so a retry sends the same alerts.
+      const queuedAt = new Date(typeof payload.queuedAt === 'string' ? payload.queuedAt : NaN);
+      const digest = await buildAlertDigest(db, config, queuedAt);
+      if (!digest) return { kind: 'skip', reason: 'no_alerts_or_recipient' };
+      return { kind: 'send', to: digest.to, memberId: null, email: digest.email };
+    }
+
     default:
       return { kind: 'skip', reason: 'unknown_type' };
   }
@@ -726,12 +735,18 @@ async function failed(
   summary: EmailRunSummary,
 ): Promise<void> {
   const send = error instanceof EmailSendError ? error : null;
+  // The alert email's own failures are logged, not raised as ALERTs: each would go into the
+  // next alert email, which fails the same way, every hour (review of D92, L4).
+  const prefix = job.type === 'email.alert_digest' ? 'Alert email: ' : 'ALERT: ';
   if (send?.config && attempts === 1) {
     // Our setup (token, sender domain, approval): every email fails until a person fixes it.
-    log.error('ALERT: email setup problem; emails wait and are retried', { type: job.type, code });
+    log.error(`${prefix}email setup problem; emails wait and are retried`, {
+      type: job.type,
+      code,
+    });
   }
   if (send?.permanent || attempts >= MAX_EMAIL_ATTEMPTS) {
-    log.error('ALERT: email given up', { jobId: job.id, type: job.type, code, attempts });
+    log.error(`${prefix}email given up`, { jobId: job.id, type: job.type, code, attempts });
     await deps.db.insert(emailLog).values({
       memberId: str(job.payload?.memberId),
       template: job.type.replace(/^email\./, ''),

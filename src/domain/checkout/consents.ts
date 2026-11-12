@@ -7,8 +7,11 @@ import type { CONSENT_KINDS } from '../../db/schema.js';
 
 export type ConsentKind = (typeof CONSENT_KINDS)[number];
 
+/** The three boxes of every checkout; the between-drawings box has its own text (below). */
+type CheckoutBox = Exclude<ConsentKind, 'no_entries_now'>;
+
 /** v1 = Kirill's handoff, 2026-10-06 ("Checkboxes"). */
-export const CONSENT_TEXTS: Readonly<Record<string, Readonly<Record<ConsentKind, string>>>> = {
+export const CONSENT_TEXTS: Readonly<Record<string, Readonly<Record<CheckoutBox, string>>>> = {
   v1: {
     terms_rules_refund:
       'I agree to the Terms & Conditions, Official Rules, and Cancellation & Refund Policy',
@@ -29,6 +32,13 @@ export const CONSENT_TEXTS: Readonly<Record<string, Readonly<Record<ConsentKind,
 /** What the website shows now; older versions stay accepted (a page cached before a change). */
 export const CURRENT_CONSENT_VERSION = 'v2';
 
+/**
+ * The extra box shown only between drawings (Q12, D93): a membership bought after a drawing has
+ * ended earns no entries in it. Same wording on the website (framer VfgCore NO_ENTRIES_NOW_TEXT).
+ */
+export const NO_ENTRIES_NOW_TEXT =
+  "I understand this membership earns no entries in the drawing that has ended. Entries in a future drawing follow that drawing's Official Rules.";
+
 export function isKnownConsentVersion(version: string): boolean {
   return Object.hasOwn(CONSENT_TEXTS, version);
 }
@@ -40,6 +50,7 @@ export function isKnownConsentVersion(version: string): boolean {
 export function consentRecords(
   version: string,
   autoRenewLine: string,
+  noEntriesNow = false,
 ): Array<{ kind: ConsentKind; text: string }> {
   const texts = CONSENT_TEXTS[version];
   if (!texts) throw new Error(`Unknown consent text version: ${version}`);
@@ -47,5 +58,6 @@ export function consentRecords(
     { kind: 'terms_rules_refund', text: texts.terms_rules_refund },
     { kind: 'age_residency', text: texts.age_residency },
     { kind: 'recurring_auth', text: `${texts.recurring_auth}. ${autoRenewLine}` },
+    ...(noEntriesNow ? [{ kind: 'no_entries_now' as const, text: NO_ENTRIES_NOW_TEXT }] : []),
   ];
 }

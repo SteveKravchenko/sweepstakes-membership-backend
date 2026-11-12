@@ -1,4 +1,5 @@
 import { Hono, type MiddlewareHandler } from 'hono';
+import { flushAlerts, installAlertCapture } from './domain/alerts/index.js';
 import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { HTTPException } from 'hono/http-exception';
@@ -52,6 +53,15 @@ export function createApp(deps: AppDeps): Hono {
     c.header('Referrer-Policy', 'no-referrer');
     c.header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
   };
+  // Q20: every ALERT raised while answering is stored at the end (never breaks the answer).
+  installAlertCapture();
+  app.use('*', async (_c, next) => {
+    try {
+      await next();
+    } finally {
+      await flushAlerts(deps.db);
+    }
+  });
   app.use('/v1/*', apiHeaders);
   app.use('/health', apiHeaders);
   app.use('/v1/*', bodyLimit({ maxSize: 32 * 1024 }));

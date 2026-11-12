@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { AppDeps } from '../create-app.js';
 import { anetKeys } from '../config/env.js';
 import { getCurrentSweepstakes, listActiveTiers } from '../db/queries/catalog.js';
-import { isEnrollmentOpen } from '../domain/eligibility/index.js';
+import { salesState } from '../domain/sweepstakes/sales.js';
 import { buildTierPlans, monthsInWindow } from '../domain/plans/index.js';
 
 const ACCEPT_JS_URL = {
@@ -36,6 +36,7 @@ export function publicRoutes({ db, clock, config }: AppDeps): Hono {
   routes.get('/config/public', async (c) => {
     const now = clock.now();
     const s = await getCurrentSweepstakes(db, now);
+    const sales = await salesState(db, now, config.ENROLLMENT_FORCE_OPEN, s);
     c.header('Cache-Control', 'public, max-age=60');
     return c.json({
       sweepstakes: {
@@ -53,8 +54,9 @@ export function publicRoutes({ db, clock, config }: AppDeps): Hono {
         perPersonCap: s.perPersonCap,
       },
       // Payments off (D68): nothing to buy, no card form.
-      enrollmentOpen:
-        config.PAYMENTS_ENABLED && isEnrollmentOpen(s, now, config.ENROLLMENT_FORCE_OPEN),
+      enrollmentOpen: config.PAYMENTS_ENABLED && sales.open,
+      // Q12: open only because a drawing has ended; no entries until the next drawing exists.
+      betweenDrawings: config.PAYMENTS_ENABLED && sales.betweenDrawings,
       authorizeNet: config.PAYMENTS_ENABLED
         ? {
             environment: config.ANET_ENV,

@@ -40,6 +40,9 @@ param(
   [string]$CaFile = 'prod-ca-2021.crt',
   # D87: sign-up notices one per sign-up (each), one summary a day (daily) or none (off).
   [ValidateSet('each', 'daily', 'off')][string]$WaitlistNoticeMode = 'each',
+  # Q20: who gets the alert email, comma-separated (e.g. Elena + the developer). Empty: production
+  # sends it to WAITLIST_NOTICE_TO (info@); staging only stores the alerts (admin page).
+  [string]$AlertEmailTo = '',
   [switch]$DryRun,
   # Replaces only STAGING_ACCESS_PASSWORD (e.g. after it was shown to someone). The data keys
   # are never replaced by this script.
@@ -287,6 +290,7 @@ Add-Var 'POSTMARK_FROM' 'Voyage for Good <support@voyageforgood.org>' 'encrypted
 # mailbox and Postmark's Sandbox Activity; nothing is delivered.
 Add-Var 'WAITLIST_NOTICE_TO' 'info@voyageforgood.org' 'encrypted'
 Add-Var 'WAITLIST_NOTICE_MODE' $WaitlistNoticeMode.ToLowerInvariant() 'encrypted'
+if ($AlertEmailTo.Trim()) { Add-Var 'ALERT_EMAIL_TO' $AlertEmailTo.Trim() 'encrypted' }
 # The admin page (M4.2) answers only on the staging API address, not on the vercel.app URLs (M4.4).
 Add-Var 'ADMIN_HOST' 'api-staging.voyageforgood.org' 'encrypted'
 $postmarkToken = $null

@@ -911,6 +911,78 @@ describe('eligibility is checked on the server before any charge (REQ-ELIG-1/2/5
     expect(await res.json()).toMatchObject({ error: { code: 'ENROLLMENT_CLOSED' } });
     expect(t.gateway.charges).toHaveLength(0);
   });
+
+  it('Q12/D93: after the drawing ends a membership can still be bought, only with the no-entries box; it earns 0 entries', async () => {
+    t.clock.set(ctToInstant('2027-07-02', '12:00:00'));
+    // Without the box: refused before any charge.
+    const refused = await checkout(checkoutBody(), newKey());
+    expect(refused.status).toBe(422);
+    expect(await refused.json()).toMatchObject({
+      error: { code: 'VALIDATION', field: 'consents.noEntriesNow' },
+    });
+    expect(t.gateway.charges).toHaveLength(0);
+
+    const body = checkoutBody();
+    const res = await checkout(
+      { ...body, consents: { ...body.consents, noEntriesNow: true } } as Body,
+      newKey(),
+    );
+    expect(res.status).toBe(201);
+    expect(t.gateway.charges).toHaveLength(1);
+    const [membership] = await membershipsFor(body.member.email.toLowerCase());
+    // The box is on record with its exact wording, next to the other three.
+    const kinds = await rows<{ kind: string; text: string }>(
+      `select c.kind, c.text from app.consents c join app.memberships ms on ms.member_id = c.member_id
+       where ms.id = $1 order by c.kind`,
+      [membership!.id],
+    );
+    expect(kinds.map((k) => k.kind)).toEqual([
+      'age_residency',
+      'no_entries_now',
+      'recurring_auth',
+      'terms_rules_refund',
+    ]);
+    expect(kinds[1]!.text).toMatch(/earns no entries in the drawing that has ended/);
+    // The engine credits nothing for a purchase after the drawing (so no NSC row either).
+    const runs = await rows<{ total: number }>(
+      `select r.total from app.entry_runs r join app.memberships ms on ms.member_id = r.member_id
+       where ms.id = $1`,
+      [membership!.id],
+    );
+    expect(runs.length).toBeGreaterThan(0);
+    expect(runs.every((r) => r.total === 0)).toBe(true);
+  });
+
+  it('D93: during paid enrollment the extra box is neither needed nor recorded', async () => {
+    const body = checkoutBody();
+    const res = await checkout(
+      { ...body, consents: { ...body.consents, noEntriesNow: true } } as Body,
+      newKey(),
+    );
+    expect(res.status).toBe(201);
+    const [membership] = await membershipsFor(body.member.email.toLowerCase());
+    const kinds = await rows<{ kind: string }>(
+      `select c.kind from app.consents c join app.memberships ms on ms.member_id = c.member_id
+       where ms.id = $1`,
+      [membership!.id],
+    );
+    expect(kinds.map((k) => k.kind)).not.toContain('no_entries_now');
+  });
+
+  it('Q12: with "sales between drawings" turned off, a checkout after the drawing is refused', async () => {
+    t.clock.set(ctToInstant('2027-07-02', '12:00:00'));
+    await t.pg.query(
+      `insert into app.content_config (key, value) values ('sales_after_close', '{"enabled": false}')`,
+    );
+    try {
+      const res = await checkout(checkoutBody(), newKey());
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ error: { code: 'ENROLLMENT_CLOSED' } });
+      expect(t.gateway.charges).toHaveLength(0);
+    } finally {
+      await t.pg.query(`delete from app.content_config where key = 'sales_after_close'`);
+    }
+  });
 });
 
 describe('held for review (T33, REQ-CHK-10, D27)', () => {

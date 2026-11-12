@@ -22,6 +22,7 @@ import {
   subscriberListUploads,
   sweepstakes,
   tiers,
+  waitlistEvents,
 } from '../../src/db/schema';
 import { inviteAdmin } from '../../src/domain/admin/auth';
 import { stepAt, totpCode } from '../../src/domain/admin/totp';
@@ -30,8 +31,9 @@ import { firstPeriod } from '../../src/domain/billing/periods';
 import { processEntryJobs, rearmAllEntries } from '../../src/domain/entries/ledger';
 import { planVariant } from '../../src/domain/plans';
 import { FieldCipher } from '../../src/lib/crypto';
+import { log } from '../../src/lib/log';
 import { ctDate } from '../../src/lib/time';
-import { createTestApp, type TestApp } from '../helpers/app';
+import { BROWSER_HEADERS, createTestApp, type TestApp } from '../helpers/app';
 import { cloneTestDb, createTestDb, type TestDb } from '../helpers/db';
 import { ct } from '../helpers/entries';
 import { insertMember } from '../helpers/factories';
@@ -640,6 +642,87 @@ describe('NSC export, July 1 list, settings, payment checks', () => {
     expect(await auditActions()).toContain('waitlist.upload');
   });
 
+  it('unsubscribes CSV: preview, then the same file records the dated ones on our waitlist; another file is refused (REQ-ADMIN-5)', async () => {
+    const b = await signedInAdmin();
+    for (const email of ['w1@example.com', 'w2@example.com']) {
+      const res = await t.app.request('/v1/waitlist', {
+        method: 'POST',
+        headers: BROWSER_HEADERS,
+        body: JSON.stringify({ email }),
+      });
+      expect(res.status).toBe(202);
+    }
+    expect(await b.page('/admin/waitlist')).toContain('Unsubscribes from the email tool (CSV)');
+    const csv = [
+      'email,status,unsubscribed_at',
+      'w1@example.com,unsubscribed,2027-02-20T16:00:00Z',
+      'w2@example.com,unsubscribed,',
+      'notours@example.com,unsubscribed,2027-02-21T16:00:00Z',
+      '',
+    ].join('\n');
+    const preview = await b.upload('/admin/waitlist/unsubscribes/preview', {}, 'unsubs.csv', csv);
+    expect(preview.status).toBe(200);
+    const html = await preview.text();
+    expect(html).toContain('Unsubscribed, with a date');
+    expect(
+      await t.db.select().from(waitlistEvents).where(eq(waitlistEvents.type, 'unsubscribe')),
+    ).toHaveLength(0);
+    const sha = /name="sha" value="([0-9a-f]{64})"/.exec(html)![1]!;
+    await b.upload(
+      '/admin/waitlist/unsubscribes/confirm',
+      { sha },
+      'unsubs.csv',
+      `${csv}late@example.com,unsubscribed,2027-02-22T16:00:00Z\n`,
+    );
+    expect(await b.flash('/admin/waitlist')).toContain('not the file you just checked');
+    await b.upload('/admin/waitlist/unsubscribes/confirm', { sha }, 'unsubs.csv', csv);
+    expect(await b.flash('/admin/waitlist')).toContain('1 unsubscribe(s) recorded');
+    const events = await t.db
+      .select()
+      .from(waitlistEvents)
+      .where(eq(waitlistEvents.type, 'unsubscribe'));
+    expect(events).toHaveLength(1);
+    expect(events[0]!.source).toBe('csv_import');
+    // On record before the work starts, and again with the outcome (review of D92, L3).
+    expect(await auditActions()).toEqual(
+      expect.arrayContaining(['waitlist.unsubscribes_import', 'waitlist.unsubscribes_import.done']),
+    );
+  });
+
+  it('unsubscribes CSV: a real-size export (over 64 KB) is accepted; an unreadable file gets a message (M5, L1)', async () => {
+    const b = await signedInAdmin();
+    const rows = Array.from(
+      { length: 900 },
+      (_, i) => `person.${i}@example.com,unsubscribed,2027-02-20T16:00:00Z,${'x'.repeat(80)}`,
+    );
+    const big = ['email,status,unsubscribed_at,notes', ...rows, ''].join('\n');
+    expect(big.length).toBeGreaterThan(64 * 1024);
+    const preview = await b.upload('/admin/waitlist/unsubscribes/preview', {}, 'big.csv', big);
+    expect(preview.status).toBe(200);
+    expect(await preview.text()).toContain('Unsubscribed, with a date');
+
+    const res = await b.upload(
+      '/admin/waitlist/unsubscribes/preview',
+      {},
+      'wrong.csv',
+      'name,city\nAvery,Austin\n',
+    );
+    expect(res.status).toBe(303);
+    expect(await b.flash('/admin/waitlist')).toContain("This file can't be read");
+  });
+
+  it('payment checks list the recent system alerts, one line per kind, escaped (Q20)', async () => {
+    const b = await signedInAdmin();
+    log.error('ALERT: test kind <script>x</script>', { membershipId: 'ms-1' });
+    log.error('ALERT: test kind <script>x</script>', { membershipId: 'ms-2' });
+    await b.page('/admin'); // any request stores what was raised before it
+    const html = await b.page('/admin/payments');
+    expect(html).toContain('Recent system alerts');
+    expect(html).toContain('test kind &lt;script&gt;x&lt;/script&gt;');
+    expect(html).not.toContain('<script>x');
+    expect(html).toMatch(/>2 \(since /);
+  });
+
   it('after Q2 ends and Q3 exists, the pages still default to Q2 (the latest started drawing)', async () => {
     const b0 = await signedInAdmin();
     await b0.post('/admin/settings/drawing-new', {
@@ -747,6 +830,31 @@ describe('NSC export, July 1 list, settings, payment checks', () => {
         'sweepstakes.create',
       ]),
     );
+  });
+
+  it('sales between drawings (Q12): on by default, turned off and back on, audited, on/off only', async () => {
+    const b = await signedInAdmin();
+    const page = await b.page('/admin/settings');
+    expect(page).toContain('Sales between drawings');
+    expect(page).toContain('<option value="on" selected>');
+    await b.post('/admin/settings/sales', { enabled: 'maybe' });
+    expect(await b.flash('/admin/settings')).toContain('Choose on or off');
+    await b.post('/admin/settings/sales', { enabled: 'off' });
+    expect(await b.flash('/admin/settings')).toContain('no new memberships between drawings');
+    expect(await b.page('/admin/settings')).toContain('<option value="off" selected>');
+    const [row] = await t.db
+      .select()
+      .from(contentConfig)
+      .where(eq(contentConfig.key, 'sales_after_close'));
+    expect(row!.value).toEqual({ enabled: false });
+    await b.post('/admin/settings/sales', { enabled: 'on' });
+    expect(await b.flash('/admin/settings')).toContain('can be bought between drawings');
+    const audits = await t.db
+      .select()
+      .from(adminAuditLog)
+      .where(eq(adminAuditLog.action, 'sales.after_close'));
+    expect(audits.map((a) => a.after)).toEqual([{ enabled: false }, { enabled: true }]);
+    expect(audits[0]!.before).toEqual({ enabled: true, default: true });
   });
 
   it('privacy retention (decision 6, D85): 4 years by default, changed and audited, 1 to 10 only', async () => {
@@ -860,6 +968,53 @@ describe('NSC export, July 1 list, settings, payment checks', () => {
     const [o] = await t.db.select().from(payments).where(eq(payments.id, other.paymentId));
     expect(o!.status).toBe('captured');
     expect(await auditActions()).toContain('payment.not_settled');
+  });
+
+  it('"Recalculate entries" works a member out again, audited; a frozen drawing stays as sent (REQ-ADMIN-2)', async () => {
+    const b = await signedInAdmin();
+    const a = await join({ email: 'recalc@example.com' });
+    const page = await b.page(`/admin/members/${a.memberId}`);
+    expect(page).toContain('Recalculate entries');
+    await b.post(`/admin/members/${a.memberId}/recalculate`, {});
+    expect(await b.flash(`/admin/members/${a.memberId}`)).toContain('Entries worked out again');
+    const [first] = await t.db
+      .select()
+      .from(adminAuditLog)
+      .where(eq(adminAuditLog.action, 'entries.recalculate'));
+    expect(first!.after).toMatchObject({ written: 1, frozen: 0 });
+    // After the NSC file the drawing is frozen: the button changes nothing.
+    await t.db.insert(exports).values({
+      sweepstakesId: (await q2()).id,
+      createdBy: 'admin:test',
+      rowCount: 1,
+      sha256: 'z'.repeat(64),
+    });
+    await b.post(`/admin/members/${a.memberId}/recalculate`, {});
+    const rows = await t.db
+      .select()
+      .from(adminAuditLog)
+      .where(eq(adminAuditLog.action, 'entries.recalculate'));
+    expect(rows.at(-1)!.after).toMatchObject({ written: 0, frozen: 1 });
+  });
+
+  it('payment checks list each automatic fix with its member, not only a count (REQ-ADMIN-7)', async () => {
+    const b = await signedInAdmin();
+    const a = await join({ email: 'fixed@example.com' });
+    await t.db.insert(reconciliationRuns).values({
+      startedAt: t.clock.now(),
+      finishedAt: t.clock.now(),
+      settledFrom: t.clock.now(),
+      summary: { alerts: 0, fixed: 1, compared: 1 },
+      findings: [
+        { kind: 'void_missed', severity: 'fixed', transId: a.transId, detail: 'membership_ended' },
+      ],
+    });
+    const html = await b.page('/admin/payments');
+    expect(html).toContain('Fixed automatically');
+    expect(html).toContain('void missed');
+    expect(html).toContain('membership ended');
+    expect(html).toContain(`href="/admin/members/${a.memberId}"`);
+    expect(html).toContain('No alerts.');
   });
 
   it('overview and audit pages render for the admin', async () => {

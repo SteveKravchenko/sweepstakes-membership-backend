@@ -256,6 +256,33 @@ export function renderWaitlistSummary(m: {
   );
 }
 
+/**
+ * To Elena + the developer, at most once an hour (Q20): the system's new ALERTs, grouped by kind.
+ * Ids and counts only; what each one means and what to do is in the operations guide.
+ */
+export function renderAlertDigest(m: {
+  environment: string;
+  total: number;
+  lines: string[];
+  moreKinds: number;
+  adminUrl: string | null;
+}): RenderedEmail {
+  const where = m.environment === 'production' ? '' : ` (${m.environment})`;
+  return compose(
+    'alert_digest',
+    `Voyage for Good${where}: ${m.total} new ${m.total === 1 ? 'alert' : 'alerts'}`,
+    null,
+    [
+      `The system raised ${m.total} new ${m.total === 1 ? 'alert' : 'alerts'}${where}. Times are Central Time.`,
+      ...m.lines,
+      ...(m.moreKinds > 0 ? [`…and ${m.moreKinds} more kinds, listed on the admin page.`] : []),
+      'What each alert means and what to do: the operations guide, section 11 ("When something needs a person").',
+      ...(m.adminUrl ? [{ button: 'Open the payment checks', url: m.adminUrl }] : []),
+    ],
+    'Sent by the Voyage for Good system, at most once an hour, only when there are new alerts.',
+  );
+}
+
 /** To the client, one per website sign-up (agreed with Kirill; M3 decision 8). */
 export function renderWaitlistNotice(m: {
   email: string;

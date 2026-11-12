@@ -32,6 +32,7 @@ import {
   formatExpiry,
   formFromRequest,
   LOCKED_NOTE,
+  NO_ENTRIES_NOW_TEXT,
   loginRedirect,
   newIdempotencyKey,
   PENDING_STORAGE_KEY,
@@ -79,7 +80,8 @@ import {
   type Tone,
 } from './VfgUi.tsx';
 
-type Preview = 'form' | 'errors' | 'processing' | 'declined' | 'success' | 'held' | 'closed';
+type Preview =
+  'form' | 'errors' | 'processing' | 'declined' | 'success' | 'held' | 'closed' | 'between';
 
 interface Props extends ServerProps, StyleProps {
   showTitles?: boolean;
@@ -105,6 +107,10 @@ interface Props extends ServerProps, StyleProps {
 /** Q25 default (Elena to confirm): entries come only from paid months of the drawing. */
 export const ENTRIES_NOTE =
   '*Entries are earned for each paid month from April 1 to June 30, 2027.';
+
+/** After a drawing has ended (Q12, D93): shown instead of the entries note. */
+export const BETWEEN_DRAWINGS_NOTE =
+  'The drawing has ended: a membership bought now earns no entries in it.';
 
 /** The submit button's wording is required by the Official Rules: not a property. */
 const BUTTON_LABEL = 'BECOME A MEMBER';
@@ -164,6 +170,10 @@ export default function Checkout(props: Props) {
   const base = useApiBase(props);
   const design = isDesignMode();
   const config = usePublicConfig(base, true);
+  // After a drawing has ended (Q12, D93): no entries now, and one more box to tick.
+  const betweenDrawings =
+    (design && preview === 'between') ||
+    (!design && config.state === 'ready' && config.data.betweenDrawings === true);
   const plan = useStore(checkoutPlan);
   const [form, setForm] = useState<CheckoutForm>(EMPTY_CHECKOUT_FORM);
   const [errors, setErrors] = useState<Partial<Record<CheckoutField, string>>>({});
@@ -219,7 +229,7 @@ export default function Checkout(props: Props) {
     if (design) return;
     await once.run(async () => {
       const before = keys.current;
-      const problems = checkoutProblems(form, ctToday());
+      const problems = checkoutProblems(form, ctToday(), betweenDrawings);
       if (before.pinned) {
         // Only the card can change while we check the earlier payment.
         for (const field of Object.keys(problems) as CheckoutField[]) {
@@ -581,12 +591,24 @@ export default function Checkout(props: Props) {
         >
           {CONSENT_TEXTS.recurringAuth}
         </Checkbox>
+        {betweenDrawings ? (
+          <Checkbox
+            s={s}
+            name="noEntriesNow"
+            checked={form.noEntriesNow}
+            onChange={(v) => set('noEntriesNow', v)}
+            error={shownErrors.noEntriesNow}
+            disabled={lockedFields}
+          >
+            {NO_ENTRIES_NOW_TEXT}
+          </Checkbox>
+        ) : null}
       </div>
 
       {/* Kirill's asterisks on the entry numbers link here: #entries-note (Q25). */}
       <p id="entries-note" style={s.muted}>
-        {entriesNote} No purchase necessary. See {link(rulesPath, 'Official Rules')} for a free
-        method of entry.
+        {betweenDrawings ? BETWEEN_DRAWINGS_NOTE : entriesNote} No purchase necessary. See{' '}
+        {link(rulesPath, 'Official Rules')} for a free method of entry.
       </p>
 
       {shownBanner ? (
@@ -733,7 +755,7 @@ addPropertyControls(Checkout, {
   rulesPath: { type: ControlType.String, title: 'Rules page', defaultValue: '/official-rules' },
   refundPath: { type: ControlType.String, title: 'Refund page', defaultValue: '/refund-policy' },
   preview: previewControl(
-    ['form', 'errors', 'processing', 'declined', 'success', 'held', 'closed'],
+    ['form', 'errors', 'processing', 'declined', 'success', 'held', 'closed', 'between'],
     [
       'Form',
       'Field errors',
@@ -742,6 +764,7 @@ addPropertyControls(Checkout, {
       'Success',
       'Payment review',
       'Enrollment closed',
+      'Between drawings',
     ],
   ),
   ...styleControls,

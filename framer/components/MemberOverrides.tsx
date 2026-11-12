@@ -14,6 +14,7 @@
  */
 import type { ComponentType } from 'react';
 import {
+  apiBase,
   dashboardTexts,
   safeLink,
   SERVERS,
@@ -21,6 +22,7 @@ import {
   type DashboardText,
 } from './VfgCore.tsx';
 import {
+  DEFAULT_SERVER,
   goTo,
   isDesignMode,
   memberSettings,
@@ -177,7 +179,8 @@ export function withLogout(Component: ComponentType<Props>): ComponentType<Props
       <Component
         {...props}
         onClick={() => {
-          const base = settings?.base ?? SERVERS.live;
+          // No MemberSettings on the page: the components' default server (D74), never a fixed one.
+          const base = settings?.base ?? apiBase(DEFAULT_SERVER) ?? SERVERS.staging;
           // keepalive: the request finishes even if the click also opens another page.
           void fetch(`${base}/v1/auth/logout`, {
             method: 'POST',
