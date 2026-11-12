@@ -59,6 +59,7 @@ import {
   safeNextPath,
   submitCheckout,
   toE164,
+  NO_ENTRIES_NOW_TEXT,
   UNCONFIRMED_MESSAGE,
   US_STATES,
   type ApiResult,
@@ -72,6 +73,7 @@ import {
 import {
   CONSENT_TEXTS as SERVER_CONSENTS,
   CURRENT_CONSENT_VERSION,
+  NO_ENTRIES_NOW_TEXT as SERVER_NO_ENTRIES_NOW_TEXT,
 } from '../../src/domain/checkout/consents';
 import { checkoutBody, IDEMPOTENCY_KEY } from '../../src/domain/checkout/input';
 import { ELIGIBLE_STATES, EXCLUDED_REGIONS } from '../../src/domain/eligibility';
@@ -139,6 +141,12 @@ describe('copies of server rules stay identical (no drift)', () => {
     };
     const parsed = checkoutBody.safeParse(body);
     expect(parsed.success).toBe(true);
+    // Between drawings (D93) the extra box is accepted too.
+    const between = checkoutRequest(
+      { ...VALID, noEntriesNow: true },
+      { tier: 'patron', period: 'annual' },
+    );
+    expect(checkoutBody.safeParse({ ...body, consents: between.consents }).success).toBe(true);
     expect(body.member).toMatchObject({
       email: 'Avery.Lane@Example.com',
       dob: '1985-06-15',
@@ -259,7 +267,23 @@ describe('form checks (the server checks again)', () => {
       /New York and Florida/,
     );
     const empty = checkoutProblems(EMPTY_CHECKOUT_FORM, TODAY);
-    expect(Object.keys(empty).sort()).toEqual(Object.keys(EMPTY_CHECKOUT_FORM).sort());
+    // The 'no entries now' box only between drawings (D93).
+    const always = Object.keys(EMPTY_CHECKOUT_FORM).filter((k) => k !== 'noEntriesNow');
+    expect(Object.keys(empty).sort()).toEqual(always.sort());
+    expect(Object.keys(checkoutProblems(EMPTY_CHECKOUT_FORM, TODAY, true)).sort()).toEqual(
+      Object.keys(EMPTY_CHECKOUT_FORM).sort(),
+    );
+  });
+
+  it('between drawings (D93): the box is required and sent only when ticked', () => {
+    expect(checkoutProblems(VALID, TODAY, true).noEntriesNow).toBeDefined();
+    expect(checkoutProblems({ ...VALID, noEntriesNow: true }, TODAY, true)).toEqual({});
+    const plan = { tier: 'explorer', period: 'monthly' as const };
+    expect(checkoutRequest(VALID, plan).consents).not.toHaveProperty('noEntriesNow');
+    expect(checkoutRequest({ ...VALID, noEntriesNow: true }, plan).consents.noEntriesNow).toBe(
+      true,
+    );
+    expect(NO_ENTRIES_NOW_TEXT).toBe(SERVER_NO_ENTRIES_NOW_TEXT);
   });
 
   it('cards: brand, Luhn, expiry, code (Visa, Mastercard, Discover only: Q21)', () => {

@@ -19,7 +19,7 @@ import {
   waitlistEvents,
   waitlistSubscribers,
 } from '../../src/db/schema';
-import { recordRefund, turnRenewalOff } from '../../src/domain/billing/lifecycle';
+import { recordChargeback, recordRefund, turnRenewalOff } from '../../src/domain/billing/lifecycle';
 import { firstPeriod } from '../../src/domain/billing/periods';
 import {
   addEntryCorrection,
@@ -308,6 +308,26 @@ describe('entry ledger: freeze, corrections, VIP, robustness', () => {
         actor: 'dev:steve',
       }),
     ).rejects.toThrow(/NSC file was already made/);
+  });
+
+  it('T57: a chargeback recorded after the NSC file leaves the frozen run as it was sent (N6, D91)', async () => {
+    const m = await seed();
+    await processEntryJobs(deps, { memberId: m.memberId });
+    await t.db.insert(exports).values({
+      sweepstakesId: q2.id,
+      createdBy: 'admin:test',
+      rowCount: 1,
+      sha256: 'y'.repeat(64),
+    });
+    await recordChargeback(deps, {
+      chargeTransId: m.chargeTransId,
+      at: clock.now(),
+      actor: 'webhook',
+    });
+    expect((await recomputeEntries(deps, q2, m.memberId)).outcome).toBe('frozen');
+    await processEntryJobs(deps, {});
+    expect(await runsOf(m.memberId)).toHaveLength(1);
+    expect((await latest(m.memberId)).total).toBe(10);
   });
 
   it('a developer correction is an input fact with an adjustment line (admins cannot edit, D39)', async () => {

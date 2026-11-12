@@ -13,6 +13,7 @@
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono, type Context } from 'hono';
+import { purgeOldAlerts, queueAlertDigest } from '../domain/alerts/index.js';
 import type { AppDeps } from '../create-app.js';
 import { paymentsOffStatus, reportPaymentsOff } from '../domain/billing/payments-off.js';
 import { reconcile } from '../domain/billing/reconcile.js';
@@ -95,8 +96,16 @@ export function cronRoutes(deps: AppDeps): Hono {
       : 0;
     // D87: sign-ups held back by daily mode, one email per earlier day, from 07:00 CT, once.
     const waitlistSummaries = await queueWaitlistSummary(deps.db, deps.config, deps.clock.now());
+    // Q20: the new ALERTs, at most one email an hour. Its failure never stops member emails
+    // (review of D92, M1); logged without 'ALERT:', so it can't feed itself.
+    const alertEmail = await queueAlertDigest(deps.db, deps.config, deps.clock.now()).catch(
+      (error: unknown) => {
+        log.error('Alert email could not be queued', { error });
+        return false;
+      },
+    );
     const emails = await processEmailJobs(emailDepsFrom(deps), { budgetMs: 40_000 });
-    return c.json({ ok: true, reminders, waitlistSummaries, emails });
+    return c.json({ ok: true, reminders, waitlistSummaries, alertEmail, emails });
   });
 
   // Hourly: whatever is due (failed retries, anything a request left behind, the nightly backlog).
@@ -157,6 +166,7 @@ export function cronRoutes(deps: AppDeps): Hono {
     // Retention (D35, M4.3): finished checkouts' kept payloads are erased after 30 days.
     const purgedPayloads = await purgeCheckoutPayloads(deps.db, deps.clock.now());
     const purgedRateLimits = await purgeRateLimits(deps.db, deps.clock.now());
+    const purgedAlerts = await purgeOldAlerts(deps.db, deps.clock.now());
     // Decision 6 (D85): erased members' records go once the admin's retention period is over.
     // Time-boxed, and a member that can't be removed is counted, not thrown (review M1, L3).
     const retention = await purgeErasedMembers(
@@ -176,6 +186,7 @@ export function cronRoutes(deps: AppDeps): Hono {
         settingsProblems,
         purgedPayloads,
         purgedRateLimits,
+        purgedAlerts,
         purgedErasedMembers: retention.purged,
         purgeFailures: retention.failed,
       },

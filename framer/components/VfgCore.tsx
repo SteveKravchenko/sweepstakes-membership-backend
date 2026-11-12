@@ -177,6 +177,8 @@ export interface PlansResponse {
 export interface PublicConfig {
   sweepstakes: { code: string; name: string; drawDate: string; perPersonCap: number };
   enrollmentOpen: boolean;
+  /** Sold after a drawing has ended (Q12): no entries now; the checkout asks to confirm (D93). */
+  betweenDrawings?: boolean;
   /** null while payments are off (the live server before the merchant account): no card form. */
   authorizeNet: {
     environment: 'sandbox' | 'production';
@@ -293,7 +295,8 @@ export interface Dashboard {
     drawDate: string;
     daysUntilDraw: number;
   };
-  contributions: { month: string; amountCents: number; amount: string }[];
+  /** `funded`: "what it funded" that month (Q11b); missing from an older server, null until Elena sets the impact formula. */
+  contributions: { month: string; amountCents: number; amount: string; funded?: string | null }[];
 }
 
 export interface Entries {
@@ -676,6 +679,10 @@ export const CONSENT_TEXTS = {
     'I authorize Voyage for Good LLC to charge my card on a recurring basis until I cancel',
 } as const;
 
+/** The extra box between drawings only (D93); word for word the server's NO_ENTRIES_NOW_TEXT. */
+export const NO_ENTRIES_NOW_TEXT =
+  "I understand this membership earns no entries in the drawing that has ended. Entries in a future drawing follow that drawing's Official Rules.";
+
 export interface CheckoutForm extends CardFields {
   email: string;
   firstName: string;
@@ -689,6 +696,8 @@ export interface CheckoutForm extends CardFields {
   termsRulesRefund: boolean;
   ageResidency: boolean;
   recurringAuth: boolean;
+  /** Shown and required only between drawings (D93). */
+  noEntriesNow: boolean;
 }
 
 export type CheckoutField = keyof CheckoutForm;
@@ -710,12 +719,14 @@ export const EMPTY_CHECKOUT_FORM: CheckoutForm = {
   termsRulesRefund: false,
   ageResidency: false,
   recurringAuth: false,
+  noEntriesNow: false,
 };
 
 /** Every problem on the form, keyed by field (shown under each field). */
 export function checkoutProblems(
   form: CheckoutForm,
   today: string,
+  betweenDrawings = false,
 ): Partial<Record<CheckoutField, string>> {
   const problems: Partial<Record<CheckoutField, string>> = {};
   if (!isEmail(form.email)) problems.email = MESSAGES.email;
@@ -733,6 +744,7 @@ export function checkoutProblems(
   for (const box of ['termsRulesRefund', 'ageResidency', 'recurringAuth'] as const) {
     if (!form[box]) problems[box] = MESSAGES.consent;
   }
+  if (betweenDrawings && !form.noEntriesNow) problems.noEntriesNow = MESSAGES.consent;
   return problems;
 }
 
@@ -765,6 +777,8 @@ export function checkoutRequest(
       termsRulesRefund: form.termsRulesRefund,
       ageResidency: form.ageResidency,
       recurringAuth: form.recurringAuth,
+      // Only when ticked (between drawings): every other purchase sends the same body as before.
+      ...(form.noEntriesNow ? { noEntriesNow: true } : {}),
     },
   };
 }
@@ -954,6 +968,7 @@ export function pendingFromStore(raw: string | null, now: number): CheckoutKeySt
     if (typeof c[box] !== 'boolean') return null;
     consents[box] = c[box];
   }
+  if (c.noEntriesNow === true) consents.noEntriesNow = true;
   return { key: value.key, pinned: { tier: p.tier, period: p.period, member, consents } };
 }
 
@@ -976,6 +991,7 @@ export function formFromRequest(r: CheckoutRequestBody): CheckoutForm {
     termsRulesRefund: r.consents.termsRulesRefund === true,
     ageResidency: r.consents.ageResidency === true,
     recurringAuth: r.consents.recurringAuth === true,
+    noEntriesNow: r.consents.noEntriesNow === true,
   };
 }
 

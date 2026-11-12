@@ -19,7 +19,7 @@ import { and, asc, eq, inArray, isNull, lt, notInArray, or, sql } from 'drizzle-
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { AppConfig } from '../../config/env.js';
 import type { Db } from '../../db/client.js';
-import { findTier, getCurrentSweepstakes, type TierRecord } from '../../db/queries/catalog.js';
+import { findTier, type TierRecord } from '../../db/queries/catalog.js';
 import {
   checkoutAttempts,
   consents,
@@ -43,7 +43,8 @@ import { log } from '../../lib/log.js';
 import type { Clock } from '../../lib/time.js';
 import { firstPeriod, type BillingPeriod } from '../billing/periods.js';
 import { billingDay, planName } from '../billing/schedule.js';
-import { assertEligible, assertEnrollmentOpen } from '../eligibility/index.js';
+import { assertEligible } from '../eligibility/index.js';
+import { salesState } from '../sweepstakes/sales.js';
 import { formatUsPhone, normalizeEmail } from '../members/contact.js';
 import { planVariant } from '../plans/index.js';
 import { consentRecords } from './consents.js';
@@ -92,6 +93,8 @@ interface AttemptPayload {
    */
   nameOnCard?: string;
   consentsVersion: string;
+  /** Bought between drawings: the "no entries now" box was ticked (D93). */
+  noEntriesNow?: boolean;
   ip: string;
   userAgent: string | null;
 }
@@ -213,17 +216,34 @@ async function checkout(
   const now = deps.clock.now();
   const tier = await findTier(deps.db, input.tier);
   if (!tier?.active) throw new ApiError(422, 'VALIDATION', 'tier is not a valid tier', 'tier');
-  assertEnrollmentOpen(
-    await getCurrentSweepstakes(deps.db, now),
-    now,
-    deps.config.ENROLLMENT_FORCE_OPEN,
-  );
+  // The drawing's paid enrollment, or between drawings when the admin setting allows it (Q12).
+  const sales = await salesState(deps.db, now, deps.config.ENROLLMENT_FORCE_OPEN);
+  if (!sales.open) {
+    throw new ApiError(409, 'ENROLLMENT_CLOSED', 'Membership enrollment is not open right now.');
+  }
+  // Between drawings nobody pays without seeing that there are no entries now (D93).
+  if (sales.betweenDrawings && !input.consents.noEntriesNow) {
+    throw new ApiError(
+      422,
+      'VALIDATION',
+      'Please confirm that this membership earns no entries in the drawing that has ended.',
+      'consents.noEntriesNow',
+    );
+  }
   assertEligible({ dob: input.member.dob, state: input.member.state }, now);
 
   const email = normalizeEmail(input.member.email);
   // An earlier attempt for this email may have charged without us knowing: settle it first.
   await settleOpenAttempts(deps, email);
-  const attempt = await createAttempt(deps, input, meta, requestHash, tier, email);
+  const attempt = await createAttempt(
+    deps,
+    input,
+    meta,
+    requestHash,
+    tier,
+    email,
+    sales.betweenDrawings,
+  );
   return finish(
     deps,
     await afterMoneyMayMove(attempt.id, () =>
@@ -321,12 +341,14 @@ async function createAttempt(
   requestHash: string,
   tier: TierRecord,
   email: string,
+  betweenDrawings: boolean,
 ): Promise<Attempt> {
   const now = deps.clock.now();
   const payload: AttemptPayload = {
     member: input.member,
     ...(input.payment.nameOnCard ? { nameOnCard: input.payment.nameOnCard } : {}),
     consentsVersion: input.consents.version,
+    ...(betweenDrawings && input.consents.noEntriesNow ? { noEntriesNow: true } : {}),
     ip: meta.ip,
     userAgent: meta.userAgent?.slice(0, 300) ?? null,
   };
@@ -838,9 +860,13 @@ async function record(deps: CheckoutDeps, attempt: Attempt): Promise<Attempt> {
       actor: 'member',
     });
 
-    // Proof of the three checkboxes, with the exact wording (REQ-ELIG-3).
+    // Proof of the checkboxes, with the exact wording (REQ-ELIG-3; between drawings also D93).
     await tx.insert(consents).values(
-      consentRecords(payload.consentsVersion, plan.autoRenewLine).map((c) => ({
+      consentRecords(
+        payload.consentsVersion,
+        plan.autoRenewLine,
+        payload.noEntriesNow === true,
+      ).map((c) => ({
         checkoutAttemptId: attempt.id,
         memberId,
         kind: c.kind,

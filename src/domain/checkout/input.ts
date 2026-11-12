@@ -53,6 +53,8 @@ export const checkoutBody = z.object({
     termsRulesRefund: ticked,
     ageResidency: ticked,
     recurringAuth: ticked,
+    /** Between drawings only (Q12, D93): ticked = no entries in the drawing that has ended. */
+    noEntriesNow: ticked.optional(),
   }),
   /** Accept.js nonce. Card data never reaches this server (REQ-CHK-2). */
   payment: z.object({ opaqueData: acceptNonce, nameOnCard: nameOnCardField.optional() }),

@@ -8,6 +8,7 @@ import {
   brandName,
   EMAIL_TEMPLATES,
   escapeHtml,
+  renderAlertDigest,
   renderCancellation,
   renderCardUpdated,
   renderPasswordLink,
@@ -84,6 +85,16 @@ function all(firstName = 'Avery'): RenderedEmail[] {
       email: 'new.signup@example.com',
       signedUpAt: 'February 15, 2027 at 12:00 PM',
       sourcePage: '/join',
+    }),
+    renderAlertDigest({
+      environment: 'staging',
+      total: 3,
+      lines: [
+        `renewal charge rejected for ${firstName} (2 times)`,
+        'webhook given up (Apr 10, 7:00 AM)',
+      ],
+      moreKinds: 0,
+      adminUrl: 'https://api-staging.voyageforgood.org/admin/payments',
     }),
   ];
 }

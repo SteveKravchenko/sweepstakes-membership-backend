@@ -30,8 +30,13 @@ import {
   recordVoid,
   turnRenewalOff,
 } from '../billing/lifecycle.js';
-import { rearmAllEntries } from '../entries/ledger.js';
+import { rearmAllEntries, recomputeMember } from '../entries/ledger.js';
 import { entrySettingsSchema } from '../entries/settings.js';
+import {
+  DEFAULT_SALES_AFTER_CLOSE,
+  SALES_AFTER_CLOSE_KEY,
+  salesAfterCloseSchema,
+} from '../sweepstakes/sales.js';
 import { SWEEPSTAKES_LOCK } from '../sweepstakes/manage.js';
 
 export interface ActionDeps {
@@ -110,6 +115,64 @@ export async function adminRenewalOff(
     { cancelAtPeriodEnd: false },
     { cancelAtPeriodEnd: true, memberId: m.memberId },
   );
+}
+
+/**
+ * "Recalculate entries" on a member (REQ-ADMIN-2): works their entries out again now instead of
+ * waiting for the hourly job. Never an edit: the same calculation from payments and the rules; a
+ * drawing whose NSC file exists stays as it was sent (frozen). Returns what happened per drawing.
+ */
+export async function adminRecalculateEntries(
+  deps: ActionDeps & { lookupKey: Buffer },
+  actor: string,
+  memberId: string,
+): Promise<{ written: number; unchanged: number; frozen: number }> {
+  const [m] = await deps.db
+    .select({ id: members.id })
+    .from(members)
+    .where(eq(members.id, requireId(memberId, 'Member')));
+  if (!m) throw new AdminActionError('Member not found');
+  const outcomes = await recomputeMember(deps, m.id);
+  const count = (o: string) => outcomes.filter((x) => x === o).length;
+  const result = {
+    written: count('written'),
+    unchanged: count('unchanged'),
+    frozen: count('frozen'),
+  };
+  await audit(deps.db, actor, 'entries.recalculate', { type: 'member', id: m.id }, null, result);
+  return result;
+}
+
+/**
+ * Settings → Sales between drawings (Q12): whether memberships can still be bought after a
+ * drawing ends (they earn entries only once the next drawing is added). Audited.
+ */
+export async function adminUpdateSalesAfterClose(
+  deps: ActionDeps,
+  actor: string,
+  input: { enabled: string },
+): Promise<{ enabled: boolean }> {
+  if (input.enabled !== 'on' && input.enabled !== 'off') {
+    throw new AdminActionError('Choose on or off');
+  }
+  const value = salesAfterCloseSchema.parse({ enabled: input.enabled === 'on' });
+  const [before] = await deps.db
+    .select()
+    .from(contentConfig)
+    .where(eq(contentConfig.key, SALES_AFTER_CLOSE_KEY));
+  await deps.db
+    .insert(contentConfig)
+    .values({ key: SALES_AFTER_CLOSE_KEY, value })
+    .onConflictDoUpdate({ target: contentConfig.key, set: { value } });
+  await audit(
+    deps.db,
+    actor,
+    'sales.after_close',
+    { type: 'setting', id: SALES_AFTER_CLOSE_KEY },
+    before?.value ?? { enabled: DEFAULT_SALES_AFTER_CLOSE, default: true },
+    value,
+  );
+  return value;
 }
 
 /** A refund done in Authorize.Net was our billing error: its payment's entries come back (A12). */
