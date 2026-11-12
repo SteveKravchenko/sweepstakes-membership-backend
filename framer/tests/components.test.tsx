@@ -7,7 +7,7 @@
 import type { ComponentType, ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
-import BillingHistory, { paymentRows } from '../components/BillingHistory.tsx';
+import BillingHistory, { monthlyRows, paymentRows } from '../components/BillingHistory.tsx';
 import CardUpdate from '../components/CardUpdate.tsx';
 import ChangePassword from '../components/ChangePassword.tsx';
 import Checkout, { ENTRIES_NOTE } from '../components/Checkout.tsx';
@@ -412,5 +412,19 @@ describe('the Server property (Staging until the live server is up, D74)', () =>
       const server = propertyControlsOf(component)?.server as { defaultValue?: string } | undefined;
       expect(server?.defaultValue, name).toBe('staging');
     }
+  });
+});
+
+describe('BillingHistory month by month (Q11b)', () => {
+  it('monthlyRows: "what it funded" under each month once the server sends it', () => {
+    const rows = monthlyRows({
+      contributions: [
+        { month: '2027-04', amountCents: 2500, amount: '$25.00', funded: '5 acres protected' },
+        { month: '2027-05', amountCents: 2500, amount: '$25.00', funded: null },
+        { month: '2027-06', amountCents: 2500, amount: '$25.00' },
+      ],
+    } as unknown as Parameters<typeof monthlyRows>[0]);
+    expect(rows.map((r) => r.detail)).toEqual(['Funded: 5 acres protected', '', '']);
+    expect(rows.map((r) => r.amount)).toEqual(['$25.00', '$25.00', '$25.00']);
   });
 });

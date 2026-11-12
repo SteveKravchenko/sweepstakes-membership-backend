@@ -124,6 +124,22 @@ async function tierInfo(db: Db): Promise<Map<string, TierInfo>> {
   return new Map(rows.map((r) => [r.code, r]));
 }
 
+/**
+ * "What it funded" for one month (REQ-DASH-1, Q11b): the impact formula Elena sets on the admin
+ * page applied to that month's net payment, e.g. "2.5 acres protected". Null until she sets it,
+ * and for a month that nets to nothing. One decimal below 10 units, whole units above.
+ */
+export function fundedText(
+  cents: number,
+  unit: string | null,
+  centsPerUnit: number | null,
+): string | null {
+  if (!unit || centsPerUnit === null || cents <= 0) return null;
+  const units = cents / centsPerUnit;
+  const shown = units >= 10 ? Math.floor(units) : Math.floor(units * 10) / 10;
+  return shown > 0 ? `${shown.toLocaleString('en-US')} ${unit}` : null;
+}
+
 /** The payment history, newest first (REQ-DASH-1 "your impact, month by month"). */
 export async function memberPayments(db: Db, memberId: string, now: Date): Promise<PaymentView[]> {
   const [records, names] = await Promise.all([memberRecords(db, memberId, now), tierInfo(db)]);
@@ -625,6 +641,7 @@ export async function memberDashboard(db: Db, memberId: string, now: Date) {
       month: m.month,
       amountCents: m.netCents,
       amount: m.netCents >= 0 ? formatUsd(m.netCents) : `-${formatUsd(-m.netCents)}`,
+      funded: fundedText(m.netCents, content.impactUnit, content.centsPerImpactUnit),
     })),
   };
 }

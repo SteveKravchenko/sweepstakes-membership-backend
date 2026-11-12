@@ -64,7 +64,7 @@ export function monthlyRows(d: Dashboard): Row[] {
   return d.contributions.map((c) => ({
     key: c.month,
     title: formatMonth(c.month),
-    detail: '',
+    detail: c.funded ? `Funded: ${c.funded}` : '',
     amount: c.amount,
   }));
 }

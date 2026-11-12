@@ -183,7 +183,7 @@ interface Dashboard {
     drawDate: string;
     daysUntilDraw: number;
   };
-  contributions: { month: string; amountCents: number; amount: string }[];
+  contributions: { month: string; amountCents: number; amount: string; funded: string | null }[];
 }
 interface Entries {
   status: string;
@@ -280,8 +280,8 @@ describe('GET /v1/me/dashboard (REQ-DASH-1/2/3)', () => {
       impactAmount: null,
     });
     expect(d.contributions).toEqual([
-      { month: '2027-04', amountCents: 2500, amount: '$25.00' },
-      { month: '2027-05', amountCents: 2500, amount: '$25.00' },
+      { month: '2027-04', amountCents: 2500, amount: '$25.00', funded: null },
+      { month: '2027-05', amountCents: 2500, amount: '$25.00', funded: null },
     ]);
   });
 
@@ -306,6 +306,8 @@ describe('GET /v1/me/dashboard (REQ-DASH-1/2/3)', () => {
       impactUnit: 'acres protected',
       impactAmount: 5, // $25.00 / $5.00
     });
+    // "What it funded" per month (Q11b): the same formula on that month's payment.
+    expect(d.contributions.map((c) => c.funded)).toEqual(['5 acres protected']);
   });
 
   it('before the first run the entries are "not started", never a made-up number', async () => {

@@ -293,7 +293,8 @@ export interface Dashboard {
     drawDate: string;
     daysUntilDraw: number;
   };
-  contributions: { month: string; amountCents: number; amount: string }[];
+  /** `funded`: "what it funded" that month (Q11b); missing from an older server, null until Elena sets the impact formula. */
+  contributions: { month: string; amountCents: number; amount: string; funded?: string | null }[];
 }
 
 export interface Entries {
