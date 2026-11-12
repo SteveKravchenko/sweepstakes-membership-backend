@@ -19,7 +19,7 @@ import { and, asc, eq, inArray, isNull, lt, notInArray, or, sql } from 'drizzle-
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { AppConfig } from '../../config/env.js';
 import type { Db } from '../../db/client.js';
-import { findTier, getCurrentSweepstakes, type TierRecord } from '../../db/queries/catalog.js';
+import { findTier, type TierRecord } from '../../db/queries/catalog.js';
 import {
   checkoutAttempts,
   consents,
@@ -43,7 +43,8 @@ import { log } from '../../lib/log.js';
 import type { Clock } from '../../lib/time.js';
 import { firstPeriod, type BillingPeriod } from '../billing/periods.js';
 import { billingDay, planName } from '../billing/schedule.js';
-import { assertEligible, assertEnrollmentOpen } from '../eligibility/index.js';
+import { assertEligible } from '../eligibility/index.js';
+import { salesState } from '../sweepstakes/sales.js';
 import { formatUsPhone, normalizeEmail } from '../members/contact.js';
 import { planVariant } from '../plans/index.js';
 import { consentRecords } from './consents.js';
@@ -213,11 +214,10 @@ async function checkout(
   const now = deps.clock.now();
   const tier = await findTier(deps.db, input.tier);
   if (!tier?.active) throw new ApiError(422, 'VALIDATION', 'tier is not a valid tier', 'tier');
-  assertEnrollmentOpen(
-    await getCurrentSweepstakes(deps.db, now),
-    now,
-    deps.config.ENROLLMENT_FORCE_OPEN,
-  );
+  // The drawing's paid enrollment, or between drawings when the admin setting allows it (Q12).
+  if (!(await salesState(deps.db, now, deps.config.ENROLLMENT_FORCE_OPEN)).open) {
+    throw new ApiError(409, 'ENROLLMENT_CLOSED', 'Membership enrollment is not open right now.');
+  }
   assertEligible({ dob: input.member.dob, state: input.member.state }, now);
 
   const email = normalizeEmail(input.member.email);

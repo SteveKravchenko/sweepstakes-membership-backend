@@ -32,6 +32,11 @@ import {
 } from '../billing/lifecycle.js';
 import { rearmAllEntries, recomputeMember } from '../entries/ledger.js';
 import { entrySettingsSchema } from '../entries/settings.js';
+import {
+  DEFAULT_SALES_AFTER_CLOSE,
+  SALES_AFTER_CLOSE_KEY,
+  salesAfterCloseSchema,
+} from '../sweepstakes/sales.js';
 import { SWEEPSTAKES_LOCK } from '../sweepstakes/manage.js';
 
 export interface ActionDeps {
@@ -136,6 +141,38 @@ export async function adminRecalculateEntries(
   };
   await audit(deps.db, actor, 'entries.recalculate', { type: 'member', id: m.id }, null, result);
   return result;
+}
+
+/**
+ * Settings → Sales between drawings (Q12): whether memberships can still be bought after a
+ * drawing ends (they earn entries only once the next drawing is added). Audited.
+ */
+export async function adminUpdateSalesAfterClose(
+  deps: ActionDeps,
+  actor: string,
+  input: { enabled: string },
+): Promise<{ enabled: boolean }> {
+  if (input.enabled !== 'on' && input.enabled !== 'off') {
+    throw new AdminActionError('Choose on or off');
+  }
+  const value = salesAfterCloseSchema.parse({ enabled: input.enabled === 'on' });
+  const [before] = await deps.db
+    .select()
+    .from(contentConfig)
+    .where(eq(contentConfig.key, SALES_AFTER_CLOSE_KEY));
+  await deps.db
+    .insert(contentConfig)
+    .values({ key: SALES_AFTER_CLOSE_KEY, value })
+    .onConflictDoUpdate({ target: contentConfig.key, set: { value } });
+  await audit(
+    deps.db,
+    actor,
+    'sales.after_close',
+    { type: 'setting', id: SALES_AFTER_CLOSE_KEY },
+    before?.value ?? { enabled: DEFAULT_SALES_AFTER_CLOSE, default: true },
+    value,
+  );
+  return value;
 }
 
 /** A refund done in Authorize.Net was our billing error: its payment's entries come back (A12). */

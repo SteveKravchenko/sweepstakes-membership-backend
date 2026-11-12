@@ -113,6 +113,21 @@ describe('GET /v1/config/public', () => {
     t.clock.set('2026-10-08T17:00:00Z');
   });
 
+  it('after the drawing ends: still open, flagged as between drawings (Q12)', async () => {
+    t.clock.set(ctToInstant('2027-07-02', '12:00:00'));
+    const body = (await (await t.app.request('/v1/config/public')).json()) as {
+      enrollmentOpen: boolean;
+      betweenDrawings: boolean;
+    };
+    expect(body).toMatchObject({ enrollmentOpen: true, betweenDrawings: true });
+    t.clock.set(ctToInstant('2027-04-10', '12:00:00'));
+    expect(
+      ((await (await t.app.request('/v1/config/public')).json()) as { betweenDrawings: boolean })
+        .betweenDrawings,
+    ).toBe(false);
+    t.clock.set('2026-10-08T17:00:00Z');
+  });
+
   it('is open in the sandbox with ENROLLMENT_FORCE_OPEN', async () => {
     const app = createApp({
       db: t.db,

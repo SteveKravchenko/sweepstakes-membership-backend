@@ -24,6 +24,7 @@ import {
   adminMarkBillingError,
   adminRecordChargeback,
   adminRecalculateEntries,
+  adminUpdateSalesAfterClose,
   adminRenewalOff,
   adminUpdateContent,
   adminUpdateDrawing,
@@ -86,6 +87,7 @@ import {
   previewUnsubscribes,
   SubscriberListError,
 } from '../domain/waitlist/index.js';
+import { salesAfterClose } from '../domain/sweepstakes/sales.js';
 import { DISQUALIFY_CODES, adminAuditLog } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
 import { log } from '../lib/log.js';
@@ -1318,6 +1320,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
     const { drawing, all } = await drawingOf(c);
     const v = await settingsView(deps.db, drawing);
     const retention = await retentionYears(deps.db);
+    const salesOn = await salesAfterClose(deps.db);
     const dueTonight = retention.valid
       ? await retentionDueCount(deps.db, deps.clock.now(), retention.years)
       : 0;
@@ -1431,6 +1434,12 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
             'Change how long records are kept after a deletion? A lower value removes older records for good in tonight’s clean-up.',
         },
       )}</div>
+      <h2>Sales between drawings</h2><div class="card">${form(
+        '/admin/settings/sales',
+        csrf,
+        `<p>After a drawing ends, memberships can still be bought. They earn entries only once the next drawing is added with its Official Rules (Settings → Add the next drawing). Turn this off to stop new memberships between drawings; renewals of existing members go on either way.</p><label>Keep selling after a drawing ends<select name="enabled"><option value="on"${salesOn ? ' selected' : ''}>On (default)</option><option value="off"${salesOn ? '' : ' selected'}>Off</option></select></label>`,
+        'Save',
+      )}</div>
       <h2>Rule settings of ${e(v.current.code)}</h2>${picker}<p class="muted">Each value is JSON: text in "quotes", true/false, or a number. A change is checked against the allowed values and everyone's entries are worked out again.</p>
       ${table(
         ['Setting', 'Value', 'Question'],
@@ -1456,6 +1465,26 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
     );
     return act(c, '/admin/settings', 'Saved. The dashboard shows it now.', () =>
       adminUpdateContent(actionDeps, actor(c), c.req.param('key'), values),
+    );
+  });
+
+  app.post('/admin/settings/sales', async (c) => {
+    const body = await formOf(c);
+    let done = 'Saved.';
+    return act(
+      c,
+      '/admin/settings',
+      () => done,
+      async () => {
+        const { enabled } = await adminUpdateSalesAfterClose(
+          { db: deps.db, clock: deps.clock },
+          actor(c),
+          { enabled: str(body, 'enabled') },
+        );
+        done = enabled
+          ? 'Saved: memberships can be bought between drawings (no entries until the next drawing).'
+          : 'Saved: no new memberships between drawings.';
+      },
     );
   });
 

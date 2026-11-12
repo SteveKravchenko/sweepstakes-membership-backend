@@ -794,6 +794,31 @@ describe('NSC export, July 1 list, settings, payment checks', () => {
     );
   });
 
+  it('sales between drawings (Q12): on by default, turned off and back on, audited, on/off only', async () => {
+    const b = await signedInAdmin();
+    const page = await b.page('/admin/settings');
+    expect(page).toContain('Sales between drawings');
+    expect(page).toContain('<option value="on" selected>');
+    await b.post('/admin/settings/sales', { enabled: 'maybe' });
+    expect(await b.flash('/admin/settings')).toContain('Choose on or off');
+    await b.post('/admin/settings/sales', { enabled: 'off' });
+    expect(await b.flash('/admin/settings')).toContain('no new memberships between drawings');
+    expect(await b.page('/admin/settings')).toContain('<option value="off" selected>');
+    const [row] = await t.db
+      .select()
+      .from(contentConfig)
+      .where(eq(contentConfig.key, 'sales_after_close'));
+    expect(row!.value).toEqual({ enabled: false });
+    await b.post('/admin/settings/sales', { enabled: 'on' });
+    expect(await b.flash('/admin/settings')).toContain('can be bought between drawings');
+    const audits = await t.db
+      .select()
+      .from(adminAuditLog)
+      .where(eq(adminAuditLog.action, 'sales.after_close'));
+    expect(audits.map((a) => a.after)).toEqual([{ enabled: false }, { enabled: true }]);
+    expect(audits[0]!.before).toEqual({ enabled: true, default: true });
+  });
+
   it('privacy retention (decision 6, D85): 4 years by default, changed and audited, 1 to 10 only', async () => {
     const b = await signedInAdmin();
     const page = await b.page('/admin/settings');

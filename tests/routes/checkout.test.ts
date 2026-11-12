@@ -911,6 +911,28 @@ describe('eligibility is checked on the server before any charge (REQ-ELIG-1/2/5
     expect(await res.json()).toMatchObject({ error: { code: 'ENROLLMENT_CLOSED' } });
     expect(t.gateway.charges).toHaveLength(0);
   });
+
+  it('Q12: after the drawing ends a membership can still be bought (no entries until the next drawing)', async () => {
+    t.clock.set(ctToInstant('2027-07-02', '12:00:00'));
+    const res = await checkout(checkoutBody(), newKey());
+    expect(res.status).toBe(201);
+    expect(t.gateway.charges).toHaveLength(1);
+  });
+
+  it('Q12: with "sales between drawings" turned off, a checkout after the drawing is refused', async () => {
+    t.clock.set(ctToInstant('2027-07-02', '12:00:00'));
+    await t.pg.query(
+      `insert into app.content_config (key, value) values ('sales_after_close', '{"enabled": false}')`,
+    );
+    try {
+      const res = await checkout(checkoutBody(), newKey());
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ error: { code: 'ENROLLMENT_CLOSED' } });
+      expect(t.gateway.charges).toHaveLength(0);
+    } finally {
+      await t.pg.query(`delete from app.content_config where key = 'sales_after_close'`);
+    }
+  });
 });
 
 describe('held for review (T33, REQ-CHK-10, D27)', () => {

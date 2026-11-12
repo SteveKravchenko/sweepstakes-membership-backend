@@ -17,7 +17,7 @@ import {
   renewalAttempts,
 } from '../../db/schema.js';
 import { log } from '../../lib/log.js';
-import { isEnrollmentOpen } from '../eligibility/index.js';
+import { salesState } from '../sweepstakes/sales.js';
 
 /** Warn this many days before enrollment opens while payments are still off. */
 export const WARN_DAYS_BEFORE_ENROLLMENT = 14;
@@ -54,7 +54,7 @@ export async function paymentsOffStatus(db: Db, now: Date): Promise<PaymentsOffS
     getCurrentSweepstakes(db, now),
   ]);
   let enrollmentInDays: number | null = null;
-  if (isEnrollmentOpen(s, now)) enrollmentInDays = 0;
+  if ((await salesState(db, now, false, s)).open) enrollmentInDays = 0;
   else if (now < s.enrollmentStartAt) {
     const days = Math.ceil((s.enrollmentStartAt.getTime() - now.getTime()) / DAY_MS);
     if (days <= WARN_DAYS_BEFORE_ENROLLMENT) enrollmentInDays = days;
