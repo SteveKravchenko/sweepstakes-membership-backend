@@ -2,7 +2,7 @@
  * Waitlist and Early Bird capture (M2.6, REQ-WL-1…7, D23, D24, D39, T41). Synthetic emails only.
  */
 import { eq } from 'drizzle-orm';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   exports,
   members,
@@ -13,14 +13,19 @@ import {
   waitlistEvents,
   waitlistSubscribers,
 } from '../../src/db/schema';
+import { eraseWaitlistPerson, exportWaitlistData } from '../../src/domain/admin/privacy';
 import { latestRun, processEntryJobs } from '../../src/domain/entries/ledger';
 import {
+  FIRST_NAME_CONTEXT,
   importUnsubscribes,
+  joinWaitlist,
   previewSubscriberList,
   recordEmailToolEvents,
   storeSubscriberList,
   waitlistRecord,
 } from '../../src/domain/waitlist';
+import { WAITLIST_CONSENT_TEXTS } from '../../src/domain/waitlist/consent';
+import { FieldCipher } from '../../src/lib/crypto';
 import { createTestApp, postJson, TEST_ORIGIN, type TestApp } from '../helpers/app';
 import { cloneTestDb, createTestDb, type TestDb } from '../helpers/db';
 import { ct } from '../helpers/entries';
@@ -135,6 +140,371 @@ describe('POST /v1/waitlist (REQ-WL-1, 2, 6, 7)', () => {
     await app();
     const res = await t.app.request('/v1/webhooks/email-tool/noop', { method: 'POST', body: '{}' });
     expect(res.status).toBe(404);
+  });
+});
+
+describe('the full form (X1, D94): first name, state, 21+, email consent', () => {
+  const FULL = {
+    firstName: '  Avery ',
+    state: 'tx',
+    ageConfirmed: true,
+    emailConsent: true,
+    consentVersion: 'wl-1',
+  };
+  const details = async (email: string) => {
+    const record = await waitlistRecord(t, email);
+    const s = record!.subscriber;
+    return {
+      firstName: s.firstNameEnc
+        ? new FieldCipher(t.config.FIELD_ENCRYPTION_KEYS).decrypt(
+            s.firstNameEnc,
+            FIRST_NAME_CONTEXT,
+          )
+        : null,
+      state: s.state,
+      ageConfirmedAt: s.ageConfirmedAt,
+      consentVersion: s.consentVersion,
+      consentAt: s.consentAt,
+      firstNameEnc: s.firstNameEnc,
+    };
+  };
+
+  it('stores the details with the server time; the first name only encrypted', async () => {
+    await app();
+    expect((await join('x1.full@example.com', FULL)).status).toBe(202);
+    const d = await details('x1.full@example.com');
+    expect(d).toMatchObject({
+      firstName: 'Avery',
+      state: 'TX',
+      ageConfirmedAt: ct('2027-02-10', '09:00:00'),
+      consentVersion: 'wl-1',
+      consentAt: ct('2027-02-10', '09:00:00'),
+    });
+    expect(d.firstNameEnc).not.toContain('Avery');
+  });
+
+  it('the email-only form still works and stores no details', async () => {
+    await app();
+    expect((await join('x1.footer@example.com')).status).toBe(202);
+    expect(await details('x1.footer@example.com')).toMatchObject({
+      firstName: null,
+      state: null,
+      ageConfirmedAt: null,
+      consentVersion: null,
+      consentAt: null,
+    });
+  });
+
+  it('New York, Florida and Other (OT) may join: stored, not refused', async () => {
+    await app();
+    for (const [email, state] of [
+      ['x1.ny@example.com', 'NY'],
+      ['x1.fl@example.com', 'fl'],
+      ['x1.ot@example.com', 'OT'],
+    ] as const) {
+      expect((await join(email, { ...FULL, state })).status).toBe(202);
+      expect((await details(email)).state).toBe(state.toUpperCase());
+    }
+  });
+
+  it('a repeat sign-up while subscribed changes nothing: no one adds a name or consent to someone else (review M1)', async () => {
+    await app();
+    await join('x1.repeat@example.com');
+    t.clock.set(ct('2027-02-11', '09:00:00'));
+    expect(
+      (await join('x1.repeat@example.com', { ...FULL, firstName: 'Mallory', state: 'NY' })).status,
+    ).toBe(202);
+    expect(await details('x1.repeat@example.com')).toMatchObject({
+      firstName: null,
+      state: null,
+      ageConfirmedAt: null,
+      consentVersion: null,
+      consentAt: null,
+    });
+    await join('x1.full2@example.com', FULL);
+    await join('x1.full2@example.com', { ...FULL, firstName: 'Eve', state: 'NV' });
+    expect(await details('x1.full2@example.com')).toMatchObject({
+      firstName: 'Avery',
+      state: 'TX',
+      consentAt: ct('2027-02-11', '09:00:00'),
+    });
+    // Still one sign-up event and the first time.
+    const record = await waitlistRecord(t, 'x1.repeat@example.com');
+    expect(record!.events).toHaveLength(1);
+    expect(record!.subscriber.firstSubscribedAt).toEqual(ct('2027-02-10', '09:00:00'));
+  });
+
+  it("a resubscribe is a new opt-in: this time's boxes (an email-only rejoin clears an old consent); name and state stay, a missing one is filled", async () => {
+    await app();
+    await join('x1.back@example.com', FULL);
+    const unsubscribe = (email: string, day: string) =>
+      recordEmailToolEvents(
+        t,
+        [{ email, type: 'unsubscribe', occurredAt: ct(day) }],
+        'emailtool_webhook',
+      );
+    await unsubscribe('x1.back@example.com', '2027-02-20');
+    t.clock.set(ct('2027-02-25', '09:00:00'));
+    await join('x1.back@example.com', { ...FULL, firstName: 'Other', state: 'CA' });
+    expect(await details('x1.back@example.com')).toMatchObject({
+      firstName: 'Avery',
+      state: 'TX',
+      ageConfirmedAt: ct('2027-02-25', '09:00:00'),
+      consentVersion: 'wl-1',
+      consentAt: ct('2027-02-25', '09:00:00'),
+    });
+    // Rejoining from the email-only footer: no boxes ticked this time.
+    await unsubscribe('x1.back@example.com', '2027-03-01');
+    t.clock.set(ct('2027-03-05', '09:00:00'));
+    await join('x1.back@example.com');
+    expect(await details('x1.back@example.com')).toMatchObject({
+      firstName: 'Avery',
+      state: 'TX',
+      ageConfirmedAt: null,
+      consentVersion: null,
+      consentAt: null,
+    });
+    // A footer sign-up that rejoins with the full form gets its name and state.
+    await join('x1.footer2@example.com');
+    await unsubscribe('x1.footer2@example.com', '2027-03-06');
+    t.clock.set(ct('2027-03-10', '09:00:00'));
+    await join('x1.footer2@example.com', FULL);
+    expect(await details('x1.footer2@example.com')).toMatchObject({
+      firstName: 'Avery',
+      state: 'TX',
+      consentAt: ct('2027-03-10', '09:00:00'),
+    });
+  });
+
+  it('refuses bad details with the field named; a version without the box records nothing', async () => {
+    await app();
+    const refused = async (extra: Record<string, unknown>, field: string) => {
+      const res = await join('x1.bad@example.com', extra);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: { code: 'VALIDATION', field } });
+    };
+    await refused({ firstName: '' }, 'firstName');
+    await refused({ firstName: 'x'.repeat(101) }, 'firstName');
+    await refused({ firstName: 'Av\u0007ery' }, 'firstName');
+    await refused({ state: 'PR' }, 'state');
+    await refused({ state: 'XX' }, 'state');
+    await refused({ ageConfirmed: false }, 'ageConfirmed');
+    await refused({ emailConsent: true }, 'consentVersion');
+    await refused({ emailConsent: true, consentVersion: 'v9' }, 'consentVersion');
+    expect(await waitlistRecord(t, 'x1.bad@example.com')).toBeNull();
+
+    expect((await join('x1.version@example.com', { consentVersion: 'wl-1' })).status).toBe(202);
+    expect(await details('x1.version@example.com')).toMatchObject({
+      consentVersion: null,
+      consentAt: null,
+    });
+  });
+
+  it("a waitlist person's privacy copy shows the details; deleting removes them (REQ-SEC-6)", async () => {
+    await app();
+    await join('x1.privacy@example.com', FULL);
+    const deps = {
+      db: t.db,
+      clock: t.clock,
+      fieldKeys: t.config.FIELD_ENCRYPTION_KEYS,
+      lookupKey: t.config.LOOKUP_HMAC_KEY,
+    };
+    const { json } = await exportWaitlistData(deps, 'test-admin', 'x1.privacy@example.com');
+    expect((JSON.parse(json) as { waitlist: unknown }).waitlist).toMatchObject({
+      firstName: 'Avery',
+      state: 'TX',
+      ageConfirmed: { at: ct('2027-02-10', '09:00:00').toISOString(), text: 'I am 21 or older' },
+      emailConsent: {
+        at: ct('2027-02-10', '09:00:00').toISOString(),
+        version: 'wl-1',
+        text: WAITLIST_CONSENT_TEXTS['wl-1']!.email,
+      },
+    });
+    await eraseWaitlistPerson(deps, 'test-admin', 'x1.privacy@example.com');
+    expect(await waitlistRecord(t, 'x1.privacy@example.com')).toBeNull();
+  });
+});
+
+describe('ad source tags (X1.6, D96): the first touch, cleaned, never refused', () => {
+  const TAGS = {
+    source: ' Facebook ',
+    medium: 'Paid Social',
+    campaign: 'prelaunch_2027',
+    content: 'beach-trip_video_v2',
+  };
+  const CLEAN = {
+    firstTouchSource: 'facebook',
+    firstTouchMedium: 'paid_social',
+    firstTouchCampaign: 'prelaunch_2027',
+    firstTouchContent: 'beach-trip_video_v2',
+  };
+  const NONE = {
+    firstTouchSource: null,
+    firstTouchMedium: null,
+    firstTouchCampaign: null,
+    firstTouchContent: null,
+  };
+  const tags = async (email: string) => {
+    const s = (await waitlistRecord(t, email))!.subscriber;
+    return {
+      firstTouchSource: s.firstTouchSource,
+      firstTouchMedium: s.firstTouchMedium,
+      firstTouchCampaign: s.firstTouchCampaign,
+      firstTouchContent: s.firstTouchContent,
+    };
+  };
+  const unsubscribe = (email: string, day: string) =>
+    recordEmailToolEvents(
+      t,
+      [{ email, type: 'unsubscribe', occurredAt: ct(day) }],
+      'emailtool_webhook',
+    );
+
+  it('stores the tags lowercased, spaces as _, from the email-only form too', async () => {
+    await app();
+    expect((await join('x16.tags@example.com', { firstTouch: TAGS })).status).toBe(202);
+    expect(await tags('x16.tags@example.com')).toEqual(CLEAN);
+    // Only some tags: the others stay empty.
+    await join('x16.some@example.com', { firstTouch: { source: 'instagram' } });
+    expect(await tags('x16.some@example.com')).toEqual({ ...NONE, firstTouchSource: 'instagram' });
+    // No tags at all (a visit not from a tagged link).
+    await join('x16.none@example.com');
+    expect(await tags('x16.none@example.com')).toEqual(NONE);
+  });
+
+  it('an unusable tag is dropped and the sign-up still goes ahead', async () => {
+    await app();
+    const bad = [
+      { source: '=HYPERLINK("x")', medium: '-paid', campaign: 'a/b', content: 5 },
+      { source: 'x'.repeat(101), medium: '', campaign: 'Été', content: null },
+      'facebook',
+      ['facebook'],
+      null,
+    ];
+    let n = 0;
+    for (const firstTouch of bad) {
+      const email = `x16.bad${++n}@example.com`;
+      expect((await join(email, { firstTouch })).status).toBe(202);
+      expect(await tags(email)).toEqual(NONE);
+    }
+    // A usable tag next to unusable ones is kept.
+    await join('x16.mixed@example.com', { firstTouch: { source: 'tiktok', medium: '<b>' } });
+    expect(await tags('x16.mixed@example.com')).toEqual({ ...NONE, firstTouchSource: 'tiktok' });
+    // 100 characters is the limit.
+    await join('x16.long@example.com', { firstTouch: { content: 'a'.repeat(100) } });
+    expect((await tags('x16.long@example.com')).firstTouchContent).toBe('a'.repeat(100));
+  });
+
+  it('the first touch stays: a repeat or a resubscribe never replaces it; a rejoin with none on record fills it', async () => {
+    await app();
+    await join('x16.first@example.com', { firstTouch: TAGS });
+    t.clock.set(ct('2027-02-11', '09:00:00'));
+    await join('x16.first@example.com', { firstTouch: { source: 'google', medium: 'cpc' } });
+    expect(await tags('x16.first@example.com')).toEqual(CLEAN);
+    await unsubscribe('x16.first@example.com', '2027-02-12');
+    t.clock.set(ct('2027-02-15', '09:00:00'));
+    await join('x16.first@example.com', { firstTouch: { source: 'google', medium: 'cpc' } });
+    expect(await tags('x16.first@example.com')).toEqual(CLEAN);
+
+    // Signed up before the tags (or not from a tagged link), rejoins from an ad: kept as a set.
+    await join('x16.late@example.com');
+    await join('x16.late@example.com', { firstTouch: TAGS });
+    expect(await tags('x16.late@example.com')).toEqual(NONE);
+    await unsubscribe('x16.late@example.com', '2027-02-16');
+    t.clock.set(ct('2027-02-20', '09:00:00'));
+    await join('x16.late@example.com', { firstTouch: TAGS });
+    expect(await tags('x16.late@example.com')).toEqual(CLEAN);
+
+    // Some tags on record: a rejoin never adds others to them (a set, never mixed from two
+    // visits; review of X1.6, L4).
+    await join('x16.partial@example.com', { firstTouch: { source: 'instagram' } });
+    await unsubscribe('x16.partial@example.com', '2027-02-21');
+    t.clock.set(ct('2027-02-25', '09:00:00'));
+    await join('x16.partial@example.com', { firstTouch: { source: 'google', medium: 'cpc' } });
+    expect(await tags('x16.partial@example.com')).toEqual({
+      ...NONE,
+      firstTouchSource: 'instagram',
+    });
+  });
+
+  it('the sign-up cleans the tags itself too, and the log has only a count of dropped tags', async () => {
+    await app();
+    // A caller passing raw tags (not through the route) can't make the sign-up fail.
+    await joinWaitlist(
+      { db: t.db, clock: t.clock, config: t.config },
+      {
+        email: 'x16.direct@example.com',
+        sourcePage: '/join',
+        ip: '203.0.113.9',
+        userAgent: null,
+        details: { firstTouch: { source: ' Facebook ', medium: 'Paid | Social' } },
+      },
+    );
+    expect(await tags('x16.direct@example.com')).toEqual({ ...NONE, firstTouchSource: 'facebook' });
+
+    // The logger writes info lines with console.log (src/lib/log.ts).
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      await join('x16.logged@example.com', {
+        firstTouch: {
+          source: 'facebook',
+          campaign: 'Prelaunch | Feb 2027 – Broad',
+          content: 'Été',
+        },
+      });
+      const line = log.mock.calls
+        .map((call) => String(call[0]))
+        .find((l) => l.includes('ad source tags dropped'));
+      expect(line).toBeDefined();
+      expect(line).toContain('"dropped":2');
+      expect(line).not.toMatch(/prelaunch|été|x16\.logged/i);
+    } finally {
+      log.mockRestore();
+    }
+    expect(await tags('x16.logged@example.com')).toEqual({ ...NONE, firstTouchSource: 'facebook' });
+  });
+
+  it('the database refuses an uncleaned tag (the same rule as the server)', async () => {
+    await app();
+    const row = (firstTouchSource: string) => ({
+      emailHmac: `hmac-${firstTouchSource}`,
+      emailEnc: 'not-used',
+      firstSubscribedAt: t.clock.now(),
+      status: 'subscribed' as const,
+      firstTouchSource,
+    });
+    await expect(t.db.insert(waitlistSubscribers).values(row('Facebook'))).rejects.toThrow();
+    await expect(t.db.insert(waitlistSubscribers).values(row('-paid'))).rejects.toThrow();
+    await expect(t.db.insert(waitlistSubscribers).values(row('facebook'))).resolves.toBeDefined();
+  });
+
+  it('the privacy copy shows the tags (null without); deleting removes them (REQ-SEC-6)', async () => {
+    await app();
+    await join('x16.privacy@example.com', {
+      firstTouch: { source: 'instagram', campaign: 'prelaunch_2027' },
+    });
+    await join('x16.notags@example.com');
+    const deps = {
+      db: t.db,
+      clock: t.clock,
+      fieldKeys: t.config.FIELD_ENCRYPTION_KEYS,
+      lookupKey: t.config.LOOKUP_HMAC_KEY,
+    };
+    const copy = async (email: string) =>
+      (
+        JSON.parse((await exportWaitlistData(deps, 'test-admin', email)).json) as {
+          waitlist: { adSourceTags: unknown };
+        }
+      ).waitlist.adSourceTags;
+    expect(await copy('x16.privacy@example.com')).toEqual({
+      source: 'instagram',
+      medium: null,
+      campaign: 'prelaunch_2027',
+      content: null,
+    });
+    expect(await copy('x16.notags@example.com')).toBeNull();
+    await eraseWaitlistPerson(deps, 'test-admin', 'x16.privacy@example.com');
+    expect(await waitlistRecord(t, 'x16.privacy@example.com')).toBeNull();
   });
 });
 

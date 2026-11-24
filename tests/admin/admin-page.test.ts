@@ -5,6 +5,7 @@
  * the NSC export and internal report (AES ZIPs), the July 1 list (re-uploaded to save), settings,
  * payment checks, and the headers (only on /admin). Synthetic data only.
  */
+import { gunzipSync } from 'node:zlib';
 import { and, eq } from 'drizzle-orm';
 import { TextWriter, Uint8ArrayReader, ZipReader, type FileEntry } from '@zip.js/zip.js';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -23,12 +24,17 @@ import {
   sweepstakes,
   tiers,
   waitlistEvents,
+  waitlistSubscribers,
 } from '../../src/db/schema';
 import { inviteAdmin } from '../../src/domain/admin/auth';
 import { stepAt, totpCode } from '../../src/domain/admin/totp';
 import { recordRefund } from '../../src/domain/billing/lifecycle';
 import { firstPeriod } from '../../src/domain/billing/periods';
-import { processEntryJobs, rearmAllEntries } from '../../src/domain/entries/ledger';
+import {
+  emailLookupHmac,
+  processEntryJobs,
+  rearmAllEntries,
+} from '../../src/domain/entries/ledger';
 import { planVariant } from '../../src/domain/plans';
 import { FieldCipher } from '../../src/lib/crypto';
 import { log } from '../../src/lib/log';
@@ -102,7 +108,11 @@ class Browser {
   async post(
     path: string,
     fields: Record<string, string> = {},
-    opts: { csrf?: string | null; origin?: string | null } = {},
+    opts: {
+      csrf?: string | null;
+      origin?: string | null;
+      headers?: Record<string, string>;
+    } = {},
   ): Promise<Response> {
     const body = new URLSearchParams(fields);
     const token = opts.csrf === undefined ? this.csrf : opts.csrf;
@@ -113,6 +123,7 @@ class Browser {
       headers: this.headers({
         'Content-Type': 'application/x-www-form-urlencoded',
         ...(origin ? { Origin: origin } : {}),
+        ...opts.headers,
       }),
       body,
     });
@@ -709,6 +720,176 @@ describe('NSC export, July 1 list, settings, payment checks', () => {
     );
     expect(res.status).toBe(303);
     expect(await b.flash('/admin/waitlist')).toContain("This file can't be read");
+  });
+
+  it('the list for Klaviyo (X1.1, X1.6): subscribed only, oldest first, CT times, Early Bird edges, ad source tags, formulas escaped, audited', async () => {
+    const signUp = async (at: Date, body: Record<string, unknown>) => {
+      t.clock.set(at);
+      const res = await t.app.request('/v1/waitlist', {
+        method: 'POST',
+        headers: BROWSER_HEADERS,
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(202);
+    };
+    const full = { ageConfirmed: true, emailConsent: true, consentVersion: 'wl-1' };
+    // The q2-2027 Early Bird window: Feb 1 00:00 CT up to (not including) Apr 1 00:00 CT.
+    await signUp(ct('2027-01-31', '23:59:59'), {
+      email: 'x1.jan@example.com',
+      firstName: '=Avery',
+      state: 'tx',
+      ...full,
+    });
+    await signUp(ct('2027-02-01', '00:00:00'), {
+      email: 'x1.feb@example.com',
+      firstName: 'Robin, Jr.',
+      state: 'NY',
+      ageConfirmed: true,
+      firstTouch: {
+        source: 'facebook',
+        medium: 'paid_social',
+        campaign: 'prelaunch_2027',
+        content: 'beach_video_v1',
+      },
+    });
+    // Unsubscribed later: out of the file and of the page's counts.
+    await signUp(ct('2027-02-02', '09:00:00'), {
+      email: 'x1.gone@example.com',
+      firstName: 'Gone',
+      state: 'FL',
+      firstTouch: { source: 'gone_source' },
+    });
+    await signUp(ct('2027-03-31', '23:59:59'), {
+      email: 'x1.mar@example.com',
+      firstTouch: { source: 'Instagram' },
+    });
+    await signUp(ct('2027-04-01', '00:00:00'), {
+      email: 'x1.apr@example.com',
+      firstName: 'Sam',
+      state: 'OT',
+      emailConsent: true,
+      consentVersion: 'wl-1',
+      firstTouch: { source: 'creator_ann', medium: 'creator' },
+    });
+    await t.db
+      .update(waitlistSubscribers)
+      .set({ status: 'unsubscribed' })
+      .where(
+        eq(
+          waitlistSubscribers.emailHmac,
+          emailLookupHmac(t.config.LOOKUP_HMAC_KEY, 'x1.gone@example.com'),
+        ),
+      );
+
+    t.clock.set(ct('2027-04-15', '12:00:00'));
+    const b = await signedInAdmin();
+    const s = await q2();
+    const page = await b.page('/admin/waitlist');
+    expect(page).toContain('Download the list for Klaviyo (CSV)');
+    expect(page).toMatch(/Subscribed, with a first name<\/span><b>3</);
+    expect(page).toMatch(/Subscribed, not eligible to enter[^<]*<\/span><b>2</);
+    // Ad sources of the people still subscribed (X1.6): one row per group, no tag included.
+    expect(page).toContain('Still subscribed, by ad source');
+    expect(page).toContain(
+      '<td>facebook</td><td>paid_social</td><td>prelaunch_2027</td><td>beach_video_v1</td><td>1</td>',
+    );
+    expect(page).toContain('<td>instagram</td><td></td><td></td><td></td><td>1</td>');
+    expect(page).toContain(
+      '<td><span class="muted">no tag</span></td><td></td><td></td><td></td><td>1</td>',
+    );
+    expect(page).not.toContain('gone_source');
+
+    const expected = [
+      'Email,First Name,state,eligible_state,age_21_confirmed,email_consent,waitlist_joined_at,early_bird_window,first_touch_source,first_touch_medium,first_touch_campaign,first_touch_content',
+      "x1.jan@example.com,'=Avery,TX,true,true,true,2027-01-31T23:59:59-06:00,false,,,,",
+      'x1.feb@example.com,"Robin, Jr.",NY,false,true,,2027-02-01T00:00:00-06:00,true,facebook,paid_social,prelaunch_2027,beach_video_v1',
+      'x1.mar@example.com,,,,,,2027-03-31T23:59:59-05:00,true,instagram,,,',
+      'x1.apr@example.com,Sam,OT,false,,true,2027-04-01T00:00:00-05:00,false,creator_ann,creator,,',
+      '',
+    ].join('\r\n');
+    const res = await b.post('/admin/waitlist/export', { sweepstakes_id: s.id });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('text/csv; charset=utf-8');
+    expect(res.headers.get('content-disposition')).toBe(
+      'attachment; filename="voyage-waitlist-2027-04-15.csv"',
+    );
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(res.headers.get('content-encoding')).toBeNull();
+    expect(await res.text()).toBe(expected);
+    const [audit] = await t.db
+      .select()
+      .from(adminAuditLog)
+      .where(eq(adminAuditLog.action, 'waitlist.export'));
+    expect(audit).toMatchObject({
+      targetType: 'waitlist',
+      after: { rows: 4, unreadable: 0, drawing: 'q2-2027' },
+    });
+    expect(JSON.stringify(audit)).not.toContain('@example.com');
+
+    // A browser asks for gzip: the same file, compressed (room under Vercel's 4.5 MB cap).
+    const zipped = await b.post(
+      '/admin/waitlist/export',
+      { sweepstakes_id: s.id },
+      { headers: { 'Accept-Encoding': 'gzip, deflate, br' } },
+    );
+    expect(zipped.headers.get('content-encoding')).toBe('gzip');
+    expect(gunzipSync(Buffer.from(await zipped.arrayBuffer())).toString('utf8')).toBe(expected);
+
+    // With the pre-window setting on, January's sign-up counts for the window too.
+    await t.db
+      .update(ruleSettings)
+      .set({ value: true })
+      .where(
+        and(
+          eq(ruleSettings.sweepstakesId, s.id),
+          eq(ruleSettings.key, 'eb_pre_window_signups_qualify'),
+        ),
+      );
+    // One row that can't be read (damaged value) is left out and counted, not a failure.
+    await t.db
+      .update(waitlistSubscribers)
+      .set({ emailEnc: 'v1.broken' })
+      .where(
+        eq(
+          waitlistSubscribers.emailHmac,
+          emailLookupHmac(t.config.LOOKUP_HMAC_KEY, 'x1.mar@example.com'),
+        ),
+      );
+    const again = await (await b.post('/admin/waitlist/export', { sweepstakes_id: s.id })).text();
+    expect(again).toContain(
+      "x1.jan@example.com,'=Avery,TX,true,true,true,2027-01-31T23:59:59-06:00,true,,,,",
+    );
+    expect(again).not.toContain('x1.mar@example.com');
+    const audits = await t.db
+      .select()
+      .from(adminAuditLog)
+      .where(eq(adminAuditLog.action, 'waitlist.export'));
+    expect(audits.at(-1)).toMatchObject({ after: { rows: 3, unreadable: 1 } });
+
+    // An unknown drawing, a missing form token, a stranger: no file.
+    expect((await b.post('/admin/waitlist/export', { sweepstakes_id: 'nope' })).status).toBe(303);
+    expect(await b.flash('/admin/waitlist')).toContain('Unknown drawing');
+    expect(
+      (await b.post('/admin/waitlist/export', { sweepstakes_id: s.id }, { csrf: null })).status,
+    ).toBe(403);
+    const stranger = await new Browser().post(
+      '/admin/waitlist/export',
+      { sweepstakes_id: s.id },
+      { csrf: null },
+    );
+    expect(stranger.status).not.toBe(200);
+    expect(await stranger.text()).not.toContain('x1.jan@example.com');
+
+    // Only a content tag: its own group, not "no tag" (review of X1.6, L1).
+    await signUp(ct('2027-04-15', '12:01:00'), {
+      email: 'x1.clip@example.com',
+      firstTouch: { content: 'clip_1' },
+    });
+    const after = await b.page('/admin/waitlist');
+    expect(after).toContain('<td></td><td></td><td></td><td>clip_1</td><td>1</td>');
+    expect(after).toContain(
+      '<td><span class="muted">no tag</span></td><td></td><td></td><td></td><td>1</td>',
+    );
   });
 
   it('payment checks list the recent system alerts, one line per kind, escaped (Q20)', async () => {

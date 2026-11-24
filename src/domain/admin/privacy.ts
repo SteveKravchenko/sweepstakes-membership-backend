@@ -52,6 +52,8 @@ import { FieldCipher, type FieldKey } from '../../lib/crypto.js';
 import { log } from '../../lib/log.js';
 import type { Clock } from '../../lib/time.js';
 import { emailLookupHmac } from '../entries/ledger.js';
+import { CURRENT_WAITLIST_CONSENT_VERSION, WAITLIST_CONSENT_TEXTS } from '../waitlist/consent.js';
+import { FIRST_NAME_CONTEXT } from '../waitlist/index.js';
 import { formatUsPhone, normalizeEmail } from '../members/contact.js';
 import { AdminActionError } from './actions.js';
 
@@ -93,19 +95,48 @@ function reader(cipher: FieldCipher) {
   };
 }
 
-async function waitlistOf(db: Db, hmac: string) {
-  const [subscriber] = await db
+/** The age box has no version of its own: the consent's version, else today's wording. */
+const currentWaitlistTexts = WAITLIST_CONSENT_TEXTS[CURRENT_WAITLIST_CONSENT_VERSION]!;
+
+async function waitlistOf(deps: Pick<PrivacyDeps, 'db' | 'fieldKeys'>, hmac: string) {
+  const [subscriber] = await deps.db
     .select()
     .from(waitlistSubscribers)
     .where(eq(waitlistSubscribers.emailHmac, hmac));
   if (!subscriber) return null;
-  const history = await db
+  const history = await deps.db
     .select()
     .from(waitlistEvents)
     .where(eq(waitlistEvents.subscriberId, subscriber.id));
+  const read = reader(new FieldCipher(deps.fieldKeys));
+  const texts = subscriber.consentVersion
+    ? WAITLIST_CONSENT_TEXTS[subscriber.consentVersion]
+    : undefined;
   return {
     firstSignedUpAt: iso(subscriber.firstSubscribedAt),
     status: subscriber.status,
+    // The sign-up form's details (X1); null when not given.
+    firstName: read(subscriber.firstNameEnc, FIRST_NAME_CONTEXT),
+    state: subscriber.state,
+    ageConfirmed: subscriber.ageConfirmedAt
+      ? { at: iso(subscriber.ageConfirmedAt), text: (texts ?? currentWaitlistTexts).age }
+      : null,
+    emailConsent: subscriber.consentAt
+      ? { at: iso(subscriber.consentAt), version: subscriber.consentVersion, text: texts?.email }
+      : null,
+    // The ad source tags of their first visit (X1.6); null when none.
+    adSourceTags:
+      (subscriber.firstTouchSource ??
+      subscriber.firstTouchMedium ??
+      subscriber.firstTouchCampaign ??
+      subscriber.firstTouchContent)
+        ? {
+            source: subscriber.firstTouchSource,
+            medium: subscriber.firstTouchMedium,
+            campaign: subscriber.firstTouchCampaign,
+            content: subscriber.firstTouchContent,
+          }
+        : null,
     history: history.map((e) => ({
       at: iso(e.occurredAt),
       type: e.type,
@@ -248,7 +279,7 @@ export async function exportMemberData(
       reason: a.reason,
       at: iso(a.createdAt),
     })),
-    waitlist: await waitlistOf(deps.db, emailLookupHmac(deps.lookupKey, m.emailNormalized)),
+    waitlist: await waitlistOf(deps, emailLookupHmac(deps.lookupKey, m.emailNormalized)),
     emailsSent: emails.map((e) => ({
       template: e.template,
       sentAt: iso(e.sentAt),
@@ -504,7 +535,7 @@ export async function findPerson(deps: PrivacyDeps, email: string): Promise<Pers
     .from(members)
     .where(eq(members.emailNormalized, normalized));
   if (member) return { kind: 'member', memberId: member.id };
-  const record = await waitlistOf(deps.db, emailLookupHmac(deps.lookupKey, normalized));
+  const record = await waitlistOf(deps, emailLookupHmac(deps.lookupKey, normalized));
   if (!record) return { kind: 'none' };
   return {
     kind: 'subscriber',
@@ -539,7 +570,7 @@ export async function exportWaitlistData(
     madeAt: deps.clock.now().toISOString(),
     about: 'The personal data Voyage for Good LLC holds about you (the waitlist).',
     email: normalized,
-    waitlist: await waitlistOf(deps.db, emailLookupHmac(deps.lookupKey, normalized)),
+    waitlist: await waitlistOf(deps, emailLookupHmac(deps.lookupKey, normalized)),
   };
   await deps.db.insert(adminAuditLog).values({
     actor,

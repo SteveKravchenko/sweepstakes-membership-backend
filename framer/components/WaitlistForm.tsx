@@ -1,24 +1,54 @@
 /**
- * WaitlistForm (M3.3, REQ-WL-1…6, K2): replaces the native Framer waitlist forms in the footer,
- * on /join-the-movement and on /join. Posts to `POST /v1/waitlist`; the server records the
- * sign-up time itself (Early Bird counts Feb 1 – Mar 31, 2027 by OUR clock, D23).
+ * WaitlistForm (M3.3, REQ-WL-1…6, K2; X1): replaces the native Framer waitlist forms in the
+ * footer, on /join-the-movement and on /join. Posts to `POST /v1/waitlist`; the server records
+ * the sign-up time itself (Early Bird counts Feb 1 – Mar 31, 2027 by OUR clock, D23).
+ *
+ * Fields (X1): **Email only** (the default, so every form already placed stays as it is) or
+ * **Full**: first name, email, state (50 states, DC, "Other"), "I am 21 or older" and the email
+ * consent box. New York, Florida and "Other" may join the list (it's an email list): a note says
+ * they can't enter the sweepstakes. The boxes' wording is fixed (version wl-1, VfgCore).
  *
  * The answer is the same for a new and a known email (the page never tells who is on the list).
+ *
+ * Ad source tags (X1.6): in both modes the form keeps the link tags (utm_source, utm_medium,
+ * utm_campaign, utm_content) of the first tagged page it is on in this browser tab and sends them
+ * with the sign-up; the server stores them as the person's first touch.
  *
  * @framerSupportedLayoutWidth any-prefer-fixed
  * @framerSupportedLayoutHeight auto
  * @framerIntrinsicWidth 420
  */
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { addPropertyControls, ControlType } from 'framer';
-import { callApi, isEmail, MESSAGES, NETWORK_ERROR } from './VfgCore.tsx';
+import {
+  callApi,
+  EMPTY_WAITLIST_FORM,
+  FIRST_TOUCH_STORAGE_KEY,
+  firstTouchFor,
+  isEmail,
+  MESSAGES,
+  NETWORK_ERROR,
+  WAITLIST_CONSENT_TEXTS,
+  WAITLIST_FLAGGED_STATES,
+  WAITLIST_STATES,
+  waitlistProblems,
+  waitlistRequest,
+  waitlistServerProblem,
+  type FirstTouch,
+  type WaitlistField,
+  type WaitlistFields,
+  type WaitlistFormValues,
+} from './VfgCore.tsx';
 import {
   Button,
+  Checkbox,
+  focusFirstProblem,
   Honeypot,
   isDesignMode,
   makeStyles,
   Notice,
   previewControl,
+  SelectInput,
   serverControls,
   styleControls,
   TextInput,
@@ -28,9 +58,37 @@ import {
   type StyleProps,
 } from './VfgUi.tsx';
 
+const NOT_ELIGIBLE_NOTE =
+  "Residents of New York, Florida and US territories, and people outside the US, can't enter the sweepstakes, but you're welcome to join the list.";
+
+/** This tab's first ad source tags; stores this page's when none are kept yet. */
+function rememberFirstTouch(): FirstTouch | null {
+  let stored: string | null = null;
+  try {
+    stored = window.sessionStorage.getItem(FIRST_TOUCH_STORAGE_KEY);
+  } catch {
+    // Storage blocked (private mode): this page's own tags still go with a sign-up from it.
+  }
+  const { touch, store } = firstTouchFor(stored, window.location.search);
+  if (store) {
+    try {
+      window.sessionStorage.setItem(FIRST_TOUCH_STORAGE_KEY, store);
+    } catch {
+      // As above.
+    }
+  }
+  return touch;
+}
+
 interface Props extends ServerProps, StyleProps {
+  fields?: WaitlistFields;
   label?: string;
   placeholder?: string;
+  firstNameLabel?: string;
+  stateLabel?: string;
+  notEligibleNote?: string;
+  rulesPath?: string;
+  privacyPath?: string;
   buttonLabel?: string;
   successMessage?: string;
   layout?: 'row' | 'stacked';
@@ -41,8 +99,14 @@ interface Props extends ServerProps, StyleProps {
 
 export default function WaitlistForm(props: Props) {
   const {
+    fields = 'email',
     label = 'Email address',
     placeholder = 'Enter your email',
+    firstNameLabel = 'First name',
+    stateLabel = 'State',
+    notEligibleNote = NOT_ELIGIBLE_NOTE,
+    rulesPath = '/official-rules',
+    privacyPath = '/privacy-policy',
     buttonLabel = 'Join the waitlist',
     successMessage = "Thank you! You're on the list.",
     layout = 'row',
@@ -50,9 +114,12 @@ export default function WaitlistForm(props: Props) {
     showLabel = true,
     preview = 'form',
   } = props;
+  const full = fields === 'full';
   const s = makeStyles(props);
-  const inset = appearance === 'inset';
-  if (!showLabel) {
+  // The footer's look (hidden label, inset bar) is for the email-only form; Full always shows
+  // its labels, since the check boxes' text is a label.
+  const inset = appearance === 'inset' && !full;
+  if (!showLabel && !full) {
     s.label = {
       ...s.label,
       position: 'absolute',
@@ -71,39 +138,80 @@ export default function WaitlistForm(props: Props) {
   }
   const base = useApiBase(props);
   const design = isDesignMode();
-  const [email, setEmail] = useState('');
+  const [form, setForm] = useState<WaitlistFormValues>(EMPTY_WAITLIST_FORM);
   const [honeypot, setHoneypot] = useState('');
-  const [problem, setProblem] = useState<string | null>(null);
+  const [problems, setProblems] = useState<Partial<Record<WaitlistField, string>>>({});
+  const [formError, setFormError] = useState<string | null>(null);
   const [done, setDone] = useState(false);
   const submit = useOnce();
+  const formRef = useRef<HTMLFormElement>(null);
+
+  // The landing page's tags are kept even if the visitor signs up on another page later.
+  useEffect(() => {
+    if (!design) rememberFirstTouch();
+  }, [design]);
 
   const showSuccess = design ? preview === 'success' : done;
-  const fieldError = design && preview === 'error' ? MESSAGES.email : problem;
+  // On the canvas, "Error" shows every message (and the note) so each can be styled.
+  const designError = design && preview === 'error';
+  const shown: Partial<Record<WaitlistField, string>> = designError
+    ? full
+      ? waitlistProblems(EMPTY_WAITLIST_FORM, 'full')
+      : { email: MESSAGES.email }
+    : problems;
+  const flagged = WAITLIST_FLAGGED_STATES.includes(form.state) || designError;
+
+  function set<K extends WaitlistField>(key: K, value: WaitlistFormValues[K]) {
+    setForm((f) => ({ ...f, [key]: value }));
+    if (problems[key]) setProblems((p) => ({ ...p, [key]: undefined }));
+    if (formError) setFormError(null);
+  }
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
     if (design) return;
-    if (!isEmail(email)) {
-      setProblem(MESSAGES.email);
+    const found = full
+      ? waitlistProblems(form, 'full')
+      : isEmail(form.email)
+        ? {}
+        : { email: MESSAGES.email };
+    if (Object.keys(found).length) {
+      setProblems(found);
+      if (full) requestAnimationFrame(() => focusFirstProblem(formRef.current));
       return;
     }
     if (!base) {
-      setProblem('This form is not set up yet (Server).');
+      setFormError('This form is not set up yet (Server).');
       return;
     }
     await submit.run(async () => {
       const result = await callApi(base, 'POST', '/v1/waitlist', {
-        body: { email: email.trim(), sourcePage: window.location.pathname, vfg_hp: honeypot },
+        body: waitlistRequest(
+          form,
+          fields,
+          window.location.pathname,
+          honeypot,
+          rememberFirstTouch(),
+        ),
       });
       if (result.ok) {
         setDone(true);
-        setProblem(null);
+        setProblems({});
+        setFormError(null);
       } else if (result.error.code === 'VALIDATION') {
-        setProblem(MESSAGES.email);
+        const p = waitlistServerProblem(result.error);
+        // Email only: as before X1, any refusal is shown as the email's message.
+        if (!full) setProblems({ email: MESSAGES.email });
+        else if (p.field) {
+          setProblems({ [p.field]: p.message });
+          requestAnimationFrame(() => focusFirstProblem(formRef.current));
+        } else setFormError(p.message);
       } else if (result.error.code === 'RATE_LIMITED') {
-        setProblem('Too many tries. Please wait a little and try again.');
+        setFormError('Too many tries. Please wait a little and try again.');
       } else {
-        setProblem(result.status === 0 ? NETWORK_ERROR : 'Something went wrong. Please try again.');
+        setFormError(
+          result.status === 0 ? NETWORK_ERROR : 'Something went wrong. Please try again.',
+        );
       }
     });
   }
@@ -118,85 +226,217 @@ export default function WaitlistForm(props: Props) {
     );
   }
 
+  const link = (href: string, text: string): ReactNode => (
+    <a href={href} target="_blank" rel="noopener" style={s.link}>
+      {text}
+    </a>
+  );
+  const emailInput = (
+    <TextInput
+      s={s}
+      label={label}
+      name="email"
+      type="email"
+      inputMode="email"
+      autoComplete="email"
+      placeholder={placeholder}
+      value={form.email}
+      onChange={(v) => set('email', v)}
+      // Email only: every message sits under the field, as before X1.
+      error={full ? shown.email : (shown.email ?? formError)}
+      // Same rule as the field box (VfgUi cell): a width floor, no 220px height when stacked.
+      style={{ flex: '1 1 0', minWidth: inset ? 'min(120px, 100%)' : 'min(220px, 100%)' }}
+    />
+  );
+
+  if (!full) {
+    return (
+      <form
+        method="post"
+        onSubmit={(e) => void onSubmit(e)}
+        noValidate
+        data-vfg-waitlist={inset ? 'inset' : undefined}
+        style={{ ...s.root, position: 'relative' }}
+      >
+        {inset ? (
+          <style>
+            {'[data-vfg-waitlist="inset"] input::placeholder { color: inherit; opacity: 0.72; }'}
+          </style>
+        ) : null}
+        <div
+          style={{
+            ...s.row,
+            ...(inset
+              ? {
+                  background: props.inputBackground,
+                  padding: 4,
+                  gap: 4,
+                  borderRadius: props.radius ?? 0,
+                  flexWrap: 'nowrap',
+                }
+              : {}),
+            flexDirection: layout === 'row' ? 'row' : 'column',
+            alignItems: layout === 'row' ? 'flex-start' : 'stretch',
+          }}
+        >
+          {emailInput}
+          <Button
+            s={s}
+            type="submit"
+            label={buttonLabel}
+            busy={submit.busy}
+            busyLabel="Joining…"
+            style={
+              layout === 'row'
+                ? {
+                    alignSelf: inset ? 'flex-start' : 'flex-end',
+                    ...(inset ? { flexShrink: 0 } : {}),
+                  }
+                : undefined
+            }
+          />
+        </div>
+        <Honeypot value={honeypot} onChange={setHoneypot} />
+      </form>
+    );
+  }
+
+  const [beforeLink, afterLink] = WAITLIST_CONSENT_TEXTS.email.split('Privacy Policy');
   return (
     <form
+      ref={formRef}
       method="post"
       onSubmit={(e) => void onSubmit(e)}
       noValidate
-      data-vfg-waitlist={inset ? 'inset' : undefined}
+      data-vfg-waitlist="full"
       style={{ ...s.root, position: 'relative' }}
     >
-      {inset ? (
-        <style>
-          {'[data-vfg-waitlist="inset"] input::placeholder { color: inherit; opacity: 0.72; }'}
-        </style>
-      ) : null}
-      <div
-        style={{
-          ...s.row,
-          ...(inset
-            ? {
-                background: props.inputBackground,
-                padding: 4,
-                gap: 4,
-                borderRadius: props.radius ?? 0,
-                flexWrap: 'nowrap',
-              }
-            : {}),
-          flexDirection: layout === 'row' ? 'row' : 'column',
-          alignItems: layout === 'row' ? 'flex-start' : 'stretch',
-        }}
-      >
+      <div style={{ ...s.row, flexDirection: layout === 'row' ? 'row' : 'column' }}>
         <TextInput
           s={s}
-          label={label}
-          name="email"
-          type="email"
-          inputMode="email"
-          autoComplete="email"
-          placeholder={placeholder}
-          value={email}
-          onChange={(v) => {
-            setEmail(v);
-            if (problem) setProblem(null);
-          }}
-          error={fieldError}
-          // Same rule as the field box (VfgUi cell): a width floor, no 220px height when stacked.
-          style={{ flex: '1 1 0', minWidth: inset ? 'min(120px, 100%)' : 'min(220px, 100%)' }}
+          label={firstNameLabel}
+          name="firstName"
+          autoComplete="given-name"
+          maxLength={100}
+          value={form.firstName}
+          onChange={(v) => set('firstName', v)}
+          error={shown.firstName}
         />
-        <Button
-          s={s}
-          type="submit"
-          label={buttonLabel}
-          busy={submit.busy}
-          busyLabel="Joining…"
-          style={
-            layout === 'row'
-              ? {
-                  alignSelf: inset ? 'flex-start' : 'flex-end',
-                  ...(inset ? { flexShrink: 0 } : {}),
-                }
-              : undefined
-          }
-        />
+        {emailInput}
       </div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <SelectInput
+          s={s}
+          label={stateLabel}
+          name="state"
+          autoComplete="address-level1"
+          options={WAITLIST_STATES}
+          placeholder="Choose your state"
+          value={form.state}
+          onChange={(v) => set('state', v)}
+          error={shown.state}
+        />
+        {/* Always there, so a screen reader announces the note when it appears. */}
+        <div aria-live="polite">
+          {flagged ? (
+            <p style={s.muted} data-vfg-note="not-eligible">
+              {notEligibleNote} {link(rulesPath, 'Official Rules')}
+            </p>
+          ) : null}
+        </div>
+      </div>
+      <Checkbox
+        s={s}
+        name="ageConfirmed"
+        checked={form.ageConfirmed}
+        onChange={(v) => set('ageConfirmed', v)}
+        error={shown.ageConfirmed}
+      >
+        {WAITLIST_CONSENT_TEXTS.age}
+      </Checkbox>
+      <Checkbox
+        s={s}
+        name="emailConsent"
+        checked={form.emailConsent}
+        onChange={(v) => set('emailConsent', v)}
+        error={shown.emailConsent}
+      >
+        {beforeLink}
+        {link(privacyPath, 'Privacy Policy')}
+        {afterLink}
+      </Checkbox>
+      {formError ? (
+        <Notice s={s} tone="error">
+          {formError}
+        </Notice>
+      ) : null}
+      <Button s={s} type="submit" label={buttonLabel} busy={submit.busy} busyLabel="Joining…" />
       <Honeypot value={honeypot} onChange={setHoneypot} />
     </form>
   );
 }
 
+/** Property groups: the footer's look only for Email only; the details only for Full. */
+const hiddenInFull = (p: Record<string, unknown>) => p.fields === 'full';
+const hiddenInEmailOnly = (p: Record<string, unknown>) => p.fields !== 'full';
+
 addPropertyControls(WaitlistForm, {
   ...serverControls,
+  fields: {
+    type: ControlType.Enum,
+    title: 'Fields',
+    options: ['email', 'full'],
+    optionTitles: ['Email only', 'Full'],
+    defaultValue: 'email',
+    displaySegmentedControl: true,
+  },
   appearance: {
     type: ControlType.Enum,
     title: 'Appearance',
     options: ['standard', 'inset'],
     optionTitles: ['Standard', 'Inset'],
     defaultValue: 'standard',
+    hidden: hiddenInFull,
   },
-  showLabel: { type: ControlType.Boolean, title: 'Show label', defaultValue: true },
+  showLabel: {
+    type: ControlType.Boolean,
+    title: 'Show label',
+    defaultValue: true,
+    hidden: hiddenInFull,
+  },
+  firstNameLabel: {
+    type: ControlType.String,
+    title: 'First name label',
+    defaultValue: 'First name',
+    hidden: hiddenInEmailOnly,
+  },
   label: { type: ControlType.String, title: 'Label', defaultValue: 'Email address' },
   placeholder: { type: ControlType.String, title: 'Placeholder', defaultValue: 'Enter your email' },
+  stateLabel: {
+    type: ControlType.String,
+    title: 'State label',
+    defaultValue: 'State',
+    hidden: hiddenInEmailOnly,
+  },
+  notEligibleNote: {
+    type: ControlType.String,
+    title: 'NY/FL note',
+    defaultValue: NOT_ELIGIBLE_NOTE,
+    displayTextArea: true,
+    hidden: hiddenInEmailOnly,
+  },
+  rulesPath: {
+    type: ControlType.String,
+    title: 'Rules page',
+    defaultValue: '/official-rules',
+    hidden: hiddenInEmailOnly,
+  },
+  privacyPath: {
+    type: ControlType.String,
+    title: 'Privacy page',
+    defaultValue: '/privacy-policy',
+    hidden: hiddenInEmailOnly,
+  },
   buttonLabel: { type: ControlType.String, title: 'Button', defaultValue: 'Join the waitlist' },
   successMessage: {
     type: ControlType.String,

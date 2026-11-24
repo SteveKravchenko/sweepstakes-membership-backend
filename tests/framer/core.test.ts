@@ -62,6 +62,19 @@ import {
   NO_ENTRIES_NOW_TEXT,
   UNCONFIRMED_MESSAGE,
   US_STATES,
+  EMPTY_WAITLIST_FORM,
+  adTag,
+  FIRST_TOUCH_KEYS,
+  firstTouchFor,
+  firstTouchFrom,
+  firstTouchFromSearch,
+  firstTouchFromStore,
+  WAITLIST_CONSENT_TEXTS,
+  WAITLIST_CONSENT_VERSION,
+  WAITLIST_FLAGGED_STATES,
+  WAITLIST_STATES,
+  waitlistProblems,
+  waitlistRequest,
   type ApiResult,
   type CheckoutForm,
   type CheckoutKeyState,
@@ -77,6 +90,16 @@ import {
 } from '../../src/domain/checkout/consents';
 import { checkoutBody, IDEMPOTENCY_KEY } from '../../src/domain/checkout/input';
 import { ELIGIBLE_STATES, EXCLUDED_REGIONS } from '../../src/domain/eligibility';
+import {
+  CURRENT_WAITLIST_CONSENT_VERSION,
+  WAITLIST_CONSENT_TEXTS as SERVER_WAITLIST_TEXTS,
+} from '../../src/domain/waitlist/consent';
+import { WAITLIST_STATES as SERVER_WAITLIST_STATES } from '../../src/domain/waitlist';
+import {
+  adTag as serverAdTag,
+  FIRST_TOUCH_KEYS as SERVER_FIRST_TOUCH_KEYS,
+  firstTouchFrom as serverFirstTouchFrom,
+} from '../../src/domain/waitlist/first-touch';
 import { toE164 as serverToE164 } from '../../src/domain/members/contact';
 import {
   PASSWORD_MAX_LENGTH as SERVER_MAX,
@@ -113,6 +136,143 @@ describe('copies of server rules stay identical (no drift)', () => {
       ageResidency: SERVER_CONSENTS[CURRENT_CONSENT_VERSION]!.age_residency,
       recurringAuth: SERVER_CONSENTS[CURRENT_CONSENT_VERSION]!.recurring_auth,
     });
+  });
+
+  it('the waitlist form (X1): its box wording, version and state list are the server rules', () => {
+    expect(WAITLIST_CONSENT_VERSION).toBe(CURRENT_WAITLIST_CONSENT_VERSION);
+    expect(WAITLIST_CONSENT_TEXTS).toEqual(SERVER_WAITLIST_TEXTS[CURRENT_WAITLIST_CONSENT_VERSION]);
+    expect(new Set(WAITLIST_STATES.map(([code]) => code))).toEqual(SERVER_WAITLIST_STATES);
+    expect(WAITLIST_STATES).toHaveLength(52);
+    // Flagged = every listed code the sweepstakes doesn't accept.
+    const notEligible = WAITLIST_STATES.map(([code]) => code).filter(
+      (code) => !ELIGIBLE_STATES.has(code),
+    );
+    expect(new Set(notEligible)).toEqual(new Set(WAITLIST_FLAGGED_STATES));
+  });
+
+  it('the waitlist body: Email only = the pre-X1 body; Full = every detail, checked first', () => {
+    const form = {
+      ...EMPTY_WAITLIST_FORM,
+      firstName: ' Avery ',
+      email: ' a.lane@example.com ',
+      state: 'TX',
+      ageConfirmed: true,
+      emailConsent: true,
+    };
+    expect(waitlistRequest(form, 'email', '/join', '')).toEqual({
+      email: 'a.lane@example.com',
+      sourcePage: '/join',
+      vfg_hp: '',
+    });
+    expect(waitlistRequest(form, 'full', '/join', '')).toEqual({
+      email: 'a.lane@example.com',
+      sourcePage: '/join',
+      vfg_hp: '',
+      firstName: 'Avery',
+      state: 'TX',
+      ageConfirmed: true,
+      emailConsent: true,
+      consentVersion: 'wl-1',
+    });
+    expect(waitlistProblems(form, 'full')).toEqual({});
+    expect(waitlistProblems({ ...EMPTY_WAITLIST_FORM, email: 'x@example.com' }, 'email')).toEqual(
+      {},
+    );
+    expect(Object.keys(waitlistProblems(EMPTY_WAITLIST_FORM, 'full')).sort()).toEqual([
+      'ageConfirmed',
+      'email',
+      'emailConsent',
+      'firstName',
+      'state',
+    ]);
+    expect(waitlistProblems({ ...form, state: 'PR' }, 'full')).toHaveProperty('state');
+    expect(waitlistProblems({ ...form, firstName: 'x'.repeat(101) }, 'full')).toHaveProperty(
+      'firstName',
+    );
+  });
+
+  it('ad source tags (X1.6) are cleaned exactly like the server; the body carries them in both modes', () => {
+    const samples: unknown[] = [
+      'facebook',
+      ' Facebook ',
+      'Paid Social',
+      'paid  social\t2',
+      'creator_ann.smith',
+      'beach-trip_video_v2',
+      '=HYPERLINK("x")',
+      '-paid',
+      '_x',
+      'a/b',
+      '<b>',
+      'Été',
+      'İstanbul',
+      '',
+      '   ',
+      'a'.repeat(100),
+      'a'.repeat(101),
+      5,
+      null,
+      undefined,
+      ['facebook'],
+    ];
+    for (const raw of samples) expect(adTag(raw)).toBe(serverAdTag(raw));
+    for (const raw of [
+      { source: ' Facebook ', medium: 'Paid Social', campaign: 'x/y', content: 7 },
+      { source: '', medium: '' },
+      {},
+      'facebook',
+      ['a'],
+      null,
+    ]) {
+      expect(firstTouchFrom(raw)).toEqual(serverFirstTouchFrom(raw));
+    }
+    expect(FIRST_TOUCH_KEYS).toEqual(SERVER_FIRST_TOUCH_KEYS);
+
+    const form = { ...EMPTY_WAITLIST_FORM, email: 'a.lane@example.com' };
+    const touch = { source: 'facebook', campaign: 'prelaunch_2027' };
+    expect(waitlistRequest(form, 'email', '/join', '', touch)).toEqual({
+      email: 'a.lane@example.com',
+      sourcePage: '/join',
+      vfg_hp: '',
+      firstTouch: touch,
+    });
+    expect(waitlistRequest(form, 'email', '/join', '', null)).not.toHaveProperty('firstTouch');
+  });
+
+  it('the first touch of a tab: read from the address, kept once stored, a later page never replaces it', () => {
+    expect(
+      firstTouchFromSearch(
+        '?utm_source=Facebook&utm_medium=paid+social&utm_campaign=prelaunch_2027&utm_content=beach_video_v1&utm_term=x&fbclid=abc',
+      ),
+    ).toEqual({
+      source: 'facebook',
+      medium: 'paid_social',
+      campaign: 'prelaunch_2027',
+      content: 'beach_video_v1',
+    });
+    expect(firstTouchFromSearch('')).toBeNull();
+    expect(firstTouchFromSearch('?ref=abc')).toBeNull();
+    expect(firstTouchFromSearch('?utm_source=%3Dcmd')).toBeNull();
+
+    // Landing page with tags: stored.
+    const landing = firstTouchFor(null, '?utm_source=instagram');
+    expect(landing).toEqual({
+      touch: { source: 'instagram' },
+      store: JSON.stringify({ source: 'instagram' }),
+    });
+    // A later page with other tags: the stored first touch wins, nothing new stored.
+    expect(firstTouchFor(landing.store, '?utm_source=google')).toEqual({
+      touch: { source: 'instagram' },
+      store: null,
+    });
+    // A later page without tags still sends the first touch.
+    expect(firstTouchFor(landing.store, '').touch).toEqual({ source: 'instagram' });
+    // A damaged or tampered stored value is ignored (and cleaned, never trusted).
+    expect(firstTouchFor('{not json', '?utm_source=google').touch).toEqual({ source: 'google' });
+    expect(firstTouchFromStore(JSON.stringify({ source: '=cmd', medium: 'Email' }))).toEqual({
+      medium: 'email',
+    });
+    expect(firstTouchFor(null, '')).toEqual({ touch: null, store: null });
   });
 
   it('password limits, phone format and states are the server rules', () => {

@@ -162,6 +162,20 @@
       "when": 1794476097124,
       "tag": "20261112093457_alerts",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1794918845085,
+      "tag": "20261117123405_waitlist_details",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1795511117589,
+      "tag": "20261124090517_waitlist_first_touch",
+      "breakpoints": true
     }
   ]
 }

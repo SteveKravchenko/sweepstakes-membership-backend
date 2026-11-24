@@ -753,10 +753,42 @@ export const waitlistSubscribers = app
       firstSubscribedAt: tstz('first_subscribed_at').notNull(),
       status: text('status', { enum: WAITLIST_STATUSES }).notNull(),
       emailtoolContactId: text('emailtool_contact_id'),
+      // The sign-up form's details (X1, D94). All optional: older sign-ups and the email-only
+      // footer form have none. Stored with a sign-up or a resubscribe only (joinWaitlist).
+      /** First name, encrypted like the email (context `waitlist_subscribers.first_name`). */
+      firstNameEnc: text('first_name_enc'),
+      /** 2 letters of the 50 states + DC, or `OT` = a territory or outside the US. */
+      state: text('state'),
+      /** When the person ticked "I am 21 or older" (our server time). */
+      ageConfirmedAt: tstz('age_confirmed_at'),
+      /** The email-consent wording they saw (domain/waitlist/consent.ts) and when they ticked it. */
+      consentVersion: text('consent_version'),
+      consentAt: tstz('consent_at'),
+      // The ad source tags (UTM) the person first arrived with (X1.6, D96), cleaned by
+      // domain/waitlist/first-touch.ts. Kept once set: a later sign-up never replaces them.
+      firstTouchSource: text('first_touch_source'),
+      firstTouchMedium: text('first_touch_medium'),
+      firstTouchCampaign: text('first_touch_campaign'),
+      firstTouchContent: text('first_touch_content'),
       createdAt: createdAt(),
       updatedAt: updatedAt(),
     },
-    (t) => [check('waitlist_subscribers_status', oneOf(t.status, WAITLIST_STATUSES))],
+    (t) => [
+      check('waitlist_subscribers_status', oneOf(t.status, WAITLIST_STATUSES)),
+      check('waitlist_subscribers_state', sql`${t.state} is null or ${t.state} ~ '^[A-Z]{2}$'`),
+      check(
+        'waitlist_subscribers_consent',
+        sql`(${t.consentVersion} is null) = (${t.consentAt} is null)`,
+      ),
+      // The same rule as AD_TAG in domain/waitlist/first-touch.ts.
+      check(
+        'waitlist_subscribers_first_touch',
+        sql`(${t.firstTouchSource} is null or ${t.firstTouchSource} ~ '^[a-z0-9][a-z0-9._-]{0,99}$')
+          and (${t.firstTouchMedium} is null or ${t.firstTouchMedium} ~ '^[a-z0-9][a-z0-9._-]{0,99}$')
+          and (${t.firstTouchCampaign} is null or ${t.firstTouchCampaign} ~ '^[a-z0-9][a-z0-9._-]{0,99}$')
+          and (${t.firstTouchContent} is null or ${t.firstTouchContent} ~ '^[a-z0-9][a-z0-9._-]{0,99}$')`,
+      ),
+    ],
   )
   .enableRLS();
 

@@ -4,6 +4,7 @@ import {
   addMonthsClamped,
   ctDate,
   ctDatesTouched,
+  ctIsoWithOffset,
   ctDayInterval,
   ctMonth,
   ctMonthInterval,
@@ -134,5 +135,21 @@ describe('FakeClock (REQ-NF-2)', () => {
 
   it('rejects an invalid date', () => {
     expect(() => new FakeClock('not a date')).toThrow(RangeError);
+  });
+});
+
+describe('ctIsoWithOffset (the waitlist export, X1)', () => {
+  it('writes CT wall time with the offset of that moment (CST, CDT, the switch days)', () => {
+    expect(ctIsoWithOffset(new Date('2027-02-01T15:15:00Z'))).toBe('2027-02-01T09:15:00-06:00');
+    expect(ctIsoWithOffset(new Date('2027-04-01T05:00:00Z'))).toBe('2027-04-01T00:00:00-05:00');
+    // Mar 14, 2027: 2 a.m. CST becomes 3 a.m. CDT.
+    expect(ctIsoWithOffset(new Date('2027-03-14T07:59:59Z'))).toBe('2027-03-14T01:59:59-06:00');
+    expect(ctIsoWithOffset(new Date('2027-03-14T08:00:00Z'))).toBe('2027-03-14T03:00:00-05:00');
+    // Nov 7, 2027: the 1 a.m. hour happens twice; the offset tells them apart.
+    expect(ctIsoWithOffset(new Date('2027-11-07T06:30:00Z'))).toBe('2027-11-07T01:30:00-05:00');
+    expect(ctIsoWithOffset(new Date('2027-11-07T07:30:00Z'))).toBe('2027-11-07T01:30:00-06:00');
+    // Whole seconds; the instant read back is the same second.
+    const at = new Date('2027-06-30T23:59:59.999Z');
+    expect(new Date(ctIsoWithOffset(at)).getTime()).toBe(Math.floor(at.getTime() / 1000) * 1000);
   });
 });
