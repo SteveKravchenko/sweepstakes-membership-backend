@@ -20,7 +20,7 @@ import { withFirstName, withVipOnly } from '../components/MemberOverrides.tsx';
 import MemberSettings from '../components/MemberSettings.tsx';
 import ProfileForm from '../components/ProfileForm.tsx';
 import ResetPassword from '../components/ResetPassword.tsx';
-import { CONSENT_TEXTS, type Entries } from '../components/VfgCore.tsx';
+import { CONSENT_TEXTS, WAITLIST_CONSENT_TEXTS, type Entries } from '../components/VfgCore.tsx';
 import WaitlistForm from '../components/WaitlistForm.tsx';
 import { propertyControlsOf, setRenderTarget } from './framer-stub.ts';
 
@@ -54,6 +54,38 @@ describe('canvas states (placeholder data, no network)', () => {
     expect(text(html(<WaitlistForm preview="error" />))).toContain(
       'Please enter a valid email address.',
     );
+  });
+
+  it('WaitlistForm Full (X1): the fields, the exact box wording with its links, every message', () => {
+    // Email only is the default: a form already placed stays as it was.
+    expect(html(<WaitlistForm />)).not.toContain('data-field="firstName"');
+    const form = html(<WaitlistForm fields="full" />);
+    for (const field of ['firstName', 'email', 'state', 'ageConfirmed', 'emailConsent']) {
+      expect(form).toContain(`data-field="${field}"`);
+    }
+    const t = text(form);
+    expect(t).toContain(WAITLIST_CONSENT_TEXTS.email);
+    expect(t).toContain(WAITLIST_CONSENT_TEXTS.age);
+    expect(form).toContain('href="/privacy-policy"');
+    expect(form).toContain('Other (US territory or outside the US)');
+    expect(form).not.toContain('data-vfg-note');
+    expect(html(<WaitlistForm fields="full" privacyPath="/privacy" />)).toContain(
+      'href="/privacy"',
+    );
+    const errors = html(<WaitlistForm fields="full" preview="error" />);
+    for (const message of [
+      'Please enter your first name.',
+      'Please enter a valid email address.',
+      'Please choose your state.',
+      'Please confirm you are 21 or older.',
+      'Please check this box to continue.',
+    ]) {
+      expect(text(errors)).toContain(message);
+    }
+    // The note (and its rules link) is styled on the canvas from the Error state.
+    expect(errors).toContain('data-vfg-note="not-eligible"');
+    expect(errors).toContain('href="/official-rules"');
+    expect(text(errors)).toContain("can't enter the sweepstakes");
   });
 
   it('Checkout: the button wording and the checkbox texts are exact (Official Rules, REQ-ELIG-3)', () => {
@@ -146,6 +178,7 @@ describe('live page, first render (Framer pre-renders: no window/document during
     setRenderTarget('PREVIEW');
     const forms = [
       <WaitlistForm key="w" server="staging" />,
+      <WaitlistForm key="wf" server="staging" fields="full" />,
       <Checkout key="c" server="staging" />,
       <LoginForm key="l" server="staging" />,
       <ForgotPassword key="f" server="staging" />,
@@ -333,6 +366,13 @@ describe('property names never change (Kirill: renaming wipes the settings)', ()
         'preview',
         'appearance',
         'showLabel',
+        // X1: the Full form's fields.
+        'fields',
+        'firstNameLabel',
+        'stateLabel',
+        'notEligibleNote',
+        'rulesPath',
+        'privacyPath',
       ],
     ],
     [
