@@ -39,7 +39,9 @@ param(
   [string]$Project = 'voyage-for-good-backend',
   [string]$CaFile = 'prod-ca-2021.crt',
   # D87: sign-up notices one per sign-up (each), one summary a day (daily) or none (off).
-  [ValidateSet('each', 'daily', 'off')][string]$WaitlistNoticeMode = 'each',
+  # Not given: the current value is kept, so a later run (for example -Payments in April) never
+  # switches the daily summary back to one email per sign-up; on a first run it is 'each'.
+  [ValidateSet('', 'each', 'daily', 'off')][string]$WaitlistNoticeMode = '',
   # Q20: who gets the alert email, comma-separated (e.g. Elena + the developer). Empty: production
   # sends it to WAITLIST_NOTICE_TO (info@); staging only stores the alerts (admin page).
   [string]$AlertEmailTo = '',
@@ -289,7 +291,9 @@ Add-Var 'POSTMARK_FROM' 'Voyage for Good <support@voyageforgood.org>' 'encrypted
 # The email per waitlist sign-up (Elena, 2026-10-26, D69). On staging it lands in the test
 # mailbox and Postmark's Sandbox Activity; nothing is delivered.
 Add-Var 'WAITLIST_NOTICE_TO' 'info@voyageforgood.org' 'encrypted'
-Add-Var 'WAITLIST_NOTICE_MODE' $WaitlistNoticeMode.ToLowerInvariant() 'encrypted'
+if ($WaitlistNoticeMode) { Add-Var 'WAITLIST_NOTICE_MODE' $WaitlistNoticeMode.ToLowerInvariant() 'encrypted' }
+elseif (-not $existing.ContainsKey('WAITLIST_NOTICE_MODE')) { Add-Var 'WAITLIST_NOTICE_MODE' 'each' 'encrypted' }
+else { Write-Host '  WAITLIST_NOTICE_MODE is already set: kept.' }
 if ($AlertEmailTo.Trim()) { Add-Var 'ALERT_EMAIL_TO' $AlertEmailTo.Trim() 'encrypted' }
 # The admin page (M4.2) answers only on the staging API address, not on the vercel.app URLs (M4.4).
 Add-Var 'ADMIN_HOST' 'api-staging.voyageforgood.org' 'encrypted'
