@@ -30,9 +30,11 @@ import {
 import { FieldCipher, lookupHmac } from '../../lib/crypto.js';
 import { log, maskEmail } from '../../lib/log.js';
 import type { Clock } from '../../lib/time.js';
+import { ELIGIBLE_STATES } from '../eligibility/index.js';
 import { emailLookupHmac, markEntriesDirty, rearmAllEntries } from '../entries/ledger.js';
 import { normalizeEmail } from '../members/contact.js';
 import { parseSubscriberExport, type SubscriberRow } from './csv.js';
+import { firstTouchFrom, type FirstTouch } from './first-touch.js';
 
 export interface WaitlistDeps {
   db: Db;
@@ -53,24 +55,87 @@ async function rearmMemberByEmail(db: Db | Tx, email: string): Promise<void> {
 
 export type JoinOutcome = 'subscribed' | 'resubscribed' | 'already';
 
+/** `OT` on the form: a US territory or outside the US (X1). */
+export const OTHER_REGION = 'OT';
+/** What the form's state list may send: the 50 states + DC, and `OT`. */
+export const WAITLIST_STATES: ReadonlySet<string> = new Set([
+  ...ELIGIBLE_STATES,
+  'NY',
+  'FL',
+  OTHER_REGION,
+]);
+
+/** The optional details of the full sign-up form (X1). `consentVersion` = the box was ticked. */
+export interface WaitlistDetails {
+  firstName?: string;
+  state?: string;
+  ageConfirmed?: boolean;
+  consentVersion?: string;
+  /** The ad source tags the person first arrived with (X1.6), already cleaned. */
+  firstTouch?: FirstTouch | null;
+}
+
+type FirstTouchColumns = Pick<
+  typeof waitlistSubscribers.$inferSelect,
+  'firstTouchSource' | 'firstTouchMedium' | 'firstTouchCampaign' | 'firstTouchContent'
+>;
+const firstTouchOf = (row: FirstTouchColumns): FirstTouchColumns => ({
+  firstTouchSource: row.firstTouchSource,
+  firstTouchMedium: row.firstTouchMedium,
+  firstTouchCampaign: row.firstTouchCampaign,
+  firstTouchContent: row.firstTouchContent,
+});
+const hasFirstTouch = (row: FirstTouchColumns): boolean =>
+  Object.values(firstTouchOf(row)).some((v) => v !== null);
+
+/** Context of the encrypted first name (FieldCipher binds it to this column). */
+export const FIRST_NAME_CONTEXT = 'waitlist_subscribers.first_name';
+
 /**
  * A sign-up from our website form. Idempotent per email: a second sign-up while subscribed
- * changes nothing (the first time stays the official one); after an unsubscribe it is a
- * resubscribe. Queues the email-tool contact and the sign-up notice to Elena (sent in M3).
+ * changes nothing at all (the first time stays the official one, and nobody can add or change
+ * a name, state or consent on someone else's record by typing their email: review of X1, M1).
+ * The form's details are stored only with a sign-up or a resubscribe, so each one has its
+ * dated event (page, IP hash, browser) behind it. A resubscribe is a new opt-in: the boxes are
+ * what was ticked THIS time (an email-only rejoin clears an older consent); a name and state
+ * already there stay, a missing one is filled in; so do the ad source tags (kept as a set, never
+ * mixed from two visits). Queues the email-tool contact and the notice.
  */
 export async function joinWaitlist(
   deps: WaitlistDeps,
-  input: { email: string; sourcePage: string | null; ip: string; userAgent: string | null },
+  input: {
+    email: string;
+    sourcePage: string | null;
+    ip: string;
+    userAgent: string | null;
+    details?: WaitlistDetails;
+  },
 ): Promise<JoinOutcome> {
   const email = normalizeEmail(input.email);
   const hmac = emailLookupHmac(deps.config.LOOKUP_HMAC_KEY, email);
   const now = deps.clock.now();
+  const cipher = new FieldCipher(deps.config.FIELD_ENCRYPTION_KEYS);
   const event = {
     source: 'website' as const,
     occurredAt: now,
     sourcePage: input.sourcePage,
     ipHash: lookupHmac(deps.config.LOOKUP_HMAC_KEY, 'ip', input.ip),
     userAgent: input.userAgent?.slice(0, 300) ?? null,
+  };
+  const d = input.details ?? {};
+  // Cleaned again here (cleaning twice changes nothing), so no caller can make a sign-up fail on
+  // the database's tag check (review of X1.6, L3).
+  const touch = firstTouchFrom(d.firstTouch);
+  const given = {
+    firstNameEnc: d.firstName ? cipher.encrypt(d.firstName, FIRST_NAME_CONTEXT) : null,
+    state: d.state ?? null,
+    ageConfirmedAt: d.ageConfirmed ? now : null,
+    consentVersion: d.consentVersion ?? null,
+    consentAt: d.consentVersion ? now : null,
+    firstTouchSource: touch?.source ?? null,
+    firstTouchMedium: touch?.medium ?? null,
+    firstTouchCampaign: touch?.campaign ?? null,
+    firstTouchContent: touch?.content ?? null,
   };
 
   return deps.db.transaction(async (tx) => {
@@ -87,12 +152,10 @@ export async function joinWaitlist(
         .insert(waitlistSubscribers)
         .values({
           emailHmac: hmac,
-          emailEnc: new FieldCipher(deps.config.FIELD_ENCRYPTION_KEYS).encrypt(
-            email,
-            'waitlist_subscribers.email',
-          ),
+          emailEnc: cipher.encrypt(email, 'waitlist_subscribers.email'),
           firstSubscribedAt: now,
           status: 'subscribed',
+          ...given,
         })
         .returning({ id: waitlistSubscribers.id });
       subscriberId = row!.id;
@@ -100,7 +163,18 @@ export async function joinWaitlist(
     } else if (existing.status === 'unsubscribed') {
       await tx
         .update(waitlistSubscribers)
-        .set({ status: 'subscribed' })
+        .set({
+          status: 'subscribed',
+          // Kept when already there, filled in when missing.
+          firstNameEnc: existing.firstNameEnc ?? given.firstNameEnc,
+          state: existing.state ?? given.state,
+          // This opt-in's boxes only (version and time together, or neither).
+          ageConfirmedAt: given.ageConfirmedAt,
+          consentVersion: given.consentVersion,
+          consentAt: given.consentAt,
+          // The first visit's tags stay; with none on record, this visit's are the first known.
+          ...(hasFirstTouch(existing) ? {} : firstTouchOf(given)),
+        })
         .where(eq(waitlistSubscribers.id, existing.id));
       subscriberId = existing.id;
       outcome = 'resubscribed';

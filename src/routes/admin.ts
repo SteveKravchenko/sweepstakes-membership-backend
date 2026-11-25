@@ -9,6 +9,7 @@
  * revealed member page, which is audited first. Every action writes an audit row.
  */
 import { timingSafeEqual } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
@@ -88,6 +89,7 @@ import {
   SubscriberListError,
 } from '../domain/waitlist/index.js';
 import { CsvError } from '../domain/waitlist/csv.js';
+import { waitlistExport } from '../domain/waitlist/export.js';
 import { salesAfterClose } from '../domain/sweepstakes/sales.js';
 import { DISQUALIFY_CODES, adminAuditLog } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
@@ -787,7 +789,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
             ? `<p><strong>One step left, in Authorize.Net:</strong> delete the stored card profile <code>${e(customerProfileId)}</code>
                (Customer Information Manager → search by Profile ID → Delete). This id is also in the audit log.</p>`
             : '<p>No stored card profile to delete at Authorize.Net.</p>'
-        }<p>Also, by hand: delete the sign-up notice emails about this person in the info@ inbox, and their contact in the email tool (once one is connected). Postmark removes its copies of sent emails by itself after its retention period.</p>
+        }<p>Also, by hand: delete the sign-up notice emails about this person in the info@ inbox, and their profile in Klaviyo (it got there with the waitlist download). Postmark removes its copies of sent emails by itself after its retention period.</p>
         <p>Then reply to the member that their data is deleted.</p><p><a href="/admin/members/${e(id)}">Back to the member</a></p></section>`,
       );
     } catch (error) {
@@ -867,11 +869,39 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
       `${drawingPicker('/admin/waitlist', drawing, all)}<section><div class="grid">
         <div class="stat"><span class="muted">Sign-ups</span><b>${e(w.total)}</b></div>
         <div class="stat"><span class="muted">Still subscribed</span><b>${e(w.subscribed)}</b></div>
-        <div class="stat"><span class="muted">Signed up in the Early Bird window</span><b>${e(w.inEarlyBirdWindow)}</b></div></div>
+        <div class="stat"><span class="muted">Signed up in the Early Bird window</span><b>${e(w.inEarlyBirdWindow)}</b></div>
+        <div class="stat"><span class="muted">Subscribed, with a first name</span><b>${e(w.withFirstName)}</b></div>
+        <div class="stat"><span class="muted">Subscribed, not eligible to enter (New York, Florida, US territories, outside the US)</span><b>${e(w.flaggedState)}</b></div></div>
         <p class="muted">Early Bird window of ${e(drawing.code)}: ${e(ct(drawing.emailPeriodStartAt))} to ${e(ct(drawing.emailPeriodEndAt))} (server time).</p></section>
+      <section><h2>Download the list for Klaviyo (CSV)</h2>
+      <p>Everyone still subscribed, oldest first, with the details they gave on the form (first name, state, 21 or older, email consent; blank = not given, for example the footer form), the sign-up time (Central Time), whether that sign-up was in the Early Bird window of ${e(drawing.code)}, and the ad source tags of their first visit (source, medium, campaign, content; blank = not from a tagged link). The Early Bird window column is not Early Bird itself, which also needs a membership and staying on the list.</p>
+      <ol><li>First upload Klaviyo's latest unsubscribes below ("Unsubscribes from the email tool"), so people who left aren't in the file as subscribed.</li>
+      <li>Download the file, then in Klaviyo: Lists &amp; segments → your list → Import contacts → upload it. Klaviyo matches people by email, so importing the whole file again is safe.</li>
+      <li>Delete the downloaded file. Import regularly, and always before the July 1 list.</li></ol>
+      <p class="muted">The file holds personal data: never send it by email. Each download is recorded in the audit log.</p>
+      ${form(
+        '/admin/waitlist/export',
+        c.get('csrf'),
+        `<input type="hidden" name="sweepstakes_id" value="${e(drawing.id)}">`,
+        'Download (CSV)',
+      )}</section>
       <section><h2>Sign-ups by week</h2>${table(
         ['Week of', 'Sign-ups'],
         w.byWeek.map((r) => [e(r.week), e(r.count)]),
+      )}</section>
+      <section><h2>Still subscribed, by ad source</h2>
+      <p class="muted">The tags of each person's first visit (from the ad link). Our count, to set next to the ad platform's and Google Analytics' own counts. The 20 largest groups.</p>${table(
+        ['Source', 'Medium', 'Campaign', 'Content', 'People'],
+        w.byAdSource.map((r) => [
+          r.source === null && r.medium === null && r.campaign === null && r.content === null
+            ? '<span class="muted">no tag</span>'
+            : e(r.source ?? ''),
+          e(r.medium ?? ''),
+          e(r.campaign ?? ''),
+          e(r.content ?? ''),
+          e(r.count),
+        ]),
+        'Nobody subscribed yet.',
       )}</section>
       <section><h2>Sources</h2>${table(
         ['Source', 'Events'],
@@ -914,6 +944,38 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
     lookupKey: deps.config.LOOKUP_HMAC_KEY,
   };
 
+  // The list for the email tool (X1.1): personal data leaves here, so each download is audited
+  // (the row count, never an address) and, like every admin answer, never cached.
+  app.post('/admin/waitlist/export', async (c) => {
+    const sweepstakesId = str(await formOf(c), 'sweepstakes_id');
+    const [drawing] = isUuid(sweepstakesId)
+      ? await deps.db.select().from(sweepstakes).where(eq(sweepstakes.id, sweepstakesId))
+      : [];
+    if (!drawing) {
+      setFlash(c, 'error', 'Unknown drawing');
+      return c.redirect('/admin/waitlist', 303);
+    }
+    const file = await waitlistExport(personDeps, drawing, deps.clock.now());
+    await deps.db.insert(adminAuditLog).values({
+      actor: actor(c),
+      action: 'waitlist.export',
+      targetType: 'waitlist',
+      targetId: null,
+      after: { rows: file.rows, unreadable: file.unreadable, drawing: drawing.code },
+    });
+    const headers = {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${file.fileName}"`,
+      Vary: 'Accept-Encoding',
+    };
+    // Compressed for the browser (every browser asks for gzip): a function's answer is capped
+    // at 4.5 MB on Vercel, about 35,000 plain rows; gzip makes room for several times that.
+    if (/\bgzip\b/.test(c.req.header('Accept-Encoding') ?? '')) {
+      return c.body(gzipSync(file.csv), 200, { ...headers, 'Content-Encoding': 'gzip' });
+    }
+    return c.body(file.csv, 200, headers);
+  });
+
   // A waitlist-only person's privacy request (the email is posted, never in an address or a log).
   app.post('/admin/waitlist/privacy', async (c) => {
     const email = str(await formOf(c), 'email')
@@ -943,7 +1005,7 @@ export function adminRoutes(deps: AppDeps): Hono<AdminEnv> {
                  danger: true,
                },
              )}
-             <p class="muted">Also by hand: their sign-up notice email in the info@ inbox, and their contact in the email tool (once connected).</p>`;
+             <p class="muted">Also by hand: their sign-up notice email in the info@ inbox, and their profile in Klaviyo (it got there with the waitlist download).</p>`;
     return view(
       c,
       'Waitlist privacy request',

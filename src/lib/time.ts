@@ -109,6 +109,20 @@ function ctOffsetMs(instant: Date): number {
 }
 
 /**
+ * An instant as CT wall time with its UTC offset, whole seconds, e.g.
+ * 2027-02-01T09:15:00-06:00 (CST) or 2027-04-01T00:00:00-05:00 (CDT). For files people import
+ * elsewhere (the waitlist export, X1): readable as CT, exact as an instant.
+ */
+export function ctIsoWithOffset(instant: Date): string {
+  const w = toCtWallTime(instant);
+  const minutes = Math.round(ctOffsetMs(instant) / 60_000);
+  const abs = Math.abs(minutes);
+  const two = (n: number) => String(n).padStart(2, '0');
+  const offset = `${minutes < 0 ? '-' : '+'}${two(Math.floor(abs / 60))}:${two(abs % 60)}`;
+  return `${formatDate(w.year, w.month, w.day)}T${two(w.hour)}:${two(w.minute)}:${two(w.second)}${offset}`;
+}
+
+/**
  * The instant at which CT wall-clock time `date` + `time` occurs. Handles CST/CDT. Midnight
  * always exists in CT (DST switches at 2 a.m.), so start-of-day conversions are exact.
  */

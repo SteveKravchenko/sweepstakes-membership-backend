@@ -448,7 +448,193 @@ export const MESSAGES = {
   passwordShort: `Please use at least ${PASSWORD_MIN_LENGTH} characters.`,
   passwordLong: `Please use at most ${PASSWORD_MAX_LENGTH} characters.`,
   passwordMismatch: 'The two passwords do not match.',
+  firstName: 'Please enter your first name.',
+  firstNameLong: 'Please use at most 100 characters.',
+  ageConfirm: 'Please confirm you are 21 or older.',
 } as const;
+
+// ---------------------------------------------------------------------------
+// Waitlist form, Full mode (X1)
+// ---------------------------------------------------------------------------
+
+/**
+ * The full waitlist form's boxes, version wl-1. Word for word the server's copy
+ * (src/domain/waitlist/consent.ts): new wording = a new version on both sides. On the form,
+ * "Privacy Policy" is a link.
+ */
+export const WAITLIST_CONSENT_VERSION = 'wl-1';
+export const WAITLIST_CONSENT_TEXTS = {
+  email:
+    'Yes, send me emails from Voyage for Good about the waitlist, memberships and the sweepstakes. I can unsubscribe at any time. See the Privacy Policy.',
+  age: 'I am 21 or older',
+} as const;
+
+/** The state list of the waitlist: the 50 states, DC, and "Other" (`OT`). */
+export const WAITLIST_STATES: readonly (readonly [string, string])[] = [
+  ...US_STATES,
+  ['OT', 'Other (US territory or outside the US)'],
+];
+
+/** Can't enter the sweepstakes, still welcome on the list (the note shows under the list). */
+export const WAITLIST_FLAGGED_STATES: readonly string[] = ['NY', 'FL', 'OT'];
+
+export type WaitlistFields = 'email' | 'full';
+
+export interface WaitlistFormValues {
+  firstName: string;
+  email: string;
+  state: string;
+  ageConfirmed: boolean;
+  emailConsent: boolean;
+}
+export type WaitlistField = keyof WaitlistFormValues;
+
+export const EMPTY_WAITLIST_FORM: WaitlistFormValues = {
+  firstName: '',
+  email: '',
+  state: '',
+  ageConfirmed: false,
+  emailConsent: false,
+};
+
+/** What stops the form from being sent. Email only: just the email. */
+export function waitlistProblems(
+  form: WaitlistFormValues,
+  fields: WaitlistFields,
+): Partial<Record<WaitlistField, string>> {
+  const problems: Partial<Record<WaitlistField, string>> = {};
+  const full = fields === 'full';
+  const name = form.firstName.trim();
+  if (full && !name) problems.firstName = MESSAGES.firstName;
+  else if (full && name.length > 100) problems.firstName = MESSAGES.firstNameLong;
+  if (!isEmail(form.email)) problems.email = MESSAGES.email;
+  if (full && !WAITLIST_STATES.some(([code]) => code === form.state)) {
+    problems.state = MESSAGES.state;
+  }
+  if (full && !form.ageConfirmed) problems.ageConfirmed = MESSAGES.ageConfirm;
+  if (full && !form.emailConsent) problems.emailConsent = MESSAGES.consent;
+  return problems;
+}
+
+// ---------------------------------------------------------------------------
+// Ad source tags (X1.6): the link tags (UTM) of the visitor's first page in this tab
+// ---------------------------------------------------------------------------
+
+/**
+ * Cleaned exactly like the server (src/domain/waitlist/first-touch.ts, parity-tested): trimmed,
+ * lowercased, spaces become `_`, then letters, digits, `.`, `_`, `-` only, starting with a letter
+ * or digit, at most 100 characters; anything else is dropped. The server cleans them again.
+ */
+export const FIRST_TOUCH_KEYS = ['source', 'medium', 'campaign', 'content'] as const;
+export type FirstTouch = Partial<Record<(typeof FIRST_TOUCH_KEYS)[number], string>>;
+/** sessionStorage: the first tagged page of this tab, so a visitor who clicks around keeps it. */
+export const FIRST_TOUCH_STORAGE_KEY = 'vfg.firstTouch';
+
+const AD_TAG = /^[a-z0-9][a-z0-9._-]{0,99}$/;
+
+export function adTag(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const value = raw.trim().toLowerCase().replace(/\s+/g, '_');
+  return AD_TAG.test(value) ? value : undefined;
+}
+
+/** The usable tags of `{ source, medium, campaign, content }`; null when none is usable. */
+export function firstTouchFrom(raw: unknown): FirstTouch | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const touch: FirstTouch = {};
+  for (const key of FIRST_TOUCH_KEYS) {
+    const value = adTag((raw as Record<string, unknown>)[key]);
+    if (value) touch[key] = value;
+  }
+  return Object.keys(touch).length ? touch : null;
+}
+
+/** The `utm_source`, `utm_medium`, `utm_campaign`, `utm_content` of a page address's query. */
+export function firstTouchFromSearch(search: string): FirstTouch | null {
+  let params: URLSearchParams;
+  try {
+    params = new URLSearchParams(search);
+  } catch {
+    return null;
+  }
+  const raw: Record<string, string> = {};
+  for (const key of FIRST_TOUCH_KEYS) {
+    const value = params.get(`utm_${key}`);
+    if (value !== null) raw[key] = value;
+  }
+  return firstTouchFrom(raw);
+}
+
+/** A stored first touch, if it is well-formed; anything else is ignored. */
+export function firstTouchFromStore(raw: string | null): FirstTouch | null {
+  if (!raw) return null;
+  try {
+    return firstTouchFrom(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What the form keeps for this tab: the stored first touch wins; else this page's tags (to
+ * store); else nothing. `store` is null when nothing new needs saving.
+ */
+export function firstTouchFor(
+  stored: string | null,
+  search: string,
+): { touch: FirstTouch | null; store: string | null } {
+  const kept = firstTouchFromStore(stored);
+  if (kept) return { touch: kept, store: null };
+  const here = firstTouchFromSearch(search);
+  return { touch: here, store: here ? JSON.stringify(here) : null };
+}
+
+/**
+ * The `POST /v1/waitlist` body. Email only sends what the form sent before X1, plus the ad
+ * source tags when the visitor came from a tagged link (an older server ignores them).
+ */
+export function waitlistRequest(
+  form: WaitlistFormValues,
+  fields: WaitlistFields,
+  sourcePage: string,
+  honeypot: string,
+  firstTouch: FirstTouch | null = null,
+): Record<string, string | boolean | FirstTouch> {
+  const body: Record<string, string | boolean | FirstTouch> = {
+    email: form.email.trim(),
+    sourcePage,
+    vfg_hp: honeypot,
+  };
+  if (firstTouch) body.firstTouch = firstTouch;
+  if (fields !== 'full') return body;
+  return {
+    ...body,
+    firstName: form.firstName.trim(),
+    state: form.state,
+    ageConfirmed: true,
+    emailConsent: true,
+    consentVersion: WAITLIST_CONSENT_VERSION,
+  };
+}
+
+/** The field a refusal from the server is about, with the form's own words for it. */
+export function waitlistServerProblem(error: ApiError): {
+  field: WaitlistField | null;
+  message: string;
+} {
+  switch (error.field) {
+    case 'email':
+      return { field: 'email', message: MESSAGES.email };
+    case 'firstName':
+      // The form already checked it is there and not too long: the server refused a character.
+      return { field: 'firstName', message: 'Please check your first name.' };
+    case 'state':
+      return { field: 'state', message: MESSAGES.state };
+    default:
+      // A wording version the server doesn't know: the page is out of date.
+      return { field: null, message: 'Please reload the page and try again.' };
+  }
+}
 
 export function passwordProblem(password: string): string | null {
   if (password.length < PASSWORD_MIN_LENGTH) return MESSAGES.passwordShort;

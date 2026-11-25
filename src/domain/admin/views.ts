@@ -259,6 +259,10 @@ export async function waitlistStats(db: Db, s: Drawing) {
       total: sql<number>`count(*)::int`,
       subscribed: sql<number>`(count(*) filter (where ${waitlistSubscribers.status} = 'subscribed'))::int`,
       inEarlyBirdWindow: sql<number>`(count(*) filter (where ${waitlistSubscribers.firstSubscribedAt} >= ${s.emailPeriodStartAt.toISOString()}::timestamptz and ${waitlistSubscribers.firstSubscribedAt} < ${s.emailPeriodEndAt.toISOString()}::timestamptz))::int`,
+      // The form's details (X1): the not-eligible states are flagged, never refused.
+      // Of the people still subscribed, as in the Klaviyo download.
+      withFirstName: sql<number>`(count(*) filter (where ${waitlistSubscribers.status} = 'subscribed' and ${waitlistSubscribers.firstNameEnc} is not null))::int`,
+      flaggedState: sql<number>`(count(*) filter (where ${waitlistSubscribers.status} = 'subscribed' and ${waitlistSubscribers.state} in ('NY', 'FL', 'OT')))::int`,
     })
     .from(waitlistSubscribers);
   const bySource = await db
@@ -266,6 +270,34 @@ export async function waitlistStats(db: Db, s: Drawing) {
     .from(waitlistEvents)
     .groupBy(waitlistEvents.source)
     .orderBy(waitlistEvents.source);
+  // Ad source tags of the people still subscribed (X1.6): the backend's own count, the one
+  // the marketing spec says decisions use. The 20 largest groups of all four tags (so a
+  // content-only tag is its own group, review of X1.6, L1); no tag = not from a tagged link, or
+  // a sign-up from before the tags.
+  const byAdSource = await db
+    .select({
+      source: waitlistSubscribers.firstTouchSource,
+      medium: waitlistSubscribers.firstTouchMedium,
+      campaign: waitlistSubscribers.firstTouchCampaign,
+      content: waitlistSubscribers.firstTouchContent,
+      count: sql<number>`count(*)::int`,
+    })
+    .from(waitlistSubscribers)
+    .where(eq(waitlistSubscribers.status, 'subscribed'))
+    .groupBy(
+      waitlistSubscribers.firstTouchSource,
+      waitlistSubscribers.firstTouchMedium,
+      waitlistSubscribers.firstTouchCampaign,
+      waitlistSubscribers.firstTouchContent,
+    )
+    .orderBy(
+      sql`count(*) desc`,
+      waitlistSubscribers.firstTouchSource,
+      waitlistSubscribers.firstTouchMedium,
+      waitlistSubscribers.firstTouchCampaign,
+      waitlistSubscribers.firstTouchContent,
+    )
+    .limit(20);
   const byWeek = await db
     .select({
       week: sql<string>`to_char(date_trunc('week', ${waitlistSubscribers.firstSubscribedAt} at time zone 'America/Chicago'), 'YYYY-MM-DD')`,
@@ -283,7 +315,10 @@ export async function waitlistStats(db: Db, s: Drawing) {
     total: n(row?.total),
     subscribed: n(row?.subscribed),
     inEarlyBirdWindow: n(row?.inEarlyBirdWindow),
+    withFirstName: n(row?.withFirstName),
+    flaggedState: n(row?.flaggedState),
     bySource,
+    byAdSource,
     byWeek,
     uploads: rowsOf<{ id: string; row_count: number; uploaded_at: string; uploaded_by: string }>(
       uploads,
