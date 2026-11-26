@@ -1,7 +1,13 @@
 /**
- * WaitlistForm (M3.3, REQ-WL-1…6, K2; X1): replaces the native Framer waitlist forms in the
- * footer, on /join-the-movement and on /join. Posts to `POST /v1/waitlist`; the server records
- * the sign-up time itself (Early Bird counts Feb 1 – Mar 31, 2027 by OUR clock, D23).
+ * WaitlistForm (M3.3, REQ-WL-1…6, K2; X1): the site's waitlist form (in Kirill's Footer component;
+ * it can also be placed on a page). Posts to `POST /v1/waitlist`; the server records the sign-up
+ * time itself (Early Bird counts Feb 1 – Mar 31, 2027 by OUR clock, D23).
+ *
+ * Availability (Kirill, Nov 2026): **Closed** shows a message instead of the form and sends
+ * nothing (the footer until Feb 1, 2027, when Kirill switches it to **Existing behavior** and
+ * publishes); **Existing behavior** = the open form. **Server controlled** would read an opening
+ * window from the API, which is NOT built (the automatic Feb 1 opening was left out of the scope,
+ * Elena 2026-11-16): with today's API it shows the Unavailable message.
  *
  * Fields (X1): **Email only** (the default, so every form already placed stays as it is) or
  * **Full**: first name, email, state (50 states, DC, "Other"), "I am 21 or older" and the email
@@ -94,7 +100,54 @@ interface Props extends ServerProps, StyleProps {
   layout?: 'row' | 'stacked';
   appearance?: 'standard' | 'inset';
   showLabel?: boolean;
-  preview?: 'form' | 'success' | 'error';
+  preview?: 'form' | 'success' | 'error' | 'closed' | 'unavailable' | 'ended';
+  availability?: 'legacy' | 'closed' | 'server';
+  closedMessage?: string;
+  unavailableMessage?: string;
+  endedMessage?: string;
+}
+
+/**
+ * The "Server controlled" contract (Kirill's proposal): GET /v1/config/public would carry
+ * `serverNow` and `waitlist { status, opensAt, closesAt, timeZone }`. NOT built (out of the agreed
+ * scope), so this mode fails closed and shows the Unavailable message. Kept so the option can be
+ * switched on if the API ever gets this window.
+ *
+ * Closed is a DISPLAY switch only: the API has no opening window and accepts POST /v1/waitlist at
+ * any time (a direct post, or a form left on Existing behavior). That is harmless for the rules:
+ * Early Bird counts by the server's own time (Feb 1 – Mar 31, 2027 CT), never by this switch.
+ */
+type WaitlistState = 'open' | 'closed' | 'ended' | 'unavailable';
+function readWaitlistState(data: unknown): WaitlistState {
+  const config = data as {
+    serverNow?: unknown;
+    waitlist?: {
+      status?: unknown;
+      opensAt?: unknown;
+      closesAt?: unknown;
+      timeZone?: unknown;
+    };
+  } | null;
+  const w = config?.waitlist;
+  if (
+    !w ||
+    typeof config?.serverNow !== 'string' ||
+    typeof w.opensAt !== 'string' ||
+    typeof w.closesAt !== 'string' ||
+    w.timeZone !== 'America/Chicago'
+  )
+    return 'unavailable';
+  const zonedTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+  if (![config.serverNow, w.opensAt, w.closesAt].every((value) => zonedTimestamp.test(value)))
+    return 'unavailable';
+  const now = Date.parse(config.serverNow);
+  const opens = Date.parse(w.opensAt);
+  const closes = Date.parse(w.closesAt);
+  if (![now, opens, closes].every(Number.isFinite) || opens >= closes) return 'unavailable';
+  if (w.status === 'closed') return now >= closes ? 'ended' : 'closed';
+  if (w.status !== 'open') return 'unavailable';
+  // Uses the server's response time, never the visitor's clock.
+  return now < opens ? 'closed' : now >= closes ? 'ended' : 'open';
 }
 
 export default function WaitlistForm(props: Props) {
@@ -113,6 +166,10 @@ export default function WaitlistForm(props: Props) {
     appearance = 'standard',
     showLabel = true,
     preview = 'form',
+    availability = 'legacy',
+    closedMessage = 'The VIP Founders Waitlist opens February 1, 2027. Membership enrollment opens April 1, 2027.',
+    unavailableMessage = 'The waitlist is temporarily unavailable. Please try again later.',
+    endedMessage = 'The VIP Founders Waitlist is now closed.',
   } = props;
   const full = fields === 'full';
   const s = makeStyles(props);
@@ -146,10 +203,56 @@ export default function WaitlistForm(props: Props) {
   const submit = useOnce();
   const formRef = useRef<HTMLFormElement>(null);
 
-  // The landing page's tags are kept even if the visitor signs up on another page later.
+  // The landing page's tags are kept even if the visitor signs up on another page later (also
+  // while the form is Closed, so tags from before the opening are not lost in this tab).
   useEffect(() => {
     if (!design) rememberFirstTouch();
   }, [design]);
+
+  const [serverState, setServerState] = useState<WaitlistState>('unavailable');
+  const [responseState, setResponseState] = useState<WaitlistState | null>(null);
+
+  async function checkAvailability(): Promise<WaitlistState> {
+    if (!base) return 'unavailable';
+    const result = await callApi<unknown>(base, 'GET', '/v1/config/public', { timeoutMs: 10000 });
+    return result.ok ? readWaitlistState(result.data) : 'unavailable';
+  }
+
+  // No more polling once signed up or once the server has answered "not open / closed".
+  const settled = done || responseState !== null;
+  useEffect(() => {
+    if (design || availability !== 'server' || settled) return;
+    let active = true;
+    let pending = false;
+    setServerState('unavailable');
+    const refresh = async () => {
+      if (pending) return;
+      pending = true;
+      const next = await checkAvailability();
+      pending = false;
+      if (active) setServerState(next);
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 30000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void refresh();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [base, availability, design, settled]);
+
+  // Open or not (not the State field): Closed always wins; the canvas shows the chosen preview.
+  const waitlistState: WaitlistState = design
+    ? preview === 'closed' || preview === 'unavailable' || preview === 'ended'
+      ? preview
+      : 'open'
+    : availability === 'closed'
+      ? 'closed'
+      : (responseState ?? (availability === 'server' ? serverState : 'open'));
 
   const showSuccess = design ? preview === 'success' : done;
   // On the canvas, "Error" shows every message (and the note) so each can be styled.
@@ -169,7 +272,7 @@ export default function WaitlistForm(props: Props) {
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
-    if (design) return;
+    if (design || availability === 'closed' || waitlistState !== 'open') return;
     const found = full
       ? waitlistProblems(form, 'full')
       : isEmail(form.email)
@@ -185,6 +288,11 @@ export default function WaitlistForm(props: Props) {
       return;
     }
     await submit.run(async () => {
+      if (availability === 'server') {
+        const fresh = await checkAvailability();
+        setServerState(fresh);
+        if (fresh !== 'open') return;
+      }
       const result = await callApi(base, 'POST', '/v1/waitlist', {
         body: waitlistRequest(
           form,
@@ -196,6 +304,16 @@ export default function WaitlistForm(props: Props) {
       });
       if (result.ok) {
         setDone(true);
+        setProblems({});
+        setFormError(null);
+      } else if (
+        result.error.code === 'WAITLIST_NOT_OPEN' ||
+        result.error.code === 'WAITLIST_CLOSED'
+      ) {
+        // Only for the Server controlled contract above (today's API never answers these).
+        const rejectedState = result.error.code === 'WAITLIST_NOT_OPEN' ? 'closed' : 'ended';
+        setServerState(rejectedState);
+        setResponseState(rejectedState);
         setProblems({});
         setFormError(null);
       } else if (result.error.code === 'VALIDATION') {
@@ -214,6 +332,30 @@ export default function WaitlistForm(props: Props) {
         );
       }
     });
+  }
+
+  if (!showSuccess && waitlistState !== 'open') {
+    return (
+      <div style={{ ...s.root, position: 'relative' }} data-vfg-waitlist-state={waitlistState}>
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            background: inset ? props.inputBackground : props.noticeSurface,
+            padding: '20px 22px',
+            borderRadius: props.radius ?? 0,
+            border: '1px solid rgba(239,229,216,0.18)',
+            lineHeight: 1.55,
+          }}
+        >
+          {waitlistState === 'closed'
+            ? closedMessage
+            : waitlistState === 'ended'
+              ? endedMessage
+              : unavailableMessage}
+        </div>
+      </div>
+    );
   }
 
   if (showSuccess) {
@@ -390,6 +532,34 @@ addPropertyControls(WaitlistForm, {
     defaultValue: 'email',
     displaySegmentedControl: true,
   },
+  availability: {
+    type: ControlType.Enum,
+    title: 'Availability',
+    options: ['legacy', 'closed', 'server'],
+    optionTitles: ['Existing behavior', 'Closed', 'Server controlled'],
+    defaultValue: 'legacy',
+    description:
+      'Closed until Feb 1, 2027, then Existing behavior (and publish). Server controlled needs an API feature that is not built: it shows the Unavailable message.',
+  },
+  closedMessage: {
+    type: ControlType.String,
+    title: 'Before opening',
+    displayTextArea: true,
+    defaultValue:
+      'The VIP Founders Waitlist opens February 1, 2027. Membership enrollment opens April 1, 2027.',
+  },
+  unavailableMessage: {
+    type: ControlType.String,
+    title: 'Unavailable',
+    displayTextArea: true,
+    defaultValue: 'The waitlist is temporarily unavailable. Please try again later.',
+  },
+  endedMessage: {
+    type: ControlType.String,
+    title: 'After closing',
+    displayTextArea: true,
+    defaultValue: 'The VIP Founders Waitlist is now closed.',
+  },
   appearance: {
     type: ControlType.Enum,
     title: 'Appearance',
@@ -452,6 +622,9 @@ addPropertyControls(WaitlistForm, {
     defaultValue: 'row',
     displaySegmentedControl: true,
   },
-  preview: previewControl(['form', 'success', 'error'], ['Form', 'Success', 'Error']),
+  preview: previewControl(
+    ['form', 'success', 'error', 'closed', 'unavailable', 'ended'],
+    ['Open form', 'Success', 'Error', 'Before opening', 'Unavailable', 'After closing'],
+  ),
   ...styleControls,
 });
