@@ -373,6 +373,11 @@ describe('property names never change (Kirill: renaming wipes the settings)', ()
         'notEligibleNote',
         'rulesPath',
         'privacyPath',
+        // Kirill's Availability switch (Framer, Nov 2026); the footer is set to Closed.
+        'availability',
+        'closedMessage',
+        'unavailableMessage',
+        'endedMessage',
       ],
     ],
     [

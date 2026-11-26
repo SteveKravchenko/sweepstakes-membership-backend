@@ -254,3 +254,184 @@ describe('ad source tags (X1.6, D96)', () => {
     expect(sent[0]).not.toHaveProperty('firstTouch');
   });
 });
+
+describe("Availability (Kirill's switch, merged 2026-11-25)", () => {
+  const CLOSED = 'The VIP Founders Waitlist opens February 1, 2027.';
+
+  async function mountWith(props: Record<string, unknown>) {
+    await act(async () => {
+      root.render(<WaitlistForm server="custom" customServer={API} {...props} />);
+      await Promise.resolve();
+    });
+  }
+
+  it('Closed (the footer until Feb 1): the message instead of the form, nothing is sent', async () => {
+    await mountWith({ availability: 'closed', appearance: 'inset' });
+    expect(text()).toContain(CLOSED);
+    expect(container.querySelector('form')).toBeNull();
+    expect(container.querySelector('[data-vfg-waitlist-state="closed"]')).not.toBeNull();
+    expect(sent).toEqual([]);
+  });
+
+  it('Closed with Full: still only the message (no field, no box)', async () => {
+    await mountWith({ availability: 'closed', fields: 'full' });
+    expect(text()).toContain(CLOSED);
+    expect(field('firstName')).toBeNull();
+    expect(field('email')).toBeNull();
+  });
+
+  it('Closed still keeps the landing tags for this tab', async () => {
+    window.history.replaceState(null, '', '/?utm_source=facebook&utm_campaign=prelaunch_2027');
+    await mountWith({ availability: 'closed' });
+    expect(window.sessionStorage.getItem(FIRST_TOUCH_STORAGE_KEY)).toBe(
+      JSON.stringify({ source: 'facebook', campaign: 'prelaunch_2027' }),
+    );
+  });
+
+  it('Existing behavior (the default) is the open form, as before', async () => {
+    await mountWith({ availability: 'legacy' });
+    await type('email', 'flow.open@example.com');
+    await submit();
+    expect(sent).toEqual([{ email: 'flow.open@example.com', sourcePage: '/', vfg_hp: '' }]);
+  });
+
+  it("Server controlled with today's API (no opening window): Unavailable, nothing posted", async () => {
+    const asked: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL, init: RequestInit = {}) => {
+        asked.push(`${init.method ?? 'GET'} ${new URL(String(input)).pathname}`);
+        return Promise.resolve(json(200, { enrollmentOpen: false, authorizeNet: null }));
+      }),
+    );
+    await mountWith({ availability: 'server' });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(text()).toContain('The waitlist is temporarily unavailable.');
+    expect(container.querySelector('form')).toBeNull();
+    expect(asked).toEqual(['GET /v1/config/public']);
+  });
+
+  it('Server controlled with an open window (if the API ever gets one): the form works', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL, init: RequestInit = {}) => {
+        if (new URL(String(input)).pathname === '/v1/config/public') {
+          return Promise.resolve(
+            json(200, {
+              serverNow: '2027-02-02T10:00:00-06:00',
+              waitlist: {
+                status: 'open',
+                opensAt: '2027-02-01T00:00:00-06:00',
+                closesAt: '2027-04-01T00:00:00-05:00',
+                timeZone: 'America/Chicago',
+              },
+            }),
+          );
+        }
+        sent.push(
+          JSON.parse(typeof init.body === 'string' ? init.body : '{}') as Record<string, unknown>,
+        );
+        return Promise.resolve(json(202, { ok: true }));
+      }),
+    );
+    await mountWith({ availability: 'server' });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await type('email', 'flow.window@example.com');
+    await submit();
+    expect(sent).toEqual([{ email: 'flow.window@example.com', sourcePage: '/', vfg_hp: '' }]);
+  });
+
+  it('on the canvas, the preview "Before opening" shows the Closed message', async () => {
+    setRenderTarget('CANVAS');
+    await mountWith({ preview: 'closed' });
+    expect(text()).toContain(CLOSED);
+  });
+
+  // Review of the merge (2026-11-25): the gaps it listed.
+  const configWith = (status: 'open' | 'closed') =>
+    json(200, {
+      serverNow: '2027-02-02T10:00:00-06:00',
+      waitlist: {
+        status,
+        opensAt: '2027-02-01T00:00:00-06:00',
+        closesAt: '2027-04-01T00:00:00-05:00',
+        timeZone: 'America/Chicago',
+      },
+    });
+
+  it('on the canvas, Server controlled fetches nothing', async () => {
+    const spy = vi.fn(() => Promise.resolve(json(200, {})));
+    vi.stubGlobal('fetch', spy);
+    setRenderTarget('CANVAS');
+    await mountWith({ availability: 'server' });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('a "waitlist closed" answer shows the After closing text instead of the form', async () => {
+    answer = () =>
+      json(409, { error: { code: 'WAITLIST_CLOSED', message: 'The waitlist is closed.' } });
+    await mountWith({});
+    await type('email', 'flow.ended@example.com');
+    await submit();
+    expect(sent).toHaveLength(1);
+    expect(text()).toContain('The VIP Founders Waitlist is now closed.');
+    expect(container.querySelector('form')).toBeNull();
+  });
+
+  it('Server controlled: a window that closed after the page loaded blocks the sign-up', async () => {
+    let configs = 0;
+    const posted: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL) => {
+        if (new URL(String(input)).pathname === '/v1/config/public') {
+          configs += 1;
+          return Promise.resolve(configWith(configs === 1 ? 'open' : 'closed'));
+        }
+        posted.push(String(input));
+        return Promise.resolve(json(202, { ok: true }));
+      }),
+    );
+    await mountWith({ availability: 'server' });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await type('email', 'flow.late@example.com');
+    await submit();
+    expect(posted).toEqual([]);
+    expect(text()).toContain(CLOSED);
+  });
+
+  it('Server controlled: no more checks after the form is gone (unmount)', async () => {
+    vi.useFakeTimers();
+    try {
+      const spy = vi.fn(() => Promise.resolve(configWith('open')));
+      vi.stubGlobal('fetch', spy);
+      await mountWith({ availability: 'server' });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(spy).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30000);
+      });
+      expect(spy).toHaveBeenCalledTimes(2);
+      act(() => root.unmount());
+      root = createRoot(container);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(90000);
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(spy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
