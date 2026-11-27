@@ -536,10 +536,12 @@ addPropertyControls(WaitlistForm, {
     type: ControlType.Enum,
     title: 'Availability',
     options: ['legacy', 'closed', 'server'],
-    optionTitles: ['Existing behavior', 'Closed', 'Server controlled'],
+    // The third option stays so a stored 'server' value keeps working, but its title says it
+    // can't be used: the API part was not built, so picking it only shows the Unavailable text.
+    optionTitles: ['Existing behavior', 'Closed', 'Server controlled (not available)'],
     defaultValue: 'legacy',
     description:
-      'Closed until Feb 1, 2027, then Existing behavior (and publish). Server controlled needs an API feature that is not built: it shows the Unavailable message.',
+      'Closed until Feb 1, 2027, then Existing behavior (and publish). Server controlled is not available: the API feature it needs was not built, so it only shows the Unavailable message.',
   },
   closedMessage: {
     type: ControlType.String,
