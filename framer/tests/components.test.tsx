@@ -460,6 +460,21 @@ describe('the Server property (Staging until the live server is up, D74)', () =>
   });
 });
 
+describe('WaitlistForm Availability (D98)', () => {
+  it('the option that needs the unbuilt API part is marked not available', () => {
+    const availability = propertyControlsOf(WaitlistForm)?.availability as
+      { options?: string[]; optionTitles?: string[]; defaultValue?: string } | undefined;
+    // Stored values unchanged (the footer keeps 'closed'); only the third title warns.
+    expect(availability?.options).toEqual(['legacy', 'closed', 'server']);
+    expect(availability?.optionTitles).toEqual([
+      'Existing behavior',
+      'Closed',
+      'Server controlled (not available)',
+    ]);
+    expect(availability?.defaultValue).toBe('legacy');
+  });
+});
+
 describe('BillingHistory month by month (Q11b)', () => {
   it('monthlyRows: "what it funded" under each month once the server sends it', () => {
     const rows = monthlyRows({
